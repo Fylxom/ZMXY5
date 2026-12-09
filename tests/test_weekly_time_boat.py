@@ -5,7 +5,7 @@ from unittest import mock
 
 from zmxy import guard
 from zmxy.core import UncertainOutcome, load_tasks
-from tests.support import Fake, run
+from tests.support import Fake, new_session, run
 
 NINE = {"levels": [3], "times": 3}  # 九宫玄塔：表里每次 1 点、每周 9 次，关卡 100011… 按顺序
 
@@ -77,8 +77,7 @@ class UrgentTests(unittest.TestCase):
 
     def test_growth_now_prefers_live_and_stops_at_table_end(self):
         from zmxy import state
-        from tests.test_auto_config import ReserveTests
-        rows = ReserveTests.ROWS
+        from tests.support import GROWTH_ROWS as rows
         self.assertEqual(state.growth_now(self.at(10, 3, 12), rows), 3)
         self.assertIsNone(state.growth_now(self.at(10, 9, 1), rows))
         self.assertEqual(state.growth_now(self.at(10, 9, 12), rows, live=4), 4)
@@ -118,12 +117,11 @@ class FightRoundsTests(unittest.TestCase):
 
     def go(self, times=9, nine={"levels": [100011], "times": 3}, **extra):
         from types import SimpleNamespace
-        from zmxy import login, protocol as p
-        from zmxy.core import Session, TaskContext
+        from zmxy import login
+        from zmxy.core import TaskContext
         from zmxy.tasks import time_boat
-        s, conn = Session(p.ClientConfig(uid=1, username="u")), Fake(self.handler)
-        s._conn, s.info = conn, self.info()
-        s._link = login.Link(conn, s.config, [{"index": 0}], {})
+        conn = Fake(self.handler)
+        s = new_session(conn, self.info())
         s.bind(load_tasks()["time_boat"])
         ctx = TaskContext(s, {"levels": [3], "times": times, "fight": True, **extra}, all_options={"nine_tower": nine})
         spec = SimpleNamespace(id="nine_tower", title="九宫玄塔", run=self.fight)
@@ -233,6 +231,15 @@ class TimeBoatTests(unittest.TestCase):
         self.assertEqual(run("time_boat", conn, info(), {"levels": [3, 2], "times": 1}).status, "blocked")
         self.assertEqual(conn.sent, [])
 
+    def test_board_refresh_failure_keeps_result_and_says_so(self):
+        from zmxy.tasks import time_boat
+        conn = self.copy_server()
+        with mock.patch.object(time_boat, "profile", side_effect=KeyError("bug")):
+            r = run("time_boat", conn, info(), {})
+        self.assertEqual(r.status, "skipped")  # 任务本身的结果不变
+        self.assertIn("没有选择兑换目标", r.detail)
+        self.assertIn("时光之舟看板没刷新（KeyError", r.detail)
+
     def test_missing_daily_count_in_response_stops(self):
         conn = Fake(lambda route, body: {})
         r = run("time_boat", conn, info(), NINE)
@@ -250,6 +257,16 @@ class TimeBoatTests(unittest.TestCase):
             r = run("time_boat", conn, good, {"levels": [4], "times": 3})
         self.assertEqual(r.status, "blocked")
         self.assertEqual(len(conn.bodies("buyDungeonTreasureCnt")), 1)
+
+    def test_nightmare_accepted_but_counter_off_still_counts_once(self):
+        # 服务器已接受（能量已扣）但次数没有正好 +1：停下不重发，这一次照样计入已兑换次数和能量
+        good = {"energy": 9, "everyWeekSetting": {"timeEnergy": {"4": 0}}}
+        conn = Fake(lambda route, body: {"everyWeekSetting": {"timeEnergy": {"4": 2}}})
+        r = run("time_boat", conn, good, {"levels": [4], "times": 3})
+        self.assertEqual(r.status, "blocked", r.detail)
+        self.assertEqual(len(conn.bodies("buyDungeonTreasureCnt")), 1)
+        self.assertIn("兑换 1 次", r.detail)
+        self.assertIn("没有明确 +1", r.detail)
 
     def test_timeout_uncertain_and_no_ticket_routes(self):
         def boom(route, body):

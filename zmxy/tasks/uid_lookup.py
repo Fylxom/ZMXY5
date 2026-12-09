@@ -33,7 +33,7 @@ def returned_name(uid: int, returned) -> str:
     return target_name(role, returned["index"]) if role is not None else f"{returned['rid']}，index {returned['index']}"
 
 
-@task(ID, "UID资料查询", reads={R_LOOK}, group="周常", overnight=True)
+@task(ID, "UID资料查询", keys={"uid", "role", "side"}, reads={R_LOOK}, group="周常", overnight=True)
 def run(ctx: TaskContext) -> TaskResult:
     """选项（周常页底部 UID 查询卡片，各存档各存）：uid、role（角色编号，留空 = 对方现在的角色）、side（1p / 2p）。"""
     uid = state.num(ctx.options.get("uid"))

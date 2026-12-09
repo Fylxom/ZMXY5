@@ -1,10 +1,11 @@
 """轮回试炼地阶目标与自动领奖的离线回归。"""
 
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tests.support import FakeConn, run
+from tests.support import FakeConn, new_session, run
 from zmxy.tasks import cyclic_trial as cyclic
 
 
@@ -78,12 +79,7 @@ class CyclicTrialTests(unittest.TestCase):
 
         conn = FakeConn({cyclic.R_OPEN: lambda body: respond(cyclic.R_OPEN, body),
                          cyclic.R_END: lambda body: respond(cyclic.R_END, body)})
-        from zmxy import login, protocol as p
-        from zmxy.core import Session
-
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, info
-        session._link = login.Link(conn, session.config, [{"index": 0}], {"time": 1_700_000_000})
+        session = new_session(conn, info, now=1_700_000_000)
         session.refresh = lambda: info
         with mock.patch.object(cyclic, "_open", return_value=True), mock.patch.object(cyclic, "_dungeon_ids", return_value=ids):
             result = run(cyclic.ID, conn, info, options={"mode": "13"}, session=session)
@@ -93,6 +89,33 @@ class CyclicTrialTests(unittest.TestCase):
         self.assertEqual(len(ended), 13)
         self.assertTrue(all(body == {"bossHp": 0} for body in ended))
         self.assertEqual(info["rebirthTower"]["cur"], 13)
+
+    def test_progress_from_reply_or_push_skips_reading(self):
+        """结算回复或 onRebirthFinish 推送带了进度就不读状态（客户端 NewBattleHander）；都没有才读。"""
+        ids = list(range(1800101, 1800131))
+        for carry, want_reads in (("reply", 0), ("push", 0), ("none", 3)):
+            with self.subTest(carry=carry):
+                info = {"rebirthTower": {"cur": 10, "reward": {}}}
+                conn, pushed = FakeConn({}), []
+                conn.drain_pushes = lambda pushed=pushed: [pushed.pop() for _ in list(pushed)]
+
+                def finish(body, pushed=pushed, info=info, carry=carry):
+                    info["rebirthTower"]["cur"] += 1
+                    tower = {"cur": info["rebirthTower"]["cur"], "reward": {}, "score": 1}
+                    if carry == "push":
+                        pushed.append(SimpleNamespace(route="onRebirthFinish", body=tower))
+                    return {"result": 1, **({"rebirthTower": tower} if carry == "reply" else {})}
+
+                conn.responses = {cyclic.R_OPEN: lambda body, info=info: {"dungeonId": ids[info["rebirthTower"]["cur"]]},
+                                  cyclic.R_END: finish}
+                session = new_session(conn, info, now=1_700_000_000)
+                reads = []
+                session.refresh = lambda info=info, reads=reads: reads.append(1) or info
+                with mock.patch.object(cyclic, "_open", return_value=True), mock.patch.object(cyclic, "_dungeon_ids", return_value=ids):
+                    result = run(cyclic.ID, conn, info, options={"mode": "13"}, session=session)
+                self.assertEqual(result.status, "submitted", result.detail)
+                self.assertEqual(len(conn.bodies(cyclic.R_END)), 3)
+                self.assertEqual(len(reads), want_reads)
 
     def test_open_response_mismatch_blocks_without_end(self):
         ids = list(range(1800101, 1800131))
@@ -115,12 +138,7 @@ class CyclicTrialTests(unittest.TestCase):
 
         conn = FakeConn({cyclic.R_OPEN: lambda body: respond(cyclic.R_OPEN, body),
                          cyclic.R_END: lambda body: respond(cyclic.R_END, body)})
-        from zmxy import login, protocol as p
-        from zmxy.core import Session
-
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, info
-        session._link = login.Link(conn, session.config, [{"index": 0}], {"time": 1_700_000_000})
+        session = new_session(conn, info, now=1_700_000_000)
         session.refresh = lambda: info
         with mock.patch.object(cyclic, "_open", return_value=True), mock.patch.object(cyclic, "_dungeon_ids", return_value=ids):
             result = run(cyclic.ID, conn, info, options={"mode": "13"}, session=session)
@@ -149,12 +167,7 @@ class CyclicTrialTests(unittest.TestCase):
 
         conn = FakeConn({cyclic.R_OPEN: lambda body: {"dungeonId": ids[info["rebirthTower"]["cur"]]},
                          cyclic.R_END: finish})
-        from zmxy import login, protocol as p
-        from zmxy.core import Session
-
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, info
-        session._link = login.Link(conn, session.config, [{"index": 0}], {"time": 1_700_000_000})
+        session = new_session(conn, info, now=1_700_000_000)
         session.refresh = lambda: info
         with mock.patch.object(cyclic, "_open", return_value=True), mock.patch.object(cyclic, "_dungeon_ids", return_value=ids):
             return run(cyclic.ID, conn, info, options={"mode": "13"}, session=session, stop=stop), conn

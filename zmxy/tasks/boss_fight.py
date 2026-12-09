@@ -16,21 +16,32 @@ from . import boss_rules as r
 from .boss_room import Room, verdict
 
 STOPPED = "已被用户停止（中途退出，本场伤害作废）"
+DROPPED = "连接断开（中途掉线，本场伤害作废）"
 
 
-def look(request: Callable[[str, dict], Any], journal: Any, now: float) -> None:
-    """对局中顺手查一个同场玩家的最终面板记下来（只为攒数据：隔几个小时人家就换装备了，事后查对不上）。查不到不影响打。"""
+def look(request: Callable[[str, dict], Any], journal: Any, now: float) -> str | None:
+    """对局中顺手查一个同场玩家的最终面板记下来（只为攒数据：隔几个小时人家就换装备了，事后查对不上）。查不到不影响打：
+    这一个放弃，返回失败原因（没查 / 查到了 = None）。"""
     if journal is None or now < journal.look_at:
-        return
+        return None
     uid = journal.unseen()
     if uid is None:
-        return
+        return None
     journal.look_at = now + random.uniform(*r.LOOK_GAP)
     try:
         reply = api.offline_user_info(request, uid)
-    except p.AllianceError:
-        reply = None
+    except p.AllianceError as exc:
+        reply, failed = None, str(exc)
+    else:
+        failed = None
     journal.panel(uid, reply.get("user") if isinstance(reply, Mapping) else None, now)
+    return failed
+
+
+def cut_off(ctx: TaskContext) -> bool:
+    """连接已经断了（协议层在请求超时等时会关掉连接，比如查同场玩家资料超时）。重放工具的假会话没有连接，不算断。"""
+    conn = getattr(getattr(ctx, "session", None), "_conn", None)
+    return getattr(conn, "alive", True) is False
 
 
 def recount(request: Callable[[str, dict], Any], journal: Any, idle: Callable[[float], Any]) -> None:
@@ -77,6 +88,7 @@ class Fight:
         self.active_at = max(self.start, self.wake - self.report_gap)  # 短停结束前不产生伤害；先开始攻击，实际累计一轮后才到首次上报时刻
         self.window = (self.start, self.start)  # 这次上报算的时间段
         self.area = 0.0               # 这段时间的节拍伤害（倍率秒数）
+        self.lost = None              # 连接是被哪次查同场玩家资料带断的（None = 没有）
 
     def tune(self) -> None:
         """按现在读到的装备定速度。自己的装备、技能不在进房应答里，在随后推来的 onJoinWorldBossCopy 里：开打时多半还没到，到了要重算
@@ -103,7 +115,15 @@ class Fight:
         for route, body in self.ctx.session.drain_routed():
             self.room.absorb(route, body, time.monotonic())
         self.tune()
-        look(self.ctx.request, self.room.journal, time.monotonic())
+        failed = look(self.ctx.request, self.room.journal, time.monotonic())
+        if failed and cut_off(self.ctx):  # 只读查询本身不影响打；连接被它带断了才记下来，结果里如实写
+            self.lost = f"查同场玩家资料时{failed}"
+
+    def halted(self) -> str:
+        """等待被打断的原因：用户点了停止，还是连接断了。"""
+        if self.ctx.stopped or not cut_off(self.ctx):
+            return STOPPED
+        return f"{DROPPED[:-1]}；{self.lost}）" if self.lost else DROPPED
 
     def standing(self) -> str:
         room = self.room
@@ -258,6 +278,8 @@ class Fight:
             self.absorb()
             if room.finished is not None:
                 break
+            if cut_off(ctx):  # 连接断了（比如查同场玩家资料超时被关掉）：再报也发不出去，如实写原因，不当成用户停止
+                return r.FAILED, self.halted()
             if room.hp is not None and room.hp <= 0:  # Boss 已倒：等结算推送
                 try:
                     room.finished = ctx.wait_push(r.P_FINISH, max(1.0, self.deadline - time.monotonic()))
@@ -276,7 +298,7 @@ class Fight:
             self.get_up_early(now, left, third)
             if self.burst is None and now < self.active_at:  # 还没有恢复攻击，只收推送
                 if not ctx.sleep(max(0.2, min(gap, self.active_at - now)), background=False):
-                    return r.FAILED, STOPPED
+                    return r.FAILED, self.halted()
                 continue
             if self.burst is None:
                 self.new_life(now)
@@ -286,7 +308,7 @@ class Fight:
             send_at = max(self.wake, self.last + r.WORLD_INTERVAL[0] if self.last is not None else self.wake)
             if now < send_at:  # 先累计真实伤害；单次观察推送过密也不突破客户端的最短发送间隔
                 if not ctx.sleep(max(0.2, min(gap, send_at - now)), background=False):
-                    return r.FAILED, STOPPED
+                    return r.FAILED, self.halted()
                 continue
             elapsed = self.measure(now)
             if elapsed > 0 and self.area > 0:  # 原记录中有效的正伤害均保留；零增量不报
@@ -301,7 +323,7 @@ class Fight:
                 self.reported(now, hurt, reply)
             gap = self.next_gap(now, elapsed, gap)
             if room.finished is None and not ctx.sleep(gap, background=False):
-                return r.FAILED, STOPPED
+                return r.FAILED, self.halted()
         if room.finished is None:  # 时间到了还没收到结算：再等一小会儿
             try:
                 room.finished = ctx.wait_push(r.P_FINISH, 10)

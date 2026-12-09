@@ -11,6 +11,8 @@
   最后一条船穿插着领完时，任务行当场显示最终结果（``Voyage.finish`` → ``ctx.report``），不等收尾。
   不白等：发完今天最后一条船，或者发完一条发现它回来时开放时段已经结束（发不了下一条），就不等它，直接结束，
   经书留给下次运行时领（``begin`` 会先领上次留下的船；用户确认隔天领不会清掉）。
+  被顶号：继续时重新登录读护送/刷新次数和 escortData，出发、领奖做过的不会重做；刷到一半的船已刷几次记在断点里
+  （``carried_refreshes``），不超过界面给这条船定的次数。穿插在别的任务里被顶号时自己记成暂停（``InterleavedKick``）。
 """
 
 from __future__ import annotations
@@ -20,7 +22,9 @@ import time
 from typing import Any, Callable, Mapping
 
 from .. import dungeon, api, protocol as p, state, timeplan
-from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, UncertainOutcome, load_tasks, task
+from ..core import (BLOCKED, PAUSED, SKIPPED, SUBMITTED, Choices, InterleavedKick, Pick, TaskContext, TaskResult, UncertainOutcome,
+                    is_kicked, load_tasks, task)
+from ..taskdef import KICK_RECHECK_HINT, RECHECK
 from . import tongtian
 
 ID_HIRE = "tongtian_hire"
@@ -38,8 +42,9 @@ MAX_WAIT_SECONDS = 1200.0  # 一条船 15 分钟，多等 5 分钟余量
 GRACE_SECONDS = 3.0
 
 
-@task(ID_HIRE, "报名雇佣", writes={R_APPLY}, group="周常", account_wide=True)
+@task(ID_HIRE, "报名雇佣", writes={R_APPLY}, group="周常", account_wide=True, recheck=True)
 def hire(ctx: TaskContext) -> TaskResult:
+    """被顶号打断（recheck）：继续时按重新登录读到的 tongtianHireApply 判断，报上了就跳过，不会再报。"""
     if why := timeplan.closed(ID_HIRE, ctx.now):
         return TaskResult(ID_HIRE, SKIPPED, f"{why}，未报名")
     applied = state.used(ctx.info, "tongtianHireApply")
@@ -84,14 +89,39 @@ def good_name(good_id: Any) -> str:
     return f"{GOOD_NAMES[n - 1]}（档次 {n}）" if n is not None and 1 <= n <= len(GOOD_NAMES) else f"未知船型（goodId={good_id}）"
 
 
-def refresh(ctx: TaskContext, river: Mapping[str, Any], budget: int) -> tuple[Mapping[str, Any], int]:
-    """刷新目标档次，最多 budget 次，到最高档就停。返回（最新 tongtianRiver，实际刷新次数）。"""
+def refresh(ctx: TaskContext, river: Mapping[str, Any], budget: int,
+            mark: Callable[[int, bool], None] = lambda done, sending: None) -> tuple[Mapping[str, Any], int]:
+    """刷新目标档次，最多 budget 次，到最高档就停。返回（最新 tongtianRiver，实际刷新次数）。
+    mark(已刷次数, 是不是正要发)：每次发之前、刷成之后各调一次，给断点记进度。"""
     done = 0
     while done < budget and (state.num(river.get("goodId")) or 0) < BEST_GOOD and not ctx.stopped:
+        mark(done, True)
         river = river_of(ctx.request(R_FRESH, {}), "刷新目标")
         done += 1
+        mark(done, False)
         ctx.log(f"刷新 {done}/{budget}：{good_name(river.get('goodId'))}")
     return river, done
+
+
+# 断点进度（被顶号时记下，继续时 voyage 读回）：SHIP = 正在刷的是今天第几条船，FRESH = 这条船已经刷成几次，
+# W_FRESH = 正要发的那次刷新之前服务器还剩几次免费刷新（见证：继续时剩余少了 = 那次刷成了）
+SHIP, FRESH, W_FRESH = "ship", "fresh", f"fresh{RECHECK}"
+
+
+def carried_refreshes(ctx: TaskContext, trips: int, left: int, river: Mapping[str, Any]) -> int:
+    """上次被顶号时这条船（还没出发）已经刷过几次：不重复刷，免得超过界面给这条船定的次数。船已经出发了就不算。"""
+    prior = dungeon.resume_done(ctx)
+    if prior.get(SHIP) != trips + 1 or escort_of(river):
+        return 0
+    done = prior.get(FRESH, 0)
+    before = prior.get(W_FRESH)
+    if before is not None:
+        if left < before:
+            done += 1
+            ctx.log(f"被顶号时那次刷新已经算数（剩余免费刷新 {before} → {left}），这条船记成已刷 {done} 次")
+        else:
+            ctx.log(f"被顶号时那次刷新没有算数（剩余免费刷新仍是 {left}），这条船已刷 {done} 次")
+    return done
 
 
 def read_end(ctx: TaskContext, river: Mapping[str, Any]) -> float:
@@ -152,6 +182,8 @@ class Voyage:
         self.spec = load_tasks()[ID_ESCORT]
         self.river, self.trips, self.cap, self.refresh_cap, self.refreshed = river, trips, cap, refresh_cap, refreshed
         self.plan = refresh_plan(ctx.options)
+        self.carried = carried_refreshes(ctx, trips, refresh_cap - refreshed, river)  # 这条船上次（被顶号前）已刷的次数
+        self.marks: dict[str, int] = {}  # 断点进度（SHIP / FRESH / W_FRESH），被顶号时交给执行器
         self.gains = dungeon.Gains()
         self.sailed = self.spent = 0
         self.end_at: float | None = None  # 当前这条船到点的时刻；None = 没有在跑的船
@@ -177,7 +209,17 @@ class Voyage:
             self.finish(f"刷新目标失败：{exc}")
         except UncertainOutcome as exc:
             self.finish(show=False)  # 结果未知：不能显示成已完成
-            raise UncertainOutcome(f"已出发 {self.sailed} 条船；{exc}") from exc
+            text = f"已出发 {self.sailed} 条船；{exc}"
+            if not is_kicked(exc):
+                raise UncertainOutcome(text) from exc
+            # 被顶号：继续时重新登录读服务器上的护送/刷新次数和船的状态，做过的不会重做（ID_ESCORT 标了 recheck）；
+            # 刷到一半的这条船已刷几次记在断点进度里（marks），见 voyage
+            self.ctx.progress.update(self.marks)
+            if old is not None and old.id == ID_ESCORT:  # 自己的步骤（收尾等船）：执行器按 recheck 记暂停
+                raise UncertainOutcome(text) from exc
+            self.reported = True  # 这份暂停就是最终结果，take 不再交别的
+            self.ctx.report(TaskResult(ID_ESCORT, PAUSED, f"{text}；{KICK_RECHECK_HINT}", progress=dict(self.marks) or None))
+            raise InterleavedKick(text, {ID_ESCORT}) from exc
         finally:
             self.busy = False
             self.session.bind(old)
@@ -199,12 +241,15 @@ class Voyage:
     def launch(self) -> None:
         """出新的一条船：刷新目标档次再出发。"""
         ctx = self.ctx
-        budget = min(self.plan[self.trips] if self.trips < len(self.plan) else 0, max(0, self.refresh_cap - self.refreshed))
-        self.river, n = refresh(ctx, self.river, budget)
+        planned = self.plan[self.trips] if self.trips < len(self.plan) else 0
+        budget = min(max(0, planned - self.carried), max(0, self.refresh_cap - self.refreshed))
+        self.river, n = refresh(ctx, self.river, budget, self.mark)
         self.refreshed, self.spent = self.refreshed + n, self.spent + n
         if ctx.stopped:
             raise dungeon.Stop("已被用户停止，未发船")
-        self.river = start(ctx, self.river)
+        self.river = start(ctx, self.river)  # 出发被顶号：继续时看服务器上的护送次数和 escortData，出发了就不会再发
+        self.marks.clear()
+        self.carried = 0
         self.trips, self.sailed = self.trips + 1, self.sailed + 1
         ctx.log(f"护送 {self.trips}/{self.cap} 已出发（刷新 {n} 次，船型：{good_name(self.river.get('goodId'))}）")
         self.end_at = read_end(ctx, self.river)
@@ -214,6 +259,13 @@ class Voyage:
         elif self.last_ship():  # 这条船回来时时段已经结束，发不了下一条：同样不等它
             self.closed = f"这条船回来时开放时段已结束，还有 {self.cap - self.trips} 条船没发；这条船的经书下次运行时领"
             self.finish()
+
+    def mark(self, done: int, sending: bool) -> None:
+        """刷新进度记进 marks：被顶号时进断点，继续时由 carried_refreshes 读回。"""
+        total = self.carried + done
+        self.marks = {SHIP: self.trips + 1, **({FRESH: total} if total else {})}
+        if sending:
+            self.marks[W_FRESH] = self.refresh_cap - self.refreshed - done
 
     def last_ship(self) -> bool:
         """刚发的这条船到点时，开放时段是不是已经结束（读不到时段 = 当作结束）。"""
@@ -316,8 +368,8 @@ def finale(ctx: TaskContext) -> TaskResult | None:
     return found.take()
 
 
-@task(ID_ESCORT, "护送经书", reads={R_LIST}, writes={R_FRESH, R_ESCORT, R_REWARD}, group="周常", account_wide=True,
-      prelude=prelude, finale=finale, hosts=True,
+@task(ID_ESCORT, "护送经书", keys={"claim_record"}, reads={R_LIST}, writes={R_FRESH, R_ESCORT, R_REWARD}, group="周常", account_wide=True,
+      prelude=prelude, finale=finale, hosts=True, recheck=True,  # 被顶号：继续时重读护送/刷新次数和船的状态，刷到一半的船见 carried_refreshes
       choices=Choices(None, "船", picks=tuple(Pick(key, f"第 {i} 条船", refresh_counts, default=d, blank=False)
                                   for i, (key, d) in enumerate(zip(REFRESH_KEYS, DEFAULT_REFRESH), start=1)),
                       pick_total=5, note="每条船出发前刷新几次档次，刷到最高档自动停；每天共 5 次免费，推荐 3 · 1 · 1。\n发船后其他任务照常做，船到点领奖再发下一条。"))

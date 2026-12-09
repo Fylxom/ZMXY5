@@ -13,6 +13,12 @@ Boss 掉了几成，我的累计伤害就到目标的几成，Boss 掉到 ``AHEA
 Boss 血量来自 ``onLeagueBossHpChange``（客户端把它的 message 并进 Boss 对象），最大血量依次取：进场应答的 Boss、血量推送、
 开战前看到的血量（那时还是满血）、看到过的最高血量（开战后才进场时，偏小一点）。自己的累计伤害来自 ``onBossCopySelfHit {hit}``。
 进场后任何路径结束都会退出副本；上报失败不重发。**未真机验证**。
+
+被顶号：客户端里联盟 Boss 没有“每场挑战次数”（``EveryWeekSetting.leagueBossCopyCnt`` 是每周报名 ``applyBossCopy`` 用的，
+``challengeBoss`` 的应答不动它），进场不耗东西，能重进；所以不靠次数判断，而是把“已打的累计伤害”带进断点（见证 ``W_HIT``）：
+每次上报前记 max(已报合计 + 这一笔, 服务器回的累计) —— 被打断的那一笔**当作算了**（宁可少打一点，不多打）。
+点“继续”重进同一场（开战时间 ``W_OPEN`` 对得上）时从这个数接着算，目标伤害照旧；之后服务器推来的累计伤害更大就以服务器为准。
+开战时间对不上（已经是下一场）就从 0 算。收到结算推送后才被打断（退出副本时）→ 记 ``DONE``，继续时不再进场。
 """
 
 from __future__ import annotations
@@ -21,8 +27,9 @@ import random
 import time
 from typing import Any, Mapping
 
-from .. import protocol as p, servertime, state
+from .. import dungeon, protocol as p, servertime, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, task
+from ..taskdef import RECHECK
 from . import boss_rules as r
 
 ID = "union_boss"
@@ -47,6 +54,9 @@ SWAY = (0.25, 3.0)           # 单次伤害只在正常速度的这个倍数范�
 MANA = r.MANA_RANGE[1]       # 节拍里的蓝：联盟 Boss 不学蓝空掉速
 
 STOPPED = "已被用户停止（中途退出副本）"
+W_HIT = f"hit{RECHECK}"   # 见证：这一场已打的累计伤害（含正在上报、结果未知的那一笔）+ 1
+W_OPEN = "open"           # 这一场的开战时间（服务器时间，秒），继续时用来认是不是同一场
+DONE = "done"             # 1 = 结算推送已收到（之后才被打断）
 
 
 def wan(value: float) -> str:
@@ -72,7 +82,7 @@ def _gap(share: float | None) -> float:
 class Fight:
     """一场联盟 Boss：按目标伤害跟着 Boss 掉的血报。"""
 
-    def __init__(self, ctx: TaskContext, pct: float, hp_max: float | None, start_ms: float, end_ms: float) -> None:
+    def __init__(self, ctx: TaskContext, pct: float, hp_max: float | None, start_ms: float, end_ms: float, carried: float = 0.0) -> None:
         self.ctx, self.pct, self.hp_max = ctx, pct, hp_max
         now, server = time.monotonic(), servertime.now()  # start_ms / end_ms 是服务器时间
         self.opens = now + max(0.0, start_ms / 1000 - server) if start_ms else now
@@ -82,7 +92,7 @@ class Fight:
         self.peak = 0.0                            # 看到过的最高血量
         self.hps: list[tuple[float, float]] = []   # 开战后的血量 [(时刻, 血量)]
         self.hit = 0.0                             # 服务器回的累计伤害
-        self.total = 0.0                           # 我报上去的合计
+        self.total = carried                       # 我报上去的合计（含被顶号前那次已打的，见模块说明）
         self.sent = 0
         self.finished: Any = None
         self.send_at = self.opens + r.draw(FIRST)  # 下一次上报不早于这个时刻
@@ -195,6 +205,7 @@ class Fight:
             started = max(self.accounted, self.active_at)
             hurt = self.hurt(now)
             if hurt > 0:
+                mark(ctx, max(self.total + hurt, self.hit))  # 这一笔结果未知时当作算了
                 try:
                     ctx.request(R_HIT, {"hurt": hurt})
                 except p.AllianceError as exc:
@@ -237,6 +248,25 @@ class Fight:
         return f"上报 {self.sent} 次，{self.note()}{tail}"
 
 
+def mark(ctx: TaskContext, hit: float) -> None:
+    """更新见证：这一场已打的累计伤害（见证值必须是正整数，所以 + 1）。"""
+    ctx.progress[W_HIT] = int(max(0.0, hit)) + 1
+
+
+def carried(ctx: TaskContext, prior: Mapping[str, int], start_ms: float) -> float:
+    """被顶号前这一场已打的累计伤害（断点里没有 → 0）。开战时间对不上（已经是另一场）→ 0；对不上的那头读不到时照旧带上
+    （带上只会少打，不会多打）。"""
+    if W_HIT not in prior:
+        return 0.0
+    hit = prior[W_HIT] - 1
+    opened, now_open = prior.get(W_OPEN), int(start_ms / 1000) if start_ms else None
+    if opened and now_open and opened != now_open:
+        ctx.log("联盟Boss：断点里是上一场的伤害，这一场从 0 算")
+        return 0.0
+    ctx.log(f"联盟Boss：被顶号前这一场已打 {wan(hit)}，接着算")
+    return float(hit)
+
+
 def _exit(ctx: TaskContext) -> None:
     try:
         ctx.request(R_EXIT, {})
@@ -255,9 +285,14 @@ def union_boss(ctx: TaskContext) -> TaskResult:
     pct = r.real(ctx.options.get(KEY))
     if not pct or not RANGE[0] <= pct <= RANGE[1]:
         return TaskResult(ID, SKIPPED, "没有设置目标伤害" if not pct else f"目标伤害 {pct:g}% 不在 {RANGE[0]:g}–{RANGE[1]:g}% 里")
+    prior = dungeon.resume_done(ctx)  # 被顶号暂停时的断点（见模块说明）
+    if prior.get(DONE):
+        return TaskResult(ID, SUBMITTED, "被顶号前这一场已经收到结算（打完了），不再进场")
     league = ctx.info.get("league")
     if not isinstance(league, Mapping) or not league.get("leagueId"):
         return TaskResult(ID, SKIPPED, "当前存档未加入联盟")
+    ctx.progress.update({k: prior[k] for k in (W_HIT, W_OPEN) if k in prior})
+    ctx.progress.setdefault(W_HIT, 1)  # 进场时被顶号也能照暂停：进场不耗东西，重进就行
     try:
         entered = ctx.request(R_ENTER, {"pNum": 0})
     except p.AllianceError as exc:
@@ -267,12 +302,23 @@ def union_boss(ctx: TaskContext) -> TaskResult:
             return TaskResult(ID, BLOCKED, "进入联盟 Boss 的应答不是对象，未上报伤害")
         boss = entered.get("Boss") or entered.get("boss")
         hp_max = r.real(boss.get("hpMax")) if isinstance(boss, Mapping) else None
+        start_ms = r.real(entered.get("startTime")) or 0
+        base = carried(ctx, prior, start_ms)
+        if start_ms:
+            ctx.progress[W_OPEN] = int(start_ms / 1000)
+        else:
+            ctx.progress.pop(W_OPEN, None)
+        mark(ctx, base)
         ctx.engage(True)  # 进场了：从这里起点“停止”要问打完再停还是立即停
-        fight = Fight(ctx, pct, hp_max, r.real(entered.get("startTime")) or 0, r.real(entered.get("endTime")) or 0)
+        fight = Fight(ctx, pct, hp_max, start_ms, r.real(entered.get("endTime")) or 0, base)
         done, note = fight.run()
+        if done:
+            ctx.progress[DONE] = 1  # 退出副本时被顶号：继续时不再进场
     finally:
         try:
             _exit(ctx)
         finally:
             ctx.engage(False)
+    for key in (W_HIT, W_OPEN, DONE):
+        ctx.progress.pop(key, None)
     return TaskResult(ID, SUBMITTED if done else BLOCKED, note)

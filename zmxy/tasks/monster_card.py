@@ -1,4 +1,6 @@
-"""妖王帖：只用普通招募（id=1）的免费次数，受每日上限与背包空位限制；不用招募券。"""
+"""妖王帖：只用普通招募（id=1）的免费次数，受每日上限与背包空位限制；不用招募券。
+
+被顶号打断（recheck）：重跑开头先刷新，按服务器的 ``freeNum_1`` / ``limit_1`` 重算还能招几次，被打断的那次算了就少招一次。"""
 
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ def _empty_slots(info) -> int | None:
     return max(0, size - len(ids))
 
 
-@task(ID, "妖王帖", writes={ROUTE}, spends={ROUTE})
+@task(ID, "妖王帖", writes={ROUTE}, spends={ROUTE}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     row = state.row("MonsterCardLottery", 1)
     if not row or row.get("consume_type") != "item":
@@ -79,6 +81,6 @@ def run(ctx: TaskContext) -> TaskResult:
     if not done and ctx.stopped:
         return TaskResult(ID, SKIPPED, "用户停止，未开始招募")
     detail = f"招募 {done}/{runs} 次"
-    if ctx.stopped and done < runs:
-        detail += "；用户停止"
+    if ctx.stopped and done < runs:  # 中途停止、招募了一部分：受阻
+        return TaskResult(ID, BLOCKED, f"{detail}；用户停止{dungeon.gain_note(gains)}")
     return TaskResult(ID, SUBMITTED, f"{detail}{dungeon.gain_note(gains)}")

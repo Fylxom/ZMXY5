@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable
 from .. import core, login, protocol as p
 from ..dialogs import CaptchaDialog
 from ..widgets import ask_choice, ask_confirm, notice
-from .rules import READERS, WEEKLY, Job, shown_name
+from .rules import READERS, Job, narrow_tasks, run_items, shown_name
 
 
 SCOPE_NAMES = {"slot": "当前存档", "current": "当前账号", "all": "全部账号"}
@@ -19,8 +19,6 @@ def read_error(exc: Exception) -> str:
     """只读登录失败的说明：登录/网络错误翻译成用户能看懂的话。"""
     return login.explain(exc) if isinstance(exc, p.AllianceError) else f"{type(exc).__name__}: {exc}"
 
-
-MANUAL_MARKED = frozenset({"double11_dog"})  # 单独点“执行”时在选项里带上 manual=True 的任务（狗卡轮转：今天做过也再做一轮）
 
 class RunningMixin:
     def _busy(self, user: str | None = None) -> bool:
@@ -49,7 +47,7 @@ class RunningMixin:
             notice(self, "账号配置错误", str(exc))
             return None
 
-    def _spawn(self, work: Callable[[], None], users: Iterable[str], stop: threading.Event | None = None, timed: frozenset[str] = frozenset()) -> None:
+    def _spawn(self, work: Callable[[], None], users: Iterable[str], stop: threading.Event | None = None, timed: frozenset[tuple] = frozenset()) -> None:
         """开一个后台线程跑 work，占着 users 这些登录账号直到它结束（结束时发 jobdone）。timed：见 Job.timed。"""
         job = Job(frozenset(users), stop, timed)
         self.timed_names |= timed
@@ -75,8 +73,15 @@ class RunningMixin:
             for job in jobs:
                 self._add_log(self._owner(job.users), "停止", "info", "用户点了停止")
                 job.stop.set()
-        elif not self._busy() and self.store.has_resume():
+            self._hold_after_stop(jobs)
+        elif not self._busy() and (self.store.has_resume() or self._has_held()):
             self.resume()
+
+    def _hold_after_stop(self, jobs: list[Job]) -> None:
+        """同一时刻到点的几个定时排着队：停下这一个，后面的先放着，不然要一个个点停止（用户 2026-12-08）。点“继续”再做。"""
+        users = frozenset(u for job in jobs for u in job.users)
+        if names := self._hold_queued(users):
+            self._add_log(self._owner(users), "停止", "info", "排队的定时也先不做，点「继续」接着做：" + "、".join(names))
 
     def _ask_stop(self, jobs: list[Job], live: list[core.TaskSpec]) -> None:
         names = "、".join(s.title for s in live)
@@ -97,44 +102,51 @@ class RunningMixin:
                 core.force_stop(job.stop)
             else:
                 job.stop.set()
+        self._hold_after_stop([job for job in jobs if job in self.jobs])
 
     def _sync_stop_btn(self, busy: bool = False) -> None:
-        """运行中 = 停止；空闲且有断点 = 继续；否则停止（灰）。"""
-        if not busy and self.store.has_resume():
+        """运行中 = 停止；空闲且有断点（或停止时放着的定时）= 继续；否则停止（灰）。"""
+        if not busy and (self.store.has_resume() or self._has_held()):
             self.btn_stop.set_text("继续", "primary")
             self.btn_stop.set_enabled(True)
         else:
             self.btn_stop.set_text("停止", "stop")
             self.btn_stop.set_enabled(busy)
 
-    def _index_targets(self) -> None:
-        """执行项名字 → (账号条目, 存档)：日志写回、暂停断点都靠它找回存档。"""
-        self.targets = {}
-        for a in self.store.accounts:
-            for s in range(1, 9):
-                self.targets[self.store.slot_name(self.store.label(a), s)] = (a, s)
-                self.targets[self.store.wide_name(self.store.label(a), s)] = (a, s)
-
     def resume(self) -> None:
         """从各存档的断点接着做。"""
         if self.jobs:  # 断点是全部账号一起接着做的：有账号还在跑就先等它
             notice(self, "提示", "还有账号在执行，结束后再点「继续」")
             return
+        if unsure := self.store.unsure_items():
+            names = "\n".join(f"  {self.store.slot_name(self.store.label(acc), slot)}「{self.specs[t].title if t in self.specs else t}」"
+                              for acc, slot, t in unsure)
+            redo = ask_confirm(self, "先核对结果未知的任务",
+                               f"被顶号时这几项的最后一步没等到结果，接着做可能会再做一遍：\n{names}\n\n"
+                               "请先在游戏里看一眼。确实没做成就一起继续；已经做成了（或拿不准）就跳过它们，其余照常继续。",
+                               "没做成，一起继续", "跳过它们")
+            if not redo:
+                for acc, slot, t in unsure:
+                    self.store.drop_resume(acc, slot, t)
+                self.store.save()
         try:
             accounts = self.store.resume_accounts(self.wide, self._cookie_saver)
-            self._index_targets()
         except Exception as exc:
             notice(self, "账号配置错误", str(exc))
             return
         accounts = self._with_peers(accounts)
-        if not accounts:
-            self.store.clear_resumes()
-            self.store.save()
-            self._sync_stop_btn()
-            return
         self.store.clear_resumes()  # 再次暂停时会重新记下
         self.store.save()
-        self._launch(accounts, "继续（从断点）")
+        if accounts:
+            self._launch(accounts, "继续（从断点）")
+        self._resume_held()
+        self._sync_stop_btn(bool(self.jobs))
+
+    def _resume_held(self) -> None:
+        """停止时放着的定时接回队列；断点那次执行占着账号的，等它做完再轮到。"""
+        if names := self._release_held():
+            self._timed_note("定时", "info", "接着做停止时放着的定时：" + "、".join(names))
+            self._tick_timers()
 
     def _jump_to_log(self, stay: bool = False) -> None:
         """开始执行（或把任务插进正在进行的执行）自动切到日志；时光之舟只兑换时留在周常页（stay），兑换并挑战照常跳，日常页底部的“跳转日志”可关。"""
@@ -142,7 +154,7 @@ class RunningMixin:
             self.page.set("log")
             self._show_page()
 
-    def _launch(self, accounts: list, label_: str, stay: bool = False, timed: frozenset[str] = frozenset()) -> None:
+    def _launch(self, accounts: list, label_: str, stay: bool = False, timed: frozenset[tuple] = frozenset()) -> None:
         stop = threading.Event()  # 每次执行各有各的停止标志
         users = {a.config.username for a in accounts}
         first = not any(job.stop is not None for job in self.jobs)  # 之前没有账号在执行：“全部账号”页也显示这次开始
@@ -151,8 +163,10 @@ class RunningMixin:
         self._spawn(lambda: self._work(accounts, stop), users, stop, timed)
 
     def _with_peers(self, accounts: list) -> list:
-        """师徒试炼要同时登录另一个账号。"""
-        peers = self.store.peer_resolver(self._cookie_saver)
+        """师徒试炼要同时登录另一个账号。登录信息在这里（主线程）先生成好，工作线程只查表（_peers_ready）。"""
+        if not accounts:
+            return []
+        peers = self._peers_ready()
         return [replace(a, peers=peers) for a in accounts]
 
     def start(self, only: str | None = None, here: bool = False, what: str = "", stay: bool = False, tasks: list[str] | None = None) -> None:
@@ -165,13 +179,12 @@ class RunningMixin:
             return
         specific = bool(only or tasks)  # 单个/指定任务：忽略勾选
         try:
-            accounts = self._save_accounts(picked, specific)
-            self._index_targets()
-            wide = self._merged_wide(picked, tasks) if tasks else self.store.wide_accounts(picked, self.wide, self._cookie_saver, only)
+            accounts = run_items(self.store, picked, self._save_accounts(picked, specific), self.specs, self.wide, self._cookie_saver,
+                                 only, tasks)  # “其他”账号级任务先于各存档日常任务（和手机执行器同一份规则）
         except Exception as exc:
             notice(self, "账号配置错误", str(exc))
             return
-        accounts = self._with_peers(wide + [a for a in self._narrow_tasks(accounts, only, tasks) if a.tasks])  # “其他”账号级任务先于各存档日常任务
+        accounts = self._with_peers(accounts)
         if not accounts:
             notice(self, "提示", "所选账号没有勾选任务")
             return
@@ -206,34 +219,9 @@ class RunningMixin:
             return [x for a in picked for x in self.store.run_accounts(a, self._cookie_saver(a), [self.slot])]
         return [x for a in picked for x in self.store.run_accounts(a, self._cookie_saver(a))]  # 每个勾选了任务的存档各登录一次
 
-    def _merged_wide(self, picked: list[dict[str, Any]], tasks: list[str]) -> list:
-        """指定的账号级任务：落在同一个存档上的并成一次登录。"""
-        merged = {}
-        for tid in tasks:
-            if tid not in self.wide:
-                continue
-            for item in self.store.wide_accounts(picked, self.wide, self._cookie_saver, only=tid):
-                key = (item.config.username, item.config.record_index)
-                previous = merged.get(key)
-                merged[key] = item if previous is None else replace(
-                    previous,
-                    tasks=tuple(dict.fromkeys((*previous.tasks, *item.tasks))),
-                    options={**previous.options, **item.options},
-                )
-        return list(merged.values())
-
     def _narrow_tasks(self, accounts: list, only: str | None, tasks: list[str] | None) -> list:
-        """各存档的执行项只留这次要做的任务。"""
-        if tasks:
-            regular_tasks = tuple(t for t in tasks if t not in self.wide)
-            return [replace(a, tasks=regular_tasks) for a in accounts]  # 账号级周常走其选定存档，普通周常按当前存档及归库设置执行
-        if only:  # 单个任务：账号级任务只走 wide（用它自己选的存档），普通任务对每个选中存档执行
-            if only in self.wide:
-                return []
-            marked = only in MANUAL_MARKED  # 这些任务要知道是用户单独点的“执行”（定时只勾它一项时任务集合也一样，分不出来）
-            return [replace(a, tasks=(only,), tidy=None,  # 单个任务不归库
-                            options={**a.options, only: {**a.options.get(only, {}), "manual": True}} if marked else a.options) for a in accounts]
-        return [replace(a, tasks=tuple(t for t in a.tasks if t not in self.wide and getattr(self.specs.get(t), "group", None) != WEEKLY)) for a in accounts]
+        """各存档的执行项只留这次要做的任务（规则在 rules.narrow_tasks，手机执行器也用）。"""
+        return narrow_tasks(accounts, self.specs, self.wide, only, tasks)
 
     def _confirm_start(self, what: str) -> bool:
         if what:
@@ -244,7 +232,7 @@ class RunningMixin:
         """正在执行的账号：能插就插，不能插记下原因。返回（没做成的说明, 有没有插进去的）。"""
         refused, inserted = [], False
         for a in busy:
-            name, titles = shown_name(a.name), "、".join(self._title(t) for t in a.tasks)
+            name, titles = shown_name(a), "、".join(self._title(t) for t in a.tasks)
             why = core.inject(a) if core.hosting(a.config.username) is not None else "这个账号正在执行任务，结束后再试"
             if why is None:
                 inserted = True
@@ -277,9 +265,10 @@ class RunningMixin:
     def _work(self, accounts: list, stop: threading.Event) -> None:
         try:
             results = core.run_batch(accounts, stop=stop,
-                                     emit=lambda name, r: self.events.put(("result", (name, r))))
-            if any(r.status == core.PAUSED for rs in results.values() for r in rs):
-                self.events.put(("paused", core.pending(accounts, results)))
+                                     emit=lambda who, r: self.events.put(("result", (who, r))))  # 结果带着执行项：主线程按 who.key 找回存档
+            if any(r.status == core.PAUSED or core.kicked_unsure(r) for rs in results.values() for r in rs):
+                unsure = [(key, r.task) for key, rs in results.items() for r in rs if core.kicked_unsure(r)]
+                self.events.put(("paused", (core.pending(accounts, results), unsure)))
         except core.ForceStop:  # 强制停止的异常恰好落在任务之外：照常收尾
             pass
         except Exception as exc:

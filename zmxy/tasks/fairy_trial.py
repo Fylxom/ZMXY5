@@ -1,4 +1,6 @@
-"""幻兽试炼：领取已完成的派遣，再用低阶幻兽派满空位；没有可派任务时用免费刷新（派遣次数用完也刷，留给明天）。不用点券。"""
+"""幻兽试炼：领取已完成的派遣，再用低阶幻兽派满空位；没有可派任务时用免费刷新（派遣次数用完也刷，留给明天）。不用点券。
+
+被顶号打断（recheck）：重跑按服务器的派遣位状态和今日已用派遣 / 免费刷新次数重算，领过、派过、刷过的不会再做一遍。"""
 
 from __future__ import annotations
 
@@ -90,7 +92,7 @@ def pick_pair(task_row: Mapping[str, Any], cands: list[dict], used: set[str]) ->
     return (str(f1["entityId"]), str(f2["entityId"])) if f2 else None
 
 
-@task(ID, "幻兽试炼", writes={ROUTE_SEND, ROUTE_REWARD, ROUTE_REFRESH}, spends={ROUTE_REFRESH})
+@task(ID, "幻兽试炼", writes={ROUTE_SEND, ROUTE_REWARD, ROUTE_REFRESH}, spends={ROUTE_REFRESH}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     slots, now, info = slots_of(ctx.info), ctx.now, ctx.info
     if slots is None:

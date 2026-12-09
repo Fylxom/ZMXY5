@@ -2,6 +2,9 @@
 
 只买灵魂标价、无角色门槛的商品；数量取库存、账号限购、灵魂余额的最小值。
 部分商品读不准时只跳过那一件，最后整体标 blocked，不把没确认的当成买完。
+
+被顶号打断（recheck）：重跑时福利按重新登录的认证记录（actFreeGifts）判断领没领，购买数量按重新登录的
+周 / 日 / 永久购买计数和服务器库存重算，被打断的那一笔生效了就少买，不会多买。
 """
 
 from __future__ import annotations
@@ -75,8 +78,16 @@ def _offers(now: int | None, notes: list[str]) -> tuple[list[Mapping[str, Any]],
     return sorted(selected, key=sort_key), uncertain
 
 
-def _limit(row: Mapping[str, Any]) -> int | None:
-    """客户端按 周 → 永久 → 日 取每账号限购；都没写时只买一件。"""
+def _limit(row: Mapping[str, Any], two_roles: bool = False) -> int | None:
+    """客户端按 周 → 永久 → 日 取每账号限购；都没写时只买一件。
+    存档有第二个角色（进角 ``p2``，客户端 ``Unify.hasP2``）且 ``purchaseMaxNum_double`` > 0 时改用它
+    （``Double11DiscountView.checkShopLimit`` / ``ShopMallManager.getLimitCountDouble``；2026-11-19 双11礼包是 1 / 2，原来只买了 1 个）。"""
+    if two_roles and row.get("purchaseMaxNum_double") not in (None, ""):
+        double = state.num(row["purchaseMaxNum_double"])
+        if double is None:
+            return None
+        if double > 0:
+            return double
     for key in ("weekPurchaseMaxNum", "purchaseMaxNum", "dayPurchaseMaxNum"):
         if row.get(key) in (None, ""):
             continue
@@ -165,7 +176,7 @@ def _purchase_count(row: Mapping[str, Any], live: Mapping[str, Any], info: Mappi
                     balance: float, notes: list[str]) -> tuple[int, bool]:
     """(这件能买几个, 是否读不准)；买不了的原因写进 notes。"""
     shop_id, name, cost = state.num(row.get("id")), _label(row), state.num(row.get("consume_count"))
-    stock, used, maximum = _stock(live, shop_id), _used(info, shop_id), _limit(row)
+    stock, used, maximum = _stock(live, shop_id), _used(info, shop_id), _limit(row, isinstance(info.get("p2"), Mapping) and bool(info["p2"]))
     if stock is None:
         notes.append(f"{name}库存数量缺失或无效，跳过")
         return 0, True
@@ -184,7 +195,7 @@ def _purchase_count(row: Mapping[str, Any], live: Mapping[str, Any], info: Mappi
     return max(0, count), False
 
 
-@task(ID, "限时抢购", reads={R_INFO}, writes={R_BUY, R_CLAIM_GIFT}, spends={R_BUY}, group="周常")
+@task(ID, "限时抢购", reads={R_INFO}, writes={R_BUY, R_CLAIM_GIFT}, spends={R_BUY}, group="周常", recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已被用户停止，未领取或购买")

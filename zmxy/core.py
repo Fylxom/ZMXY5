@@ -11,4 +11,4 @@ from .runner import (hosting, inject, pending, read_auto, read_clock, read_info,
 from .session import Account, Session, TaskContext, TeamLink, login_lock, wanted
 from .taskdef import (BAG_FULL_HINT, BLOCKED, DISPLAY_ORDER, ERROR, FORCE_STOP_HINT, PAUSED, PROGRESS, REGISTRY, SKIPPED,
                       SUBMITTED, TODO, UNCERTAIN, Choices, ForceStop, GuardViolation, Pick, TaskResult, TaskSpec,
-                      UncertainOutcome, display_rank, is_bag_full, is_kicked, load_tasks, run_order, task)
+                      InterleavedKick, UncertainOutcome, display_rank, is_bag_full, is_kicked, kicked_unsure, load_tasks, run_order, task)

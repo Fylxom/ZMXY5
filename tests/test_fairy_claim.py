@@ -4,7 +4,7 @@ from unittest import mock
 
 from zmxy import core, login, protocol as p
 from zmxy.tasks import treasure_cave as ff  # 领取仙魄 2026-11-08 从妖幡卷商店挪到藏宝洞
-from tests.support import FakeConn
+from tests.support import FakeConn, new_session
 
 NOW = 1800000000
 
@@ -15,13 +15,20 @@ class FairyClaimTests(unittest.TestCase):
             {} if history is None else {'landformPublish': history})
         conn = FakeConn({ff.R_PUBLISHED: {'data': rows if rows is not None else [{'id': 1, 'entityId': 'cave-1'}]},
                          ff.R_REWARD: {'give': [{'subType': 'fairyMoney', 'count': 10}]}})
-        session = core.Session(p.ClientConfig(uid=1, username='offline'))
-        session._conn, session.info = conn, info
-        session._link = login.Link(conn, session.config, [{'index': 0, '_id': 'record-1'}], entry)
+        session = new_session(conn, info, entry=entry, records=[{'index': 0, '_id': 'record-1'}], username='offline')
         session.bind(core.load_tasks()[ff.ID])
         with mock.patch.object(session, 'refresh', return_value=info):
             result = ff.claim_fairy(core.TaskContext(session, {}))
         return result, conn
+
+    def test_no_published_cave_does_not_read_state(self):
+        info = {'landformPublish': {}}
+        conn = FakeConn({ff.R_PUBLISHED: {'data': []}})
+        session = new_session(conn, info, entry={'time': NOW}, records=[{'index': 0, '_id': 'record-1'}], username='offline')
+        session.bind(core.load_tasks()[ff.ID])
+        with mock.patch.object(session, 'refresh', side_effect=AssertionError('没洞不该读状态')):
+            r = ff.claim_fairy(core.TaskContext(session, {}))
+        self.assertEqual(r.status, core.SKIPPED, r.detail)
 
     def test_nested_server_time_is_accepted(self):
         r, conn = self.claim({'data': {'serverTime': NOW*1000}})

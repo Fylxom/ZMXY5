@@ -6,9 +6,12 @@
 任何一步失败都不重发；``beginBattleWithTicket`` 等点券路由没有声明，也会被守卫拒绝。
 模式（行上切换，2026-11-14 用户要求，和竞技场一样）：推荐 = 上面的做法；指定 = 每次都打“选择”里填的那个人的洞府
 （UID + 角色编号 → ``getPublishLandform {rid}`` 查对方已发布的洞，几个里取星级 ``defensiveLevel`` 最高的，``entityId`` 即游戏里的挑战码），
-同样算次数、有奖励（用户确认 Tips 307“不消耗次数、无奖励”是旧说法）。对方没发布 / 查不到 / 打不了 → 剩下的改打推荐，结果记“已阻止”（橙色）。
+同样算次数、有奖励（用户确认 Tips 307“不消耗次数、无奖励”是旧说法）。对方没发布 / 查不到 / 开打被拒 → 剩下的改打推荐，结果记“已阻止”（橙色）；
+已开打、结算被拒 → 停下（这一场可能已扣次数），不改打推荐。每一轮都按已占用的次数重算剩余，改打推荐也不会多打。
 挑战之后顺带领取已发布藏宝洞满一小时的仙魄（``getPublishLandform {rid}`` → 逐洞 ``getReward {entityId}``；2026-11-08 从妖幡卷商店挪过来）。
 次数用完、读不到次数也照样去领；挑战结果未知时不领。
+被顶号打断（recheck）：继续时不用问用户——挑战次数没有用户设的固定场数，每次都按重新登录读到的 landformChallengeCnt
+打到免费次数用完（被打断那一场扣了就少打一场）；仙魄按刷新后的 landformPublish.rewardTime 判断，领过的不满一小时不会再领。
 """
 
 from __future__ import annotations
@@ -54,8 +57,8 @@ def recommendations(response) -> list | None:
     return None
 
 
-@task(ID, "藏宝洞", reads={R_RECOMMEND, R_PUBLISHED}, writes={R_BEGIN, R_END, R_REWARD},
-      modes=MODES, mode_default=RECOMMEND, mode_note=MODE_NOTE)
+@task(ID, "藏宝洞", keys={"target_uid", "target_role"}, reads={R_RECOMMEND, R_PUBLISHED}, writes={R_BEGIN, R_END, R_REWARD},
+      modes=MODES, mode_default=RECOMMEND, mode_note=MODE_NOTE, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     cave = challenge(ctx)
     try:
@@ -91,35 +94,44 @@ def challenge(ctx: TaskContext) -> TaskResult:
     left = cap - used - spent[("cave",)]
     if left <= 0:
         return TaskResult(ID, SKIPPED, f"藏宝洞今日免费次数已用完（上限 {cap}）")
-    gains, done = dungeon.Gains(), 0
-    total = min(left, MAX_RUNS)
+    gains, done, interrupted = dungeon.Gains(), 0, False
     picked = {"target": target, "name": "", "fallback": ""}  # 指定洞府：对方 rid、主人名字、改打推荐的原因
+
+    def remaining() -> int:
+        """按已占用的次数（spent）重算的剩余免费次数：每一轮都以它为准，绝不超过免费次数。"""
+        return min(cap - used - spent[("cave",)], MAX_RUNS - done)
 
     def end(status: str, why: str) -> TaskResult:
         return _end(done, gains, status, why, picked)
     try:
-        for _ in range(total):
+        ctx.log(f"藏宝洞 0/{remaining()}")
+        while remaining() > 0:
             if ctx.stopped:
+                interrupted = True
                 break
             if why := daycut.reason(ctx.session):
                 return end(SUBMITTED if done else SKIPPED, why)
-            if done == 0:
-                ctx.log(f"藏宝洞 {done}/{total}")
             if target and not picked["fallback"]:
                 try:
                     entity, picked["name"] = target_cave(ctx, target)
-                    spent[("cave",)] += 1  # 先占用：开始战斗后的任何失败都可能已消耗次数
-                    gains.add([ctx.request(R_BEGIN, {"entityId": entity}), ctx.request(R_END, {"entityId": entity, "win": 1})],
-                              ctx.session.drain_pushes())
-                except p.AllianceError as exc:
+                except p.AllianceError as exc:  # 还没开打（查不到洞府）：没占用次数，剩下的改打推荐
                     picked["fallback"] = f"指定洞府打不了（{exc}），剩下的改打推荐"
-                    left = cap - used - spent[("cave",)]
-                    if left <= 0:
-                        break
-                else:
-                    done += 1
-                    ctx.log(f"藏宝洞 {done}/{total}")
                     continue
+                spent[("cave",)] += 1  # 先占用：开始战斗后的任何失败都可能已消耗次数
+                try:
+                    begun = ctx.request(R_BEGIN, {"entityId": entity})
+                except p.AllianceError as exc:  # 开打被拒：没进战斗，剩下的改打推荐；占用的那次不退（宁可少打，不多打）
+                    picked["fallback"] = f"指定洞府打不了（{exc}），剩下的改打推荐"
+                    continue
+                try:
+                    ended = ctx.request(R_END, {"entityId": entity, "win": 1})
+                except p.AllianceError as exc:  # 已开打、结算被拒：这一场可能已扣次数，停下，不再开新战斗
+                    gains.add([begun], ctx.session.drain_pushes())
+                    return end(BLOCKED, f"第 {done + 1} 场已开始但结算被拒：{exc}；不再继续，请登录游戏核对")
+                gains.add([begun, ended], ctx.session.drain_pushes())
+                done += 1
+                ctx.log(f"藏宝洞 {done}/{done + remaining()}")
+                continue
             try:
                 options = recommendations(ctx.request(R_RECOMMEND))
                 if options is None:
@@ -133,11 +145,13 @@ def challenge(ctx: TaskContext) -> TaskResult:
             except p.AllianceError as exc:
                 return end(BLOCKED, f"第 {done + 1} 次未完成：{exc}")
             done += 1
-            ctx.log(f"藏宝洞 {done}/{total}")
+            ctx.log(f"藏宝洞 {done}/{done + remaining()}")
     except UncertainOutcome as exc:
         raise UncertainOutcome(f"藏宝洞已完成 {done} 次；{exc}") from exc
+    if interrupted:  # 中途停止：打了一部分 = 受阻，一场没打 = 跳过
+        return end(BLOCKED if done else SKIPPED, "已被用户停止")
     status = BLOCKED if picked["fallback"] else SUBMITTED if done else SKIPPED  # 改打了推荐：橙色，不显示绿色
-    return end(status, "已被用户停止" if ctx.stopped else "")
+    return end(status, "")
 
 
 def _end(done: int, gains: dungeon.Gains, status: str, why: str, picked: Mapping | None = None) -> TaskResult:
@@ -215,17 +229,17 @@ def claim_fairy(ctx: TaskContext) -> TaskResult:
     try:
         if ctx.stopped or ctx.winding:
             return result(SKIPPED, "已停止，未领取仙魄")
-        ctx.refresh()
         rid = ctx.session.record_id
         if not rid:
             return result(BLOCKED, "无法确认当前存档，未领取仙魄")
-        if ctx.stopped or ctx.winding:
-            return result(SKIPPED, "已停止，未领取仙魄")
         rows = ctx.request(R_PUBLISHED, {"rid": rid}).get("data")
         if not isinstance(rows, list):
             return result(BLOCKED, "服务器未返回已发布藏宝洞列表，未领取仙魄")
         if not rows:
             return result(SKIPPED, "没有已发布的藏宝洞，未领取仙魄")
+        if ctx.stopped or ctx.winding:
+            return result(SKIPPED, "已停止，未领取仙魄")
+        ctx.refresh()  # 有洞才读领取记录（landformPublish）：前面的任务可能刚发布过；没洞就不读（每次约 1 秒）
         history = state.section(ctx.info, "landformPublish")
         if history is None:
             return result(BLOCKED, "服务器未返回藏宝洞领取记录（landformPublish），未领取仙魄")
@@ -238,7 +252,7 @@ def claim_fairy(ctx: TaskContext) -> TaskResult:
             return result(BLOCKED, ready)
         for entity in ready:
             if ctx.stopped or ctx.winding:
-                return result(SUBMITTED if done else SKIPPED, "已停止")
+                return result(BLOCKED if done else SKIPPED, "已停止")
             received = dungeon.Gains()
             received.add(ctx.request(R_REWARD, {"entityId": entity}), [])
             if received.items["fairyMoney"] <= 0:

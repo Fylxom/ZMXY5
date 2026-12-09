@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from . import protocol as p
 
@@ -26,6 +26,10 @@ BAG_FULL_WORDS = ("背包空间不足", "背包不足", "背包已满", "背包�
 KICK_WORDS = ("服务器踢出了当前会话", "Pomelo 连接尚未完成握手")  # 被顶号后：先收到踢出包，之后再发请求就是“尚未完成握手”
 PROGRESS = "progress"  # 仅用于 emit 的实时进度，不是任务的最终结果，不会出现在 run_account 的返回值里
 TODO = "todo"  # 待处理：要用户自己去做的事（如换采集材料）。只是日志里的提醒行，不是任务结果，不暂停、不影响后面的任务（见 TaskResult.todo）
+STATUS_LABEL = {  # 状态的中文名：电脑界面（日志、定时记录、控制接口）和手机执行器（run.py）共用
+    "progress": "进行中", "submitted": "已完成", "skipped": "跳过",
+    "blocked": "已阻止", "error": "出错", "uncertain": "结果未知", "info": "信息", "paused": "已暂停", "todo": "待处理",
+}
 
 
 def is_bag_full(text: object) -> bool:
@@ -34,6 +38,23 @@ def is_bag_full(text: object) -> bool:
 
 def is_kicked(text: object) -> bool:
     return any(w in str(text) for w in KICK_WORDS)
+
+
+RECHECK = "?left"  # 断点进度里的“见证”键后缀：{关卡 id}?left = 开这一场之前服务器还剩几次（见 dungeon.run_level）
+KICK_RECHECK_HINT = "被顶号时这一场有没有算数，点「继续」后按服务器上的剩余次数自动判断（少了 = 算数，不重打；没少 = 重打）"
+
+
+def has_recheck(progress: Mapping[str, Any] | None) -> bool:
+    """断点进度里有没有“见证”：有 = 被打断的那一步，接着做时任务自己能按服务器次数判断要不要重做。"""
+    return bool(progress) and any(str(k).endswith(RECHECK) for k in progress)
+
+
+KICK_UNSURE_HINT = "被顶号时这一步的请求已经发出、没等到结果：点「继续」前先在游戏里看一眼这个任务做没做成；同账号其他任务照常接着做"
+
+
+def kicked_unsure(r: "TaskResult") -> bool:
+    """被顶号时写请求结果未知：同账号照暂停处理（进断点），只有这一个任务在继续前要用户核对（store.RESUME_UNSURE）。"""
+    return r.status == UNCERTAIN and KICK_UNSURE_HINT in r.detail
 
 
 @dataclass(frozen=True)
@@ -57,6 +78,20 @@ class UncertainOutcome(RuntimeError):
 
     故意不继承 AllianceError：任务里的 ``except AllianceError`` 不能把它当成普通失败吞掉。
     """
+
+
+KICK_INTERLEAVED_HINT = "被顶号时正穿插着做别的任务，这个任务自己的请求还没发出：点「继续」接着做"
+
+
+class InterleavedKick(UncertainOutcome):
+    """穿插步骤（竞技场/斗宠手打、护送经书领奖发船，挂在 ``Session.hook`` 上）里被顶号。
+    穿插的任务自己能按服务器状态重新判断，已经用 ctx.report 记成暂停；穿插点在当时那个任务的请求发出之前（``Session.pump``），
+    那个任务自己没有结果未知的请求，执行器照暂停处理（和被顶号后下一个请求“尚未完成握手”一样）。
+    owners：穿插的任务 id；异常落在它们自己的步骤里（收尾等船时穿插点触发）时，照它们自己的 recheck 处理。"""
+
+    def __init__(self, message: str, owners: Iterable[str]) -> None:
+        super().__init__(message)
+        self.owners = frozenset(owners)
 
 
 class GuardViolation(p.AllianceError):
@@ -120,6 +155,83 @@ class Choices:
     available: Callable[[int, Mapping[str, Any]], bool] | None = None  # (值, 存档 profile) → 网格里是否显示该项；profile 里没有所需信息时由函数自己决定（通常放行）
     button: str = "选择"                         # 任务行上打开选择框的按钮文字
     one_shot_toggles: tuple[str, ...] = ()          # 本次执行后自动关闭的开关键（必须属于 toggles）
+    toggle_items: Callable[[Mapping[str, bool]], list[tuple[Any, str]]] | None = None  # 网格内容随开关变：{开关键: 开没开} → [(值, 显示名)]（代替 items）
+    toggle_alias: Callable[[Any], Any] | None = None  # 开关变了以后已选的值不在新网格里：换成新网格里对应的值（九宫玄塔精英层 → 合并后的那一层）
+
+    def times_label(self) -> str:
+        return "次数" if self.items is None else f"每{self.noun}次数"
+
+    def grid(self, opt: Mapping[str, Any]) -> list[tuple[Any, str]]:
+        """网格现在有哪些格子：网格随开关变的，按 opt 里的开关（没存过用默认值）。"""
+        if self.toggle_items is not None:
+            defaults = dict(self.toggle_defaults)
+            return self.toggle_items({k: bool(opt.get(k, defaults.get(k, False))) for k, _ in self.toggles})
+        return self.items() if self.items is not None else []
+
+    def over_total(self, opt: Mapping[str, Any]) -> str | None:
+        """数字型单选行加起来超了 pick_total：返回提示文字（选择框里点选时也用它挡）。没填的行按它的默认值算。"""
+        if not self.pick_total:
+            return None
+        total = sum(v for pk in self.picks if not pk.in_grid and _whole(v := opt.get(pk.key, pk.default)))
+        return f"三条船合计最多 {self.pick_total} 次" if total > self.pick_total else None
+
+    def validate(self, opt: Mapping[str, Any], cfg: Mapping[str, Any], only: set[str] | None = None) -> str | None:
+        """选项对不对：选择框点“完成”和命令行 set / run 共用这一份规则。错了返回提示文字，对了 None；不改 opt。
+        cfg：这个存档的设置（附加选择的可选项、网格的 available 要看里面的 profile）。
+        only：只查这些键（命令行只改几个键：存着的别的键不重查）；None = 全部查。"""
+        def asked(key: str) -> bool:
+            return only is None or key in only
+
+        if self.times and asked("times") and not _times_ok(opt.get("times"), self.times_max):
+            return f"{self.times_label()}请填 0–{self.times_max} 的整数（0 或留空不执行）"
+        for pk in self.picks:
+            if pk.number is None or not asked(pk.key):
+                continue
+            v, (low, high) = opt.get(pk.key), pk.number
+            kind_ok = _whole(v) if pk.integer else isinstance(v, (int, float)) and not isinstance(v, bool)
+            if not _blank(v) and not (kind_ok and low <= v <= high):
+                return f"{pk.label}请填 {low:g}–{high:g} 的{'整数' if pk.integer else '数字'}，或留空"
+        if any(asked(pk.key) for pk in self.picks) and (over := self.over_total(opt)):
+            return over
+        for key, text in self.toggles:
+            if asked(key) and key in opt and not isinstance(opt[key], bool):
+                return f"{text}（{key}）要是 true / false"
+        for pk in self.picks:
+            if pk.number is not None or pk.text or not asked(pk.key) or _blank(v := opt.get(pk.key)):
+                continue
+            values = [x for x, _ in pk.items(cfg)]
+            if not values:  # 列表还不知道（没读过角色信息；手机上没有界面给的徒弟目录）：说不清对不对，不拦
+                continue
+            if pk.single and not pk.in_grid:
+                if v not in values:
+                    return f"{pk.label}没有这一项：{v}（choices 看能选的）"
+            elif bad := [x for x in (v if isinstance(v, list) else [v]) if x not in values]:
+                return f"{pk.label}没有这些：{'、'.join(map(str, bad))}（choices 看能选的）"
+        if (self.items is not None or self.toggle_items is not None) and asked(self.option) and self.option in opt:
+            picked = opt[self.option]
+            if not isinstance(picked, list):
+                return f"{self.option} 要写成 [值, …]"
+            profile = cfg.get("profile") or {}
+            known = {v for v, _ in self.grid(opt)}
+            bad = [v for v in picked if v not in known or (self.available is not None and not self.available(v, profile))]
+            if bad:
+                return f"没有这个{self.noun}：{'、'.join(map(str, bad))}"
+            if self.limit and len(picked) > self.limit:
+                return f"最多选 {self.limit} 个"
+        return None
+
+
+def _blank(value: Any) -> bool:
+    return value is None or value == ""
+
+
+def _whole(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _times_ok(value: Any, high: int) -> bool:
+    """次数：0–上限的整数，留空也行（= 不执行）。"""
+    return _blank(value) or (_whole(value) and 0 <= value <= high)
 
 
 @dataclass(frozen=True)
@@ -157,9 +269,11 @@ class TaskSpec:
     after_saves: bool = False  # 有同账号多个存档时，等它们各自的其他任务都结束后再执行（长在线等待）
     stage: Callable[["TaskContext"], "TaskResult | None"] | None = None  # 在线阶段（等在线时长再领奖）：本存档其他任务都做完、terminal 任务之前执行；同账号多个存档时，等所有存档的其他任务做完再重新登录做（和 after_saves 任务同一次登录）。结果并入该任务那一行
     needs: tuple[tuple[str, ...], ...] | None = None  # 必须选了才做的选项：每组里至少一个键不为空；None = 有网格就是网格那一项（见 unpicked）
+    recheck: bool = False  # 被顶号打断后重跑能自己按服务器状态判断（开头重读次数 / 状态，被打断的那一步做成了就不会再做）：结果未知照暂停进断点，继续时不问用户
+    keys: frozenset[str] = frozenset()  # 选择框 / 档位 / 次数框以外，任务代码自己读、用户可以设的选项名（指定对手的 target_uid……）；见 option_names
 
     def __post_init__(self) -> None:
-        for name in ("reads", "writes", "spends"):
+        for name in ("reads", "writes", "spends", "keys"):
             object.__setattr__(self, name, frozenset(getattr(self, name)))
         object.__setattr__(self, "modes", tuple(self.modes))
         when = self.defer_until
@@ -168,8 +282,40 @@ class TaskSpec:
             raise ValueError(f"任务 {self.id} 的 defer_until 必须是有效的 (时, 分)")
 
     @property
+    def option_names(self) -> frozenset[str]:
+        """用户能设的全部选项名（2026-11-27 用户要求：命令行 set / run 写错名字直接报错，不默默存下）：
+        选择框（网格、次数、开关、附加行）+ 档位 mode + 行上次数 times + keys。
+        程序执行时自己注入的（resume_done、定时的 plan、狗卡轮转的 pool / labels / manual）不算，不让手动写。"""
+        names = set(self.keys)
+        ch = self.choices
+        if ch is not None:
+            if ch.items is not None:
+                names.add(ch.option)
+            if ch.times:
+                names.add("times")
+            names |= {k for k, _ in ch.toggles}
+            names |= {pk.key for pk in ch.picks}
+        if self.modes:
+            names.add("mode")
+        if self.times_max:
+            names.add("times")
+        return frozenset(names)
+
+    @property
     def default_mode(self) -> str:
         return self.mode_default or (self.modes[0][0] if self.modes else "")
+
+    def validate(self, opt: Mapping[str, Any], cfg: Mapping[str, Any] | None = None, only: set[str] | None = None) -> str | None:
+        """这个任务的选项对不对（档位、周常页行上的次数、选择框里的各项，见 Choices.validate）：错了返回提示文字，对了 None。
+        界面上行上的次数框、选择框和命令行 set / run 都用它；only、cfg 同 Choices.validate。"""
+        def asked(key: str) -> bool:
+            return only is None or key in only
+
+        if self.modes and asked("mode") and "mode" in opt and opt["mode"] not in {v for v, _ in self.modes}:
+            return f"{self.title} 的 mode 只能是 " + " / ".join(v for v, _ in self.modes)
+        if self.times_max and asked("times") and not _times_ok(opt.get("times"), self.times_max):
+            return f"次数请填 0–{self.times_max} 的整数（0 或留空不执行）"
+        return self.choices.validate(opt, cfg or {}, only) if self.choices is not None else None
 
 
 def unpicked(spec: TaskSpec, opt: Mapping[str, Any] | None) -> bool:
@@ -227,8 +373,8 @@ DISPLAY_ORDER = (
     "month_card", "vip_gift",
     "group_signin",
     "double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "limited_quest", "login_gift",  # 活动页
-    "cloud_ladder", "game_high_jump", "mid_autumn_bobing",
-    "golden_autumn", "cyclic_trial", "dragon_treasure",
+    "cloud_ladder", "game_high_jump", "teacher_day", "three_hit", "mid_autumn_bobing",
+    "golden_autumn", "cyclic_trial", "dragon_treasure", "relic_treasure",
     "chapter_role",
     "bull_demon", "magic_dragon", "gm_spar",
 )

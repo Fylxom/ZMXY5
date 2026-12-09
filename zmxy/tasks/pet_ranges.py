@@ -65,6 +65,13 @@ QUALITIES = (("hpMax", "hpQualification"), ("atk", "atkQualification"), ("phyDef
 FIRST_PERKS = 2  # 刚捕到最多带几个潜能（PetSkillStudy.firstPetPerksProbability 有两项；真机样本里 1 级宠物最多见到 2 个）
 
 
+@data.cached
+def _power_tables() -> tuple[dict, dict[str, object]]:
+    """战力公式要的两样：PowerAttribute 第 2 行的权重、Common 表里的各项资质成长系数。算一种宠物要调几千次 power，只整理一次。"""
+    index = {k: v for r in state.table_rows("Common") for k, v in r.items() if k.endswith("QualificationIndex")}
+    return data.row("PowerAttribute", 2), index
+
+
 def power(row, quals, character, bone: int, perks=(), level: int = 1) -> int:
     """宠物战力（2026-10-06 用三个存档 26 只没穿装备的宠物核对过，全部对上）。
 
@@ -72,8 +79,7 @@ def power(row, quals, character, bone: int, perks=(), level: int = 1) -> int:
     潜能 = PetPerks 的 attributeV1 + boneValue × 根骨。战力 = Σ 属性 × PowerAttribute 第 2 行的权重（攻击/防御/暴击/闪避先乘性格），
     四舍五入后再加元素抗性潜能的 resistLevPower + resistLevPowerIndex × 根骨。技能、体质、潜力不算。
     row：Pet 表的行；quals：{hpMax/atk/phyDef/reHP: 资质}；character：PetCharacter 表的行；perks：PetPerks 表的行。"""
-    weights = data.row("PowerAttribute", 2)
-    index = {k: v for r in state.table_rows("Common") for k, v in r.items() if k.endswith("QualificationIndex")}
+    weights, index = _power_tables()
     stats = dict.fromkeys(POWER_KEYS, 0)
     for stat, col in QUALITIES:
         top = int(str(row[col]).split(";")[1])

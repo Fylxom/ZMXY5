@@ -1,4 +1,6 @@
-"""师徒授课、师徒学艺：各用一次每日免费次数。次数上限取自 Teacher 表，已用次数取自 everyDaySetting。"""
+"""师徒授课、师徒学艺：各用一次每日免费次数。次数上限取自 Teacher 表，已用次数取自 everyDaySetting。
+
+被顶号打断（recheck）：继续时重新登录，按新的 everyDaySetting 已用次数判断——被打断的那次算了就跳过，没算才再发。"""
 
 from __future__ import annotations
 
@@ -48,7 +50,7 @@ def _send(ctx: TaskContext, tid: str, route: str, body: dict, done: str) -> Task
     return TaskResult(tid, SUBMITTED, done + dungeon.gain_note(gains))
 
 
-@task("teacher_teach", "师徒授课", reads={ROUTE_INFO}, writes={ROUTE_TEACH}, account_wide=True)
+@task("teacher_teach", "师徒授课", reads={ROUTE_INFO}, writes={ROUTE_TEACH}, account_wide=True, recheck=True)
 def teach(ctx: TaskContext) -> TaskResult:
     tid = "teacher_teach"
     resp = _relation(ctx, tid)
@@ -67,7 +69,7 @@ def teach(ctx: TaskContext) -> TaskResult:
     return _send(ctx, tid, ROUTE_TEACH, {}, "授课完成")
 
 
-@task("teacher_learn", "师徒学艺", reads={ROUTE_INFO}, writes={ROUTE_LEARN}, account_wide=True)
+@task("teacher_learn", "师徒学艺", reads={ROUTE_INFO}, writes={ROUTE_LEARN}, account_wide=True, recheck=True)
 def learn(ctx: TaskContext) -> TaskResult:
     tid = "teacher_learn"
     resp = _relation(ctx, tid)

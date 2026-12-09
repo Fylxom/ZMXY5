@@ -6,11 +6,13 @@
 结算后重新进角色确认这一关已记为通关才继续下一关。
 6 关全通后只用**免费**重置（``resetNumber - everyDaySetting.petDungeonResetCnt``）；次数读不到或已用完就停，
 绝不发会花 400 点券的重置。没有任何界面选项：周天取服务器当前周天，次数固定 1 遍。
+被顶号打断（recheck）：重跑按重新登录的 ``dungeonHistory`` 只打没记通关的关；重置前重新进角核对免费次数，
+消费保护（free_then_paid）也拦着付费重置，所以被打断的重置生效了不会再重置一次。关卡本身不花东西。
 """
 
 from __future__ import annotations
 
-from .. import dungeon, protocol as p, state
+from .. import dungeon, guard, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
 
 ID = "pet_trial"
@@ -39,6 +41,23 @@ def progress(info) -> tuple[int, list[dict], set[int]] | str:
         if (i := state.num(key)) and i > 0 and count and count > 0:
             done.add(i)
     return layer_id, [dict(c) for c in configs], done
+
+
+def free_resets(info, body) -> int | None:
+    """给消费保护（guard.free_then_paid）的读法：今天还剩几次免费重置；读不出、或请求的不是当前周天的起点 = None。"""
+    got = progress(info)
+    if isinstance(got, str):
+        return None
+    layer = state.row("PetChallengeLayer", got[0]) or {}
+    cap, used = state.num(layer.get("resetNumber")), state.used(info, "petDungeonResetCnt")
+    if cap is None or cap < 0 or used is None or used < 0:
+        return None
+    if not isinstance(body, dict) or state.num(body.get("petDungeonId")) != state.num(layer.get("startId")):
+        return None
+    return cap - used
+
+
+guard.free_then_paid(R_RESET, free_resets)
 
 
 class _Trial:
@@ -86,7 +105,7 @@ class _Trial:
         if used >= cap:
             return self.result(SKIPPED, "6 关已全通，今日免费重置已用完")
         if ctx.stopped:
-            return self.result(SUBMITTED if self.stages else SKIPPED, "用户停止，未重置")
+            return self.result(BLOCKED if self.stages else SKIPPED, "用户停止，未重置")
         try:
             ctx.request(R_RESET, {"petDungeonId": state.num(layer.get("startId"))})
         except p.AllianceError as exc:
@@ -131,13 +150,13 @@ class _Trial:
                 return pending
         for config in pending:
             if self.ctx.stopped:
-                return self.result(SUBMITTED, "已被用户停止")
+                return self.result(BLOCKED if self.stages or self.reset_submitted else SKIPPED, "已被用户停止")
             if stop := self.clear(config):
                 return stop
         return self.result(SUBMITTED)
 
 
-@task(ID, "灵宠试炼", writes={R_BEGIN, R_END, R_RESET} | dungeon.ROUTES[dungeon.QUICK])
+@task(ID, "灵宠试炼", writes={R_BEGIN, R_END, R_RESET} | dungeon.ROUTES[dungeon.QUICK], recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     trial = _Trial(ctx)
     try:

@@ -14,6 +14,14 @@
 
 只沿服务器给出的连线走，多个候选时取列号最小的；任何一步对不上（没有位置、没有下一步、未知事件）就停止，下次运行从服务器的当前位置继续。
 一次执行最多推进 ``MAX_STEPS`` 步。每步按服务器结果为准；体力状态缺失或不足 5 时不发送 ``goto``，避免消耗状态不明。
+
+被顶号打断（recheck）：一轮之内走到哪全在服务器上（``getMapData`` 的 chapter / chapterPassed / pos / status），重跑时从
+服务器的当前位置接着走：goto 没成功就还在原节点，成功了就停在新节点、status 不是 1，先把它的事件做完（同上面的续做）。
+体力在 goto 时扣、关卡 / 答题 / 宝箱不另花东西，宝箱按服务器的次数和库存开。服务器只是不记“这次已经打了几轮”
+（每周的 ``mazeCnt`` 含义没在真机核对过，不拿来用），所以轮数记在断点里：
+* ``ROUNDS``：已通关的轮数（含暂停前的），第三层一确认通关就记上（在重置之前），继续时从设置的次数里扣掉；
+* ``LAST``：正在打第三层、还没看到通关。继续时读到三层都已通关、又没有 ``PASSED`` → 是被顶号的那个请求打通的，补记一轮；
+* ``PASSED``：这一轮已记上、还没重置成功。继续时读到三层都通关 → 重置后打新的一轮，不重复记。
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ MAX_STEPS = 300
 COOLDOWN_GRACE = 2.0  # 冷却结束后多等几秒
 MAX_RUNS = 10  # 次数输入框的上限（一轮 = 三层通关再重置）
 TEXT, BATTLES, SHOP, SPRING, CHESTS = 101, (201, 202, 203), 301, 401, (500, 501)
+ROUNDS, LAST, PASSED = "rounds", "last", "passed"  # 断点进度（见模块说明）
 
 
 @dataclass(frozen=True)
@@ -111,6 +120,15 @@ class Walker:
         self.strength: int | None = None
         self.done_nodes: set[tuple[int, int, int]] = set()  # (章, 行, 列)：本次已处理过事件的节点
         self.reset_at: float | None = None  # time.monotonic()：到这个时刻才能重置（客户端 MazeDungeonManager.resetTime）
+        self.rounds = 0  # 已通关的轮数（含被顶号暂停前的）
+        self.unseen_pass = False  # 继续时：被顶号前正在打第三层、还没看到通关（见模块说明 LAST）
+
+    def finish_round(self) -> None:
+        """第三层确认通关：记上一轮（重置之前就记，重置被顶号也不会重打一轮）。"""
+        self.rounds += 1
+        self.ctx.progress[ROUNDS] = self.rounds
+        self.ctx.progress.pop(LAST, None)
+        self.ctx.progress[PASSED] = 1
 
     def ask(self, route: str, body: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
         response = self.ctx.request(route, body or {})
@@ -231,6 +249,8 @@ def advance(w: Walker, maze: Maze) -> None:
                 raise Halt(f"进入下一层后服务器返回第 {maze.chapter} 层，预期第 {before + 1} 层")
             w.ctx.log(f"进入第 {maze.chapter} 层")
             continue
+        if maze.chapter >= chapter_max():
+            w.ctx.progress[LAST] = 1  # 这一层的某个请求可能就把三层打通了：被顶号时继续据此补记一轮
         maze = w.step(maze)
 
 
@@ -282,10 +302,12 @@ def reset(w: Walker, notes: list[str]) -> Maze | None:
     """等冷却后重置，返回重置后的地图。失败不致命（可能还在冷却）：记进 notes，返回 None。"""
     w.wait_reset()
     try:
-        return parse(w.ask(R_RESET))
+        maze = parse(w.ask(R_RESET))
     except (ValueError, p.AllianceError) as exc:
         notes.append(f"重置未成功（{exc}）")
         return None
+    w.ctx.progress.pop(PASSED, None)
+    return maze
 
 
 def one_round(w: Walker, notes: list[str]) -> bool:
@@ -293,11 +315,22 @@ def one_round(w: Walker, notes: list[str]) -> bool:
     w.steps = 0  # MAX_STEPS 按每一轮算；先清零，这一轮读地图就失败时不会把上一轮的步数再算一遍
     w.counts.update({k: 0 for k in w.counts})
     maze = w.read()
+    unseen, w.unseen_pass = w.unseen_pass, False
+    if all_passed(maze) and unseen:  # 被顶号的那个请求已经把三层打通：补记这一轮，重置后算完成
+        w.finish_round()
+        notes.append("被顶号时第三层已经通关，这一轮记成完成")
+        if reset(w, notes):
+            notes.append("已重置回第一层")
+        return True
+    w.ctx.progress.pop(LAST, None)
+    if not all_passed(maze):
+        w.ctx.progress.pop(PASSED, None)  # 已经重置过了（重置的回复没等到也算）
     if all_passed(maze):  # 上次通关后没来得及重置：先重置再打
         maze = reset(w, notes) or maze
         if all_passed(maze):
             return False
     advance(w, maze)
+    w.finish_round()
     if reset(w, notes):
         notes.append("已重置回第一层")
     return True
@@ -308,22 +341,27 @@ def walked(w: Walker) -> str:
 
 
 @task(ID, "星斗幻境", reads={R_MAP, R_SHOP, R_LIST},
-      writes={R_GOTO, R_ENTER, R_FINISH, R_OPTION, R_CHOOSE, R_NEXT, R_RESET, R_BOX}, group="周常", times_max=MAX_RUNS, auto=lambda ctx: auto_runs(ctx.info))
+      writes={R_GOTO, R_ENTER, R_FINISH, R_OPTION, R_CHOOSE, R_NEXT, R_RESET, R_BOX}, group="周常", times_max=MAX_RUNS, auto=lambda ctx: auto_runs(ctx.info),
+      recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     times = dungeon.read_times(ctx, ID, MAX_RUNS)
     if isinstance(times, TaskResult):
         return times
     if times == 0:
         return TaskResult(ID, SKIPPED, "次数留空，不执行")
-    w, notes, why, rounds, total_steps = Walker(ctx), [], None, 0, 0
+    w, notes, why, total_steps = Walker(ctx), [], None, 0
+    prior = dungeon.resume_done(ctx)  # 被顶号暂停前的轮数和标记（见模块说明）
+    ctx.progress.update({k: n for k, n in prior.items() if k in (ROUNDS, LAST, PASSED)})  # 再被顶号也接着记
+    w.rounds, w.unseen_pass = prior.get(ROUNDS, 0), LAST in prior and PASSED not in prior
+    if w.rounds:
+        notes.append(f"暂停前已通关 {w.rounds} 轮" + ("，已打完设置的轮数" if w.rounds >= times else ""))
     try:
-        for _ in range(times):
+        while w.rounds < times:
             if not one_round(w, notes):
                 break
-            rounds += 1
             total_steps += w.steps
-            notes.insert(len(notes) - 1, f"第 {rounds} 轮三层通关，共 {w.steps} 步（{walked(w)}）")
-            ctx.log(f"星斗幻境第 {rounds}/{times} 轮通关")
+            notes.insert(len(notes) - 1, f"第 {w.rounds} 轮三层通关，共 {w.steps} 步（{walked(w)}）")
+            ctx.log(f"星斗幻境第 {w.rounds}/{times} 轮通关")
     except Halt as exc:
         why = str(exc)
         total_steps += w.steps
@@ -333,6 +371,6 @@ def run(ctx: TaskContext) -> TaskResult:
     detail = "；".join(notes)
     if why:
         return TaskResult(ID, BLOCKED, f"{detail}；{why}")
-    if not total_steps and not opened:
+    if not total_steps and not opened and not w.rounds:  # w.rounds 含暂停前打的
         return TaskResult(ID, SKIPPED, detail)
     return TaskResult(ID, SUBMITTED, detail)

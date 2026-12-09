@@ -3,9 +3,8 @@
 import unittest
 from unittest import mock
 
-from zmxy import login, protocol as p
 from zmxy.core import Session, TaskContext, load_tasks
-from tests.support import Fake, ts
+from tests.support import Fake, new_session, ts
 
 ACCEPT, COMMIT = "scene.questHandler.acceptQuest", "scene.questHandler.commitQuest"
 YUAN = 2014  # 玄塔有灵（活动 30，到 2026-10-7）
@@ -14,9 +13,7 @@ EXPIRED = 2013  # 中秋梦魇（活动 21，已结束）
 
 
 def make(conn, info, now=ts(2026, 10, 1)):
-    s = Session(p.ClientConfig(uid=1, username="u"))
-    s._conn, s.info = conn, info
-    s._link = login.Link(conn, s.config, [{"index": 0}], {"time": now})
+    s = new_session(conn, info, now=now)
     spec = load_tasks()["limited_quest"]
     s.bind(spec)
     return s, spec, TaskContext(s, {})

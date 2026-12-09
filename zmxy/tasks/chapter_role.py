@@ -18,6 +18,8 @@
 * 战记水晶：能量不够打一次、背包里有战记水晶（``Prop`` 101054001，+100 战记能量）时用 1 个
   （``itemHandler.useItem {index:0, count:1, id}``，同客户端道具面板 → UseItemCmd），重新进角色确认能量涨了再接着打。
   只领不买：扫荡（要扫荡体力）、开通至尊奖励（点券）都不碰。
+* 被顶号打断（recheck）：继续时重新进角读战记能量、关卡记录、任务和星级奖励状态。水晶只在能量不够时用（被打断的那个用成了，
+  能量已经涨了，不会再用）；挑战受能量限制；奖励按服务器状态领，领过的不再领。
 """
 
 from __future__ import annotations
@@ -317,7 +319,7 @@ class _Run:
         return TaskResult(ID, SKIPPED, f"{self.low or '已停止'}，也没有可领取的战记奖励", profile=mark)
 
 
-@task(ID, "玄女战记", writes={R_BEGIN, R_END, R_STAR, R_USE, quest.R_COMMIT}, group="活动", window=is_open)
+@task(ID, "玄女战记", writes={R_BEGIN, R_END, R_STAR, R_USE, quest.R_COMMIT}, group="活动", window=is_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     cost = state.num(helper().get("energyConsume"))
     if not levels() or not cost or cost < 0 or ctx.now is None:

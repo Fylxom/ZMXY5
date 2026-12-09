@@ -15,7 +15,8 @@
 ``stars`` 开了哪一星就只收那一星、只用那一星的范围（都不开 = 不筛选）；``s1`` / ``s2`` 是 1 星 / 2 星各自的一组**范围**，宠物是几星就看哪一组：
 生命 ``hp`` / 回血 ``rehp`` / 攻击 ``atk`` / 防御 ``def`` 资质、体质 ``tz``（``physical``）、根骨 ``gg``（``bone``）、潜力 ``ql``（``capacity``）、战力 ``fp``（``fightPower``）；
 ``hp`` = 下限、``hp_max`` = 上限，两头都含。各项会在哪个范围里波动见 ``ranges``（资质等读 Pet 表，战力按公式算）。
-次数 = 捕到的只数（合不合格都算），背包满暂停时按宠物编号保存已捕只数、继续时扣除；不合格的日志里写原因。``stop`` 为 True（默认关）时捕到第一只合格的就停。``release`` 为 True（默认关）时，不合格的在副本结算后放生
+次数 = 捕到的只数（合不合格都算），背包满暂停时按宠物编号保存已捕只数、继续时扣除；
+被顶号时按见证（背包里的葫芦数 + 这种宠物只数，见 ``settle_catch_witness``）自动判断那一扔捕没捕到；开了自动放生 / 捕到合格停止时还记下各只的 entityId，继续时先把多出来的那只按同一套标准筛（不合格放生、合格就停），见 ``_seen_prefix``；不合格的日志里写原因。``stop`` 为 True（默认关）时捕到第一只合格的就停。``release`` 为 True（默认关）时，不合格的在副本结算后放生
 （``scene.petHandler.free {entityId, petId, petLevel: 1}``）；能不能放由 ``release_guard`` 决定，放不掉（被保护拦下 / 服务器拒绝）就停，不再捕。
 有筛选条件但响应里读不到所需字段 → 停下，不猜，也不放生。
 
@@ -25,9 +26,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from .. import data, dungeon, api, state
 from .. import protocol as p
 from ..core import BLOCKED, PAUSED, SKIPPED, SUBMITTED, Choices, TaskContext, TaskResult, UncertainOutcome, task
+from ..taskdef import RECHECK
 from . import star_seal
 from .pet_ranges import ALL_ROWS, STAR_ROWS, STARS, TALENT_ROWS, power, power_range, ranges, target  # noqa: F401  （界面和培养经这里取用）
 
@@ -63,9 +67,36 @@ def _cooldown(exc: Exception) -> bool:
     return "购买cd中" in text and "请稍后再试" in text
 
 
+W_BAG = f"{GOURD_ID}{RECHECK}"  # 见证：这一批发出前背包里的木灵葫芦数 + 1（见证值必须是正整数）
+W_COUNT = f"batch{RECHECK}"  # 见证：这一批买几个
+
+
+def settle_buy_witness(ctx: TaskContext, prior: Mapping[str, int]) -> int | str:
+    """被顶号打断的那一批买没买成：按重新登录读到的背包葫芦数判断。返回确认过的累计数量；判断不了返回原因。
+    背包 = 发出前 + 这一批 → 买成了；= 发出前 → 没买成；读不到或都对不上（期间别处用过 / 买过葫芦）→ 不猜。"""
+    done = prior.get("n", 0)
+    if W_BAG not in prior and W_COUNT not in prior:
+        return done
+    before, count = prior.get(W_BAG, 0) - 1, prior.get(W_COUNT, 0)
+    now = state.bag_count(ctx.info, GOURD_ID)
+    if before < 0 or count <= 0 or now is None:
+        return "被顶号时那一批木灵葫芦买没买成确认不了（读不到背包里的葫芦数量或断点不完整），未继续购买"
+    if now == before + count:
+        ctx.log(f"被顶号时那一批 {count} 个木灵葫芦已到账，算买过")
+        return done + count
+    if now == before:
+        ctx.log(f"被顶号时那一批 {count} 个木灵葫芦没到账，接着买")
+        return done
+    return (f"被顶号时那一批 {count} 个木灵葫芦买没买成确认不了（发出前背包 {before} 个，现在 {now} 个，"
+            "期间可能在别处用过或买过），未继续购买；请登录游戏核对后再执行")
+
+
 def buy_gourds(ctx: TaskContext, want: int, prior: int = 0) -> tuple[int, str]:
     """分批买木灵葫芦，返回 (确认买到几个, 日志说明)。灵魂不够就只买得起的；失败 / 被停止就带着已买到的数量结束，不重试（冷却中的等 1 秒再试）。
-    每批确认后把累计数量（含 prior = 暂停前已买的）记进 ctx.progress["n"]，被顶号暂停时存进断点，继续时扣掉。"""
+    每批确认后把累计数量（含 prior = 暂停前已买的）记进 ctx.progress["n"]，被顶号暂停时存进断点，继续时扣掉。
+    每批发出前在 ctx.progress 记见证（W_BAG / W_COUNT），这一批有了结果就删掉；被顶号时见证留在断点里，
+    继续时 settle_buy_witness 按背包里的葫芦数判断那一批算没算。背包读不到就不记见证（结果未知照旧问用户）。"""
+    base = state.bag_count(ctx.info, GOURD_ID)  # 开头读一次，之后按已确认的批数推算，不依赖会话有没有把回复记进背包
     price = gourd_price()
     if price is None:
         return 0, "商店里的木灵葫芦对不上，未购买"
@@ -88,12 +119,18 @@ def buy_gourds(ctx: TaskContext, want: int, prior: int = 0) -> tuple[int, str]:
             first = False
             if ctx.stopped or ctx.winding:
                 return bought, f"已停止，买到木灵葫芦 {bought} 个"
+            if base is not None:
+                ctx.progress[W_BAG], ctx.progress[W_COUNT] = base + bought + 1, count
             try:
                 api.buy_shop(ctx.request, SHOP_ID, count)
-            except p.AllianceError as exc:
+            except p.AllianceError as exc:  # 明确被拒 = 没买：见证作废（结果未知是 UncertainOutcome，不走这里，见证留着）
+                ctx.progress.pop(W_BAG, None)
+                ctx.progress.pop(W_COUNT, None)
                 if _cooldown(exc) and attempt < COOLDOWN_RETRIES:
                     continue
                 return bought, f"购买 {count} 个失败：{exc}；已买到木灵葫芦 {bought} 个{note}"
+            ctx.progress.pop(W_BAG, None)
+            ctx.progress.pop(W_COUNT, None)
             bought += count
             ctx.progress["n"] = prior + bought
             ctx.log(f"购买木灵葫芦 {bought}/{total}")
@@ -220,6 +257,144 @@ def catalog() -> list[tuple[int, str]]:
     return [(mid, t[0]) for mid in PETS if (t := target(mid))]
 
 
+def species(mid: int) -> frozenset[int]:
+    """这个副本捕到的宠物在背包里的编号：1 星 PetCatch.catchTargetId、2 星 UpQualityTargetId（捕捉时可能直接升 2 星）。"""
+    t = target(mid)
+    catch = data.row("PetCatch", t[1]) if t else None
+    return frozenset(n for col in ("catchTargetId", "UpQualityTargetId") if (n := state.num((catch or {}).get(col))))
+
+
+def pet_count(info, mid: int) -> int | None:
+    """背包宠物栏（bag.pet）里这种宠物有几只；宠物栏缺失、有认不出编号的宠物 → None（不猜）。"""
+    bag = info.get("bag") if isinstance(info, Mapping) else None
+    pets = bag.get("pet") if isinstance(bag, Mapping) else None
+    if isinstance(pets, Mapping):
+        pets = list(pets.values())
+    ids = species(mid)
+    if not isinstance(pets, list) or not ids:
+        return None
+    total = 0
+    for pet in pets:
+        ident = state.num(pet.get("id")) if isinstance(pet, Mapping) else None
+        if ident is None:
+            return None
+        total += ident in ids
+    return total
+
+
+# 捕捉见证（只在一次副本期间留着）：= 这一刻背包里该有的葫芦数 + 1 / 这种宠物只数 + 1（见证值必须是正整数）。
+# 扔葫芦前记“扔之前”的数，服务器确认这一扔的结果后改成“扔之后”的数，副本结算完撤掉。
+# 被顶号时见证留在断点里，重跑时 settle_catch_witness 拿重新登录读到的背包对比：
+#   葫芦少 1、宠物多 1 = 那一扔捕到了（记一只）；葫芦少 1、宠物不变 = 扔了没捕到；都没变 = 没扔（或打断的是进副本 / 结算）。
+# 客户端 CatchPetCmd：capture 应答 code 200 就 CMD_CONSUME_ITEM（葫芦不管捕没捕到都扣）+ CMD_GIVE_ITEM（捕到的宠物进背包），
+# 所以“捕到几只”能从宠物栏数出来；任务的次数本来就是“捕到几只”，按这个算不会多捕。
+def _witness_keys(mid: int) -> tuple[str, str]:
+    return f"g{mid}{RECHECK}", f"p{mid}{RECHECK}"  # 开头带字母：dungeon.settle_rechecks 只认数字开头的关卡见证，不会误收
+
+
+# 开了自动放生 / 捕到合格停止（用户 2026-12-08 定的）：进副本前还记下宠物栏里这种宠物各只的 entityId（键 s{副本}:{entityId}?left = 1），
+# 继续时宠物栏里多出来的那只就是被顶号时捕到、还没筛过的：按同一套标准筛，不合格就放生，合格且开了“捕到合格停止”就停。
+def _seen_prefix(mid: int) -> str:
+    return f"s{mid}:"
+
+
+def entity_ids(info, mid: int) -> set[str] | None:
+    """宠物栏里这种宠物的 entityId；宠物栏读不到、有这种宠物没有 entityId → None（不猜）。"""
+    bag = info.get("bag") if isinstance(info, Mapping) else None
+    pets = bag.get("pet") if isinstance(bag, Mapping) else None
+    if isinstance(pets, Mapping):
+        pets = list(pets.values())
+    ids = species(mid)
+    if not isinstance(pets, list) or not ids:
+        return None
+    out = set()
+    for pet in pets:
+        if isinstance(pet, Mapping) and state.num(pet.get("id")) in ids:
+            eid = pet.get("entityId")
+            if not isinstance(eid, str) or not eid:
+                return None
+            out.add(eid)
+    return out
+
+
+def _pet_by_entity(info, eid: str) -> dict | None:
+    bag = info.get("bag") if isinstance(info, Mapping) else None
+    pets = bag.get("pet") if isinstance(bag, Mapping) else None
+    for pet in (pets.values() if isinstance(pets, Mapping) else pets if isinstance(pets, list) else ()):
+        if isinstance(pet, dict) and pet.get("entityId") == eid:
+            return pet
+    return None
+
+
+def _mark(ctx: TaskContext, mid: int, gourds: int, owned: int | None) -> None:
+    if owned is not None:
+        wg, wp = _witness_keys(mid)
+        ctx.progress[wg], ctx.progress[wp] = gourds + 1, owned + 1
+
+
+def _unmark(ctx: TaskContext, mid: int) -> None:
+    for key in [k for k in ctx.progress if k in _witness_keys(mid) or k.startswith(_seen_prefix(mid))]:
+        ctx.progress.pop(key, None)
+
+
+def _mark_seen(ctx: TaskContext, mid: int, seen: set[str] | None) -> None:
+    if seen is not None:
+        ctx.progress.update({f"{_seen_prefix(mid)}{eid}{RECHECK}": 1 for eid in seen})
+
+
+def _unscreened(ctx: TaskContext, mid: int, name: str, prior: Mapping[str, int]) -> dict | None | str:
+    """进副本前记下的 entityId 之外、宠物栏里多出来的那只（被顶号时捕到、还没筛过）。没记 / 没多 → None；
+    少了（期间放生过）、多了不止一只、读不到 → 原因。"""
+    head = _seen_prefix(mid)
+    seen = {k[len(head): -len(RECHECK)] for k in prior if k.startswith(head) and k.endswith(RECHECK)}
+    if not seen and not any(k.startswith(head) for k in prior):
+        return None
+    now = entity_ids(ctx.info, mid)
+    if now is None:
+        return f"被顶号时捕到的{name}找不出是哪一只（读不到宠物栏），没法筛选，未继续捕捉"
+    new = now - seen
+    if not seen <= now or len(new) > 1:
+        return f"被顶号时捕到的{name}找不出是哪一只（宠物栏和进副本前对不上，期间可能在别处捕过或放生过），未继续捕捉；请登录游戏核对"
+    if not new:
+        return None
+    pet = _pet_by_entity(ctx.info, next(iter(new)))
+    return pet if pet is not None else f"被顶号时捕到的{name}读不到宠物信息，没法筛选，未继续捕捉"
+
+
+def settle_catch_witness(ctx: TaskContext, prior: Mapping[str, int]) -> tuple[dict[str, int], dict[int, dict]] | str:
+    """断点里被顶号打断的那一次副本：按重新登录读到的葫芦数和宠物只数判断那一扔捕没捕到。
+    返回 (去掉见证、补好只数的进度, {副本: 被顶号时捕到、还没筛过的那只})；读不到或对不上（期间在别处捕过 / 买过 / 放生过）→ 返回原因，不猜。"""
+    mine = {key for mid in PETS for key in _witness_keys(mid)}
+    out = {k: n for k, n in prior.items() if k not in mine and not any(k.startswith(_seen_prefix(mid)) for mid in PETS)}
+    pending: dict[int, dict] = {}
+    for mid in PETS:
+        wg, wp = _witness_keys(mid)
+        if wg not in prior and wp not in prior:
+            continue
+        found = _unscreened(ctx, mid, target(mid)[0] if target(mid) else str(mid), prior)
+        if isinstance(found, str):
+            return found
+        if found is not None:
+            pending[mid] = found
+        t = target(mid)
+        name = t[0] if t else str(mid)
+        before_g, before_p = prior.get(wg, 0) - 1, prior.get(wp, 0) - 1
+        counts = [state.bag_count(ctx.info, item) for item in (t[2] if t else ())]
+        now_g = None if not counts or None in counts else sum(counts)
+        now_p = pet_count(ctx.info, mid)
+        if before_g < 0 or before_p < 0 or now_g is None or now_p is None:
+            return f"被顶号时那一次{name}捕没捕到确认不了（读不到背包里的葫芦或宠物数量，或断点不完整），未继续捕捉"
+        if (now_g, now_p) == (before_g - 1, before_p + 1):
+            out[str(mid)] = out.get(str(mid), 0) + 1
+            ctx.log(f"被顶号时那一次捕到了{name}（葫芦 {before_g} → {now_g}，{name} {before_p} → {now_p} 只），记一只")
+        elif now_p == before_p and now_g in (before_g, before_g - 1):
+            ctx.log(f"被顶号时那一次没捕到{name}（葫芦 {before_g} → {now_g}，{name}仍是 {now_p} 只），接着捕")
+        else:
+            return (f"被顶号时那一次{name}捕没捕到确认不了（葫芦 {before_g} → {now_g}，{name} {before_p} → {now_p} 只，"
+                    "期间可能在别处捕过、买过或放生过），未继续捕捉；请登录游戏核对后再执行")
+    return out, pending
+
+
 def _settle_room(req, client: int, server: int, caught: bool, name: str, count: int) -> None:
     """按失败结算，不增加 passNum。已确认捕到时，结算的异常要带上这一点：继续运行不能重抓一只。"""
     try:
@@ -235,12 +410,29 @@ def _settle_room(req, client: int, server: int, caught: bool, name: str, count: 
 
 
 def catch_once(ctx: TaskContext, mid: int, name: str, pet_id: int, left: dict[int, int], gains: dungeon.Gains, notes: list[str],
-               captured_before: int, flt, verdicts: list) -> tuple[bool, str | None]:
+               captured_before: int, flt, verdicts: list, owned: int | None = None,
+               seen: set[str] | None = None) -> tuple[bool, str | None]:
     """进一次副本捕捉。返回 (是否捕到, 停止原因)；停止原因为 None 表示可以继续下一次。
-    flt：筛选条件（None = 不筛）；捕到时把 (check 的结果…, 宠物实体) 追加进 verdicts。"""
-    session = ctx.session
+    flt：筛选条件（None = 不筛）；捕到时把 (check 的结果…, 宠物实体) 追加进 verdicts。
+    owned：背包里这种宠物现在几只（None = 不留见证，被顶号照旧问用户）；见证规则见 ``_witness_keys`` 上的说明。"""
     if ctx.stopped:
         return False, "已被用户停止"
+    try:
+        _mark_seen(ctx, mid, seen)  # 开了自动放生 / 捕到合格停止才有（见 _seen_prefix）
+        result = _catch_room(ctx, mid, name, pet_id, left, gains, notes, captured_before, flt, verdicts, owned)
+    except UncertainOutcome:
+        raise  # 见证留在 ctx.progress 里，随断点保存
+    except BaseException:
+        _unmark(ctx, mid)
+        raise
+    _unmark(ctx, mid)
+    return result
+
+
+def _catch_room(ctx: TaskContext, mid: int, name: str, pet_id: int, left: dict[int, int], gains: dungeon.Gains, notes: list[str],
+                captured_before: int, flt, verdicts: list, owned: int | None) -> tuple[bool, str | None]:
+    session = ctx.session
+    _mark(ctx, mid, sum(left.values()), owned)
 
     def req(route: str, body=None):
         response = ctx.request(route, body)
@@ -290,6 +482,7 @@ def catch_once(ctx: TaskContext, mid: int, name: str, pet_id: int, left: dict[in
             if caught:
                 # 捕获成功已由服务器确认；即使随后失败结算中断，继续运行也不能重抓一只。
                 ctx.progress[str(mid)] = captured_before + 1
+            _mark(ctx, mid, sum(left.values()), None if owned is None else owned + caught)  # 这一扔有结果了：见证改成扔之后的数
     finally:
         if settle_room:
             _settle_room(req, client, server, caught, name, captured_before + 1)
@@ -337,25 +530,66 @@ def _reject(ctx: TaskContext, tally: _Tally, ok: bool | None, reason: str, pet, 
 
 
 def _catch_kind(ctx: TaskContext, mid: int, name: str, pet_id: int, times: int, left: dict[int, int], done: int, use,
-                gains: dungeon.Gains, parts: list[str]) -> str | None:
-    """捕一种宠物，直到次数够了或该停。战果写进 parts，返回停止原因。"""
+                gains: dungeon.Gains, parts: list[str], unscreened: dict | None = None) -> str | None:
+    """捕一种宠物，直到次数够了或该停。战果写进 parts，返回停止原因。
+    unscreened：被顶号时捕到、还没筛过的那只（settle_catch_witness 找出来的，已算在 done 里）：先按同一套标准筛它。"""
     free = use is not None and use.get("release") is True  # 自动放生不合格的：默认关，筛选里的开关
     first = use is not None and use.get("stop") is True  # 捕到合格停止：默认关，筛选里的开关
     tally, stop = _Tally(done), None
+    # 背包里这种宠物几只：开头读一次，之后按确认捕到 / 放生的只数推算。
+    # 开了自动放生 / 捕到合格停止时还要记下各只的 entityId（seen），被顶号后才认得出哪只是新捕的、还没筛过；读不到就不留见证（照旧问用户）
+    owned = pet_count(ctx.info, mid)
+    seen = entity_ids(ctx.info, mid) if free or first else None
+    if (free or first) and seen is None:
+        owned = None
+    if unscreened is not None and use is not None:  # seen / owned 是重新登录读的，已经含这只
+        ok, reason = check(unscreened, use)
+        head = "被顶号时捕到的那只"
+        if ok is True:
+            tally.got += 1
+            tally.details.append(f"{head} 合格：{detail(unscreened)}")
+        else:
+            freed = tally.freed
+            note, halt = _reject(ctx, tally, ok, reason, unscreened, [head], free)
+            tally.details.append(note)
+            if tally.freed > freed:  # 放掉了：宠物栏里没有它了
+                owned = None if owned is None else owned - 1
+                if seen is not None:
+                    seen.discard(unscreened.get("entityId"))
+            if halt:
+                parts.append(tally.summary(name, True))
+                return f"{name}：{halt}"
+        ctx.log(f"{name}：{tally.details[-1]}")
+        if first and tally.got:
+            ctx.log(f"{name}：捕到合格的了，停止")
+            parts.append(tally.summary(name, True))
+            return None
     while tally.done < times:
         if ctx.stopped:
             stop = f"{name}：已被用户停止"
             break
         notes: list[str] = []
         verdicts: list[tuple[bool | None, str]] = []
-        caught, why = catch_once(ctx, mid, name, pet_id, left, gains, notes, tally.done, use, verdicts)
+        caught, why = catch_once(ctx, mid, name, pet_id, left, gains, notes, tally.done, use, verdicts, owned, seen)
         ok, reason, pet = verdicts[0] if verdicts else (True, "", None)
         tally.done += caught
+        owned = None if owned is None else owned + caught
+        if caught and seen is not None:
+            eid = pet.get("entityId") if isinstance(pet, dict) else None
+            if isinstance(eid, str) and eid:
+                seen.add(eid)
+            else:  # 认不出新捕的是哪一只：之后不留见证，被顶号照旧问用户
+                seen = owned = None
         if caught:
             ctx.progress[str(mid)] = tally.done  # 只记服务器明确确认捕到的宠物
         if caught and use is not None and ok is not True:
             caught = False
+            freed = tally.freed
             note, halt = _reject(ctx, tally, ok, reason, pet, notes, free)
+            if tally.freed > freed:  # 放掉了：宠物栏里没有它了
+                owned = None if owned is None else owned - 1
+                if seen is not None:
+                    seen.discard(pet.get("entityId"))
             why = why or halt
             notes = [note]
         elif caught and use is not None and isinstance(pet, dict):
@@ -391,7 +625,7 @@ def _with_summary(parts: list[str], text: str) -> str:
     return "捕到 " + "、".join(parts) + "；" + text if parts else text
 
 
-@task(ID, "宠物捕捉", writes={dungeon.R_CREATE, dungeon.R_FINISH, R_CAPTURE, R_FREE}, group="周常", times_max=MAX_TIMES, times_default=1,
+@task(ID, "宠物捕捉", keys={"filters"}, writes={dungeon.R_CREATE, dungeon.R_FINISH, R_CAPTURE, R_FREE}, group="周常", times_max=MAX_TIMES, times_default=1,
       choices=Choices(catalog, "宠物", cols=4, limit=1,
                       caption="选要捕捉的宠物；行上的次数 = 最多捕到几只（合不合格都算）"))
 def run(ctx: TaskContext) -> TaskResult:
@@ -406,9 +640,12 @@ def run(ctx: TaskContext) -> TaskResult:
         return targets
     if times == 0:
         return TaskResult(ID, SKIPPED, "次数留空，不执行")
-    prior = dungeon.resume_done(ctx)
+    settled = settle_catch_witness(ctx, dungeon.resume_done(ctx))  # 被顶号打断的那一扔：按背包里的葫芦和宠物数判断
+    if isinstance(settled, str):
+        return TaskResult(ID, BLOCKED, settled)
+    prior, unscreened = settled
     ctx.progress.update(prior)
-    if all(prior.get(str(mid), 0) >= times for mid, *_rest in targets):
+    if not unscreened and all(prior.get(str(mid), 0) >= times for mid, *_rest in targets):
         return TaskResult(ID, SUBMITTED, "暂停前已经捕到设置的次数")
     filters = ctx.options.get("filters")  # 筛选按宠物各记各的：{"10001": {...}, "10002": {...}}
     filters = filters if isinstance(filters, dict) else {}
@@ -427,13 +664,14 @@ def run(ctx: TaskContext) -> TaskResult:
                     return TaskResult(ID, BLOCKED, _with_summary(parts, f"读不到背包里的葫芦数量，{name}未执行"))
                 left[item] = n
             done = prior.get(str(mid), 0)
-            if done >= times:
+            pending = unscreened.get(mid) if use is not None else None
+            if pending is None and done >= times:
                 parts.append(f"{name}×{done}（暂停前已完成）")
                 continue
-            if not any(left.values()):
+            if pending is None and not any(left.values()):
                 ctx.log(f"{name}：没有葫芦，跳过")
                 continue
-            stop = _catch_kind(ctx, mid, name, pet_id, times, left, done, use, gains, parts)
+            stop = _catch_kind(ctx, mid, name, pet_id, times, left, done, use, gains, parts, pending)
             if stop and not stop.endswith("葫芦用完了"):
                 break
             stop = None  # 葫芦用完只影响这种宠物，下一种用的是别的葫芦
@@ -454,7 +692,7 @@ def run(ctx: TaskContext) -> TaskResult:
 BUY_ID = "pet_gourd_buy"
 
 
-@task(BUY_ID, "购买木灵葫芦", writes={R_BUY}, spends={R_BUY}, group="周常")
+@task(BUY_ID, "购买木灵葫芦", keys={"buy"}, writes={R_BUY}, spends={R_BUY}, group="周常")
 def run_buy(ctx: TaskContext) -> TaskResult:
     raw = ctx.options.get("buy")
     want = 0 if raw in (None, "") else state.num(raw)
@@ -462,7 +700,9 @@ def run_buy(ctx: TaskContext) -> TaskResult:
         return TaskResult(BUY_ID, BLOCKED, f"数量必须在 0–{BUY_MAX} 之间（留空不买），未执行")
     if want == 0:
         return TaskResult(BUY_ID, SKIPPED, "数量留空，不购买")
-    prior = dungeon.resume_done(ctx).get("n", 0)  # 被顶号暂停前已买到的：从设置的数量里扣掉
+    prior = settle_buy_witness(ctx, dungeon.resume_done(ctx))  # 被顶号暂停前已买到的：从设置的数量里扣掉
+    if isinstance(prior, str):
+        return TaskResult(BUY_ID, BLOCKED, prior)
     ctx.progress["n"] = prior
     if want <= prior:
         return TaskResult(BUY_ID, SUBMITTED, f"暂停前已经买够（{prior} 个）")

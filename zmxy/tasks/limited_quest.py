@@ -7,6 +7,8 @@
 * 领取（本任务最后执行，等前面的副本打完再刷新）：status==2 → ``commitQuest {qId}``。
 * 龙宫寻宝的龙宫任务（``DragonTreasureTask`` 表）不需要接取：info.quest 里 status==2 的直接 ``commitQuest``（客户端 GameTaskMediator 也是这样领）。
 任务条件本身（打噩梦副本、打九宫玄塔）由日常 / 其他任务去打，这里只汇报“还有几个没完成”。
+
+被顶号打断（recheck）：接取只接服务器上还没接的，领取前先刷新只领 status==2 的，做过的那一步不会再做。
 """
 
 from __future__ import annotations
@@ -80,7 +82,7 @@ def accept(ctx: TaskContext) -> TaskResult | None:
     return None
 
 
-@task(ID, "限时任务", writes={quest.R_ACCEPT, quest.R_COMMIT}, group="活动", prelude=accept, last=True, window=lambda now: bool(open_quests(now)))
+@task(ID, "限时任务", writes={quest.R_ACCEPT, quest.R_COMMIT}, group="活动", prelude=accept, last=True, recheck=True, window=lambda now: bool(open_quests(now)))
 def run(ctx: TaskContext) -> TaskResult:
     note = ctx.session.carry.pop(ID, "")
     accept_failed = ctx.session.carry.pop(f"{ID}:accept_failed", "") == "yes"

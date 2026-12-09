@@ -12,20 +12,19 @@ from ..tasks.events import double11_dog
 from ..tasks import arena, boss_raid, last_rewards, pet_catch, refine, time_boat, warehouse_sync
 from ..widgets import (ACCENT, SUB, TEXT, WARN, Card, Chip, Field, FlowLayout, RButton, Segmented, Switch, elide_label, font, hbox, hint, label, scroll_page, set_fg, tip, vbox)
 from .parts import TaskRow
-from .rules import DISPLAY_ORDER, DISPLAY_RANK, GROUP_ORDER, HIDDEN, LIMITED, OPEN_HOURS, TONGTIAN, WEEKLY, WEEKLY_BOTTOM
+from .rules import DISPLAY_ORDER, DISPLAY_RANK, GROUP_ORDER, LIMITED, TONGTIAN, WEEKLY, has_weekly_switch, is_weekly_run
 
 
 SHORT_TITLES = {"teacher_trial": "师徒·师傅", "teacher_trial_student": "师徒·徒弟", "pet_arena_apply": "斗宠报名",
                 "arena_apply": "竞技场报名", "uid_lookup": "UID查询"}  # 周常页上写短一点的任务名（日志里照旧用全名）
 GROUP_NOTES = {  # 组名旁边“说明”里的文字
     "其他": "账号级任务：每个账号做一次，用行上“选存档”选的存档，不看上面选的范围。",
-    "已结束": "档期已过，或这个存档已经做完（云梯、玄女战记、登录有礼）。识别时开关已关掉，要做可以手动再开。",
+    "已结束": "档期已过，或这个存档已经做完（云梯、玄女战记、登录有礼、秋枫盛典满级且奖励领完）。识别时开关已关掉，要做可以手动再开。",
 }
 WEEKLY_LAYOUT = (  # 周常那一块的摆放顺序（两个一行，同类挨着）：师徒 / 留次数的塔 / 副本 / 商店；摘要长的独占一行放最后
     "teacher_trial", "teacher_trial_student", "demon_tower", "ten_jue", "ancient_wilderness", "tree_king_nightmare",
     "limited_time_shop", "fairy_flag_shop", "star_maze", "last_rewards", "world_boss")
 WEEKLY_WIDE = ("world_boss",)  # 摘要长（存档·档位·祖巫），半行放不下：独占一行；上届奖励的摘要缩短后和星斗幻境并排（autoconfig.short_reward）
-WEEKLY_MODULES = (time_boat.ID, pet_catch.ID, pet_catch.BUY_ID, pet_catch.star_seal.ID, "pet_cultivation")  # 周常页里有自己的模块，不进通用任务表
 
 
 def two_columns(card: Card) -> QGridLayout:
@@ -132,7 +131,7 @@ class PagesMixin:
     def _build_weekly_page(self, page: QVBoxLayout) -> None:
         """周常页：一行两个任务，各列上下对齐（任务名 | 选了什么 | 选择按钮 | 次数 | 执行 | 自动执行开关）。
         时光之舟、宠物捕捉是自己的模块；UID 查询放最底下。"""
-        specs = [sp for sp in self.specs.values() if sp.group == WEEKLY and sp.id not in WEEKLY_MODULES + WEEKLY_BOTTOM + HIDDEN + OPEN_HOURS]
+        specs = [sp for sp in self.specs.values() if is_weekly_run(sp)]  # 和“自动配置并执行”、手机执行器同一条（rules）
         specs.sort(key=lambda sp: (WEEKLY_LAYOUT.index(sp.id) if sp.id in WEEKLY_LAYOUT else len(WEEKLY_LAYOUT),
                                    DISPLAY_RANK.get(sp.id, len(DISPLAY_ORDER))))
         self.weekly_ids = [sp.id for sp in specs if sp.times_max]
@@ -254,7 +253,7 @@ class PagesMixin:
             box.addWidget(self.count_vars[spec.id])
             cells["count"] = count
         self.exec_btns[spec.id] = cells["exec"] = RButton("执行", lambda t=spec.id: self.start(only=t), "side", height=22, size=9, width=44)
-        if switch and spec.id in self.weekly_run_ids and not spec.account_wide:  # 世界Boss有自己的定时，没有开关
+        if switch and has_weekly_switch(spec):  # 世界Boss有自己的定时，没有开关（规则在 rules，控制接口、手机执行器也看它）
             self.weekly_vars[spec.id] = cells["switch"] = Switch(False, self.save_weekly)
         return cells
 

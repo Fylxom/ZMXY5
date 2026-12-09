@@ -8,7 +8,8 @@
   都扫不了、或者扫到一半能量用完，就改手打 8 号位（斗宠没有 8 号位用 1 号位；竞技场没有 8 号位就停），冷却按手打的算；
   改手打的原因写进最终结果。这次改手打**不会改存设置**（旧版会改存）。
 * 指定（手打）：每次都打“选择”里填的那个人（对方 UID + 角色编号 → ``UID_r编号``，就是推荐列表里的 ``rid``、``targetId``）；
-  不要求在推荐的 8 人里。查不到对方资料（没报名等）或服务器不让打 → 剩下的次数改打榜首，结果记“已阻止”（橙色，不显示绿色；2026-11-14 用户要求）。
+  不要求在推荐的 8 人里。查不到对方资料（没报名等）或开打被拒 → 剩下的次数改打榜首，结果记“已阻止”（橙色，不显示绿色；2026-11-14 用户要求）；
+  改打榜首也照常隔 10 秒（下一步再打），并按重读的服务器次数再核一遍总数（只减不加）。已开打、结算被拒 → 停下，不改打榜首（这一场可能已扣次数）。
 * 榜首 / 榜尾（都是手打）：榜首挑战前 8 位里战力最高的（``strongest``，战力读不到就 1 号位），
   榜尾挑战战力最低的（``weakest``，战力读不到就打最后一位）；设置里存的值榜首是 ``manual``（原“手打”，含义没变）、榜尾是 ``bottom``。
   ``beginArenaBattle`` → ``endArenaBattle {targetId, win:1}``；
@@ -21,6 +22,9 @@
 最终结果并入任务行。单独运行（没经过前置步骤，如测试）时 ``run`` 里直接全部打完。
 
 **任务行**：每做完一次就更新进度（``Job.show``）；打满最后一次当场结束并显示最终结果（``Job.finish`` → ``ctx.report``），不等收尾。
+
+**被顶号打断（recheck）**：继续时 ``Job.begin`` 重新读服务器的今日已用次数和扫荡能量，总数按服务器剩下的免费次数算（不用设置的固定次数），
+被打断的那一场扣了次数就少打一场；只打免费次数，不会多花。
 """
 
 from __future__ import annotations
@@ -32,7 +36,9 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from .. import api, daycut, protocol as p, state
-from ..core import BLOCKED, PROGRESS, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, load_tasks, task
+from ..core import (BLOCKED, PAUSED, PROGRESS, SKIPPED, SUBMITTED, InterleavedKick, TaskContext, TaskResult, UncertainOutcome, is_kicked,
+                    load_tasks, task)
+from ..taskdef import KICK_RECHECK_HINT
 
 SWEEP_COST = 4
 SWEEP_GAP, CHALLENGE_GAP = 1.0, 10.0
@@ -44,6 +50,10 @@ _ENTITY_KEYS = ("entityId", "entity_id")
 _SWEEP_REFUSED = ("不能扫荡", "无法扫荡", "不可扫荡", "不能速通", "无法速通", "不符合扫荡条件", "速通条件", "已报名")
 _TARGET_GONE = ("不能挑战", "无法挑战", "不可挑战", "不存在", "已被挑战", "已经挑战", "已挑战过", "不在榜", "已失效", "无效目标")
 _SUBJECT = ("目标", "对手", "对方", "该玩家", "玩家不存在")
+
+
+class Unsettled(p.AllianceError):
+    """开打（beginArenaBattle）已成功、结算（endArenaBattle）被服务器拒绝：这一场已开始，可能已扣次数，不能再改打别人。"""
 
 
 @dataclass(frozen=True)
@@ -269,6 +279,7 @@ class Job:
         self.reported = False  # 最终结果已经作为任务结果交出去了
         self.last: float | None = None  # 本活动上一次挑战/扫荡完成的时刻（monotonic）；两个活动各算各的冷却
         self.fresh = True  # self.recs 是不是上一次操作之后的最新推荐
+        self.recount = False  # 指定对手改打榜首后，下一次重读推荐时按服务器的剩余次数再核一遍总数
 
     def begin(self) -> None:
         """读状态、算次数。能直接得出结果（跳过/阻止）就设置 self.result。"""
@@ -353,6 +364,11 @@ class Job:
         self.result = TaskResult(self.a.id, status, f"{text}；{stop}" if stop else text)
         self.ctx.report(self.result)  # 任务行马上显示最终状态，不等收尾
 
+    def pause(self, why: str) -> None:
+        """穿插着打时被顶号：记成暂停（任务行马上显示，断点里留着它），继续时按服务器次数接着打。"""
+        self.result = TaskResult(self.a.id, PAUSED, f"{why}；{KICK_RECHECK_HINT}")
+        self.ctx.report(self.result)
+
     def take(self) -> TaskResult | None:
         """还没交出的最终结果（交出后标记，不重复交）。"""
         if self.result is None or self.reported:
@@ -383,7 +399,11 @@ class Job:
             if self.target and str(tid) == self.target:  # 改打榜首后别把榜首的名字记成指定对手的
                 self.target_name = str(next((row[k] for k in _NAME_KEYS if row.get(k)), "") or "")
             ctx.request(a.begin, {})
-            self._feat(ctx.request(a.end, {"targetId": tid, "win": 1}), row, "手打")
+            try:
+                ended = ctx.request(a.end, {"targetId": tid, "win": 1})
+            except p.AllianceError as exc:
+                raise Unsettled(str(exc)) from exc
+            self._feat(ended, row, "手打")
         finally:
             self.last = time.monotonic()
 
@@ -440,20 +460,34 @@ class Job:
         if self.target and not self.fallback:  # 指定对手：不看推荐列表，每次都打同一个人；打不了改打榜首
             try:
                 self._fight({"rid": self.target})
-            except p.AllianceError as exc:
-                self.fallback = f"指定对手打不了（{exc}），剩下的改打榜首"
-                self.mode = MANUAL  # 接着往下走榜首（推荐列表在 begin 里读过；之后每次照常重读）
-            else:
-                self.fought += 1
-                self._counted()
+            except Unsettled as exc:  # 已开打、结算被拒：这一场可能已扣次数，停下，不改打榜首
+                self.finish(f"第 {self.done + 1} 场已开始但结算被拒：{exc}；不再继续，请登录游戏核对")
                 return
+            except p.AllianceError as exc:  # 还没开打（查对手资料 / 开打被拒）：剩下的改打榜首，下一步（隔 10 秒）再打
+                self.fallback = f"指定对手打不了（{exc}），剩下的改打榜首"
+                self.mode = MANUAL
+                self.fresh, self.recount = False, True  # 下一步重读推荐，并按服务器的次数再核一遍
+                return
+            self.fought += 1
+            self._counted()
+            return
         if not self.fresh:  # 上一次操作后对手已变，重读推荐后再挑
             try:
-                self.recs = targets(api.arena_info(self.ctx.request, pet=self.a.pet))
+                resp = api.arena_info(self.ctx.request, pet=self.a.pet)
             except p.AllianceError as exc:
                 self.finish(f"刷新对手列表失败：{exc}")
                 return
-            self.fresh = True
+            self.recs, self.fresh = targets(resp), True
+            if self.recount:  # 指定对手开打被拒后：服务器的剩余次数比算的少（那次被拒也扣了）就按服务器的，只减不加
+                self.recount = False
+                left = free_left(self.a, resp, self.ctx.info, self.ctx.now)
+                if left is None:
+                    self.finish("改打榜首前无法确认剩余免费次数，未手打")
+                    return
+                self.total = min(self.total, self.done + left)
+                if self.done >= self.total:
+                    self.finish()
+                    return
         slot = self._manual_slot()
         if slot is None:
             self.finish("服务器未返回 8 号位推荐目标，未手打")
@@ -463,6 +497,9 @@ class Job:
             return
         try:
             self._fight(self.recs[slot - 1])
+        except Unsettled as exc:
+            self.finish(f"第 {self.done + 1} 场已开始但结算被拒：{exc}；不再继续，请登录游戏核对")
+            return
         except p.AllianceError as exc:
             self.finish(f"手打失败：{exc}")
             return
@@ -519,13 +556,20 @@ class Scheduler:
         if self.busy:  # 步骤里的请求又触发穿插点：不嵌套
             return
         self.busy = True
+        host = self.session._spec  # 穿插时是当时正在跑的那个任务
         try:
             with self.bound():
                 try:
                     job.step()
                 except UncertainOutcome as exc:
                     done = "、".join(f"{j.a.title}已挑战 {j.done} 次" for j in self.jobs.values() if j.total)
-                    raise UncertainOutcome(f"{done}；{exc}") from exc
+                    if not is_kicked(exc) or (host is not None and host.id in self.jobs):  # 自己的步骤：执行器按 recheck 处理
+                        raise UncertainOutcome(f"{done}；{exc}") from exc
+                    # 穿插在别的任务里被顶号：竞技场/斗宠继续时重读服务器上的次数（recheck），记成暂停；当时那个任务的请求还没发
+                    for j in self.live():
+                        j.pause(f"{done}；{exc}")
+                    self.session.hook(ID_HOOK, None)
+                    raise InterleavedKick(f"{done}；{exc}", self.jobs) from exc
                 except p.AllianceError as exc:
                     job.finish(f"出错：{exc}")
         finally:
@@ -542,7 +586,11 @@ class Scheduler:
             if job.ctx.winding and not job.ctx.stopped:
                 continue
             if job.ctx.stopped or job.ready_at() <= now:
-                self.run_step(job)
+                bag_full = self.session.bag_full
+                try:
+                    self.run_step(job)
+                finally:  # 穿插着打时碰到背包满记在竞技场自己的结果里（job.finish），不能算到当时正在跑的别的任务头上
+                    self.session.bag_full = bag_full
 
     def wait_then_step(self, job: Job, ctx: TaskContext) -> bool:
         """等到 job 能发为止（等的时候不穿插别的）再发一步。返回 False = 等待时被用户停止。"""
@@ -604,10 +652,10 @@ def finale(ctx: TaskContext, a: Arena) -> TaskResult | None:
 
 def _register(a: Arena) -> None:
     both = (ARENA, PET_ARENA) if a is ARENA else (a,)  # 竞技场任务也要替斗宠打，路由两边都要声明
-    @task(a.id, a.title, reads={x.info for x in both} | {x.details for x in both},
+    @task(a.id, a.title, keys={"target_uid", "target_role"}, reads={x.info for x in both} | {x.details for x in both},
           writes={r for x in both for r in (x.sweep, x.begin, x.end)},
           modes=tuple(MODES), mode_default=SWEEP, mode_note=MODE_NOTE,
-          prelude=lambda ctx: prelude(ctx, a), prelude_late=True, finale=lambda ctx: finale(ctx, a))
+          prelude=lambda ctx: prelude(ctx, a), prelude_late=True, finale=lambda ctx: finale(ctx, a), recheck=True)
     def run(ctx: TaskContext) -> TaskResult:
         return run_arena(ctx, a)
 

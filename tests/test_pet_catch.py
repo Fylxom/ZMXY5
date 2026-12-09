@@ -3,10 +3,10 @@
 import unittest
 from unittest import mock
 
-from zmxy import login, protocol as p
-from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
+from zmxy import protocol as p
+from zmxy.core import TaskContext, UncertainOutcome, load_tasks
 from zmxy.tasks import pet_catch
-from tests.support import FakeConn, run_daily as run
+from tests.support import FakeConn, new_session, run_daily as run
 
 CREATE = "scene.copyHandler.createSinglePlayerCopy"
 FINISH = "scene.copyHandler.finishSingleCopy"
@@ -59,9 +59,7 @@ class PetCatchTests(unittest.TestCase):
             return {}
 
         info = {"spirit": 10 ** 9}
-        s = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info = FakeConn({buy: kick}), info
-        s._link = login.Link(s._conn, s.config, [], {"time": 1_000_000})
+        s = new_session(FakeConn({buy: kick}), info, now=1_000_000, records=[])
         spec = load_tasks()["pet_gourd_buy"]
         s.bind(spec)
         ctx = TaskContext(s, {"buy": "25000"})

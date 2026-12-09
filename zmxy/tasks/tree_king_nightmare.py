@@ -5,12 +5,16 @@
 → 逐项 ``getDungeonWingReward {index}`` 领取 → ``endDungeonWing {win:0, 战斗计数…}``（客户端退出战斗就是发 ``win:0``）。
 结算本身不发宝箱，所以 drop 缺失/为空/领取失败都不结算。没有选项：每次按服务器剩余次数打完（再查一次确认还有次数才继续）。
 购买次数的路由（``buyDungeonWingCnt``）由 guard 拒绝。
+
+被顶号打断：每开一场前在断点里记见证 ``n?left`` = 开打前服务器的剩余次数 ``cnt``；继续时重新读到的次数少了 = 那一场已扣次数，
+记成打过（同 ``_count_dropped``），不再补；没少 = 重打；读不到就不开打。
 """
 
 from __future__ import annotations
 
 from .. import data, dungeon, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..taskdef import RECHECK
 
 ID = "tree_king_nightmare"
 R_ID = "scene.copyHandler.getDungeonWingId"
@@ -19,6 +23,7 @@ R_END = "scene.copyHandler.endDungeonWing"
 R_REWARD = "scene.copyHandler.getDungeonWingReward"
 END_BODY = {"win": 0, "maxCombo": 0, "killMonsterCnt": 0, "useMagicWeaponCnt": 0, "useBossCardCnt": 0}
 MAX_RUNS = 2  # 次数输入框的上限
+WITNESS = "n" + RECHECK  # 断点里的见证：开这一场前服务器的剩余次数
 
 
 def bosses() -> dict[int, str]:
@@ -38,7 +43,10 @@ def current(ctx: TaskContext) -> tuple[int, int]:
 
 def run_once(ctx: TaskContext, gains: dungeon.Gains) -> None:
     """打一次。失败抛 dungeon.Stop；成功返回即已结算。"""
-    response = ctx.request(R_BEGIN, {})
+    try:
+        response = ctx.request(R_BEGIN, {})
+    except p.AllianceError as exc:  # 开打被拒：转成停止，前面已结算的场次和奖励照常写进结果
+        raise dungeon.Stop(f"开打被拒：{exc}；未结算") from exc
     gains.add(response, ctx.session.drain_pushes())
     drops = response.get("drop")
     if not isinstance(drops, list) or not any(d is not None for d in drops):
@@ -88,10 +96,17 @@ def run(ctx: TaskContext) -> TaskResult:
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"无法确认当前妖王和剩余次数：{exc}；未创建")
     name = bosses()[mid]
+    resume = dungeon.resume_done(ctx)
+    prior = resume.get("n", 0)  # 暂停前已打完的次数
+    if WITNESS in resume:  # 被顶号打断的那一场：按刚读到的剩余次数判断扣没扣
+        if left < resume[WITNESS]:
+            prior += 1
+            ctx.log(f"被顶号时那一场已经扣了次数（剩余 {resume[WITNESS]} → {left}），记成打过，不重打")
+        else:
+            ctx.log(f"被顶号时那一场没有扣次数（剩余仍是 {left}），重打")
     if left <= 0:
         return TaskResult(ID, SKIPPED, f"{name}今日次数已用完")
     gains, done, why = dungeon.Gains(), 0, None
-    prior = dungeon.resume_done(ctx).get("n", 0)  # 暂停前已打完的次数
     ctx.progress["n"] = prior
     times -= prior
     if times <= 0:
@@ -110,13 +125,16 @@ def run(ctx: TaskContext) -> TaskResult:
             if again != mid or remaining <= 0:
                 break
             have = remaining
+        ctx.progress[WITNESS] = have  # 见证：被顶号时留在断点里，继续时按服务器次数判断这一场算没算
         try:
             run_once(ctx, gains)
         except dungeon.Stop as stop:
+            ctx.progress.pop(WITNESS, None)
             why = str(stop)
             if _count_dropped(ctx, have):  # 次数已扣：没结算也算一次，继续（断点）时不再补
                 ctx.progress["n"] = prior + done + 1
             break
+        ctx.progress.pop(WITNESS, None)
         done += 1
         ctx.progress["n"] = prior + done
         ctx.log(f"{name} {done}/{left}")

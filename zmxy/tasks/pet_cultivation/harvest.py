@@ -50,8 +50,7 @@ def _start(ctx, journal, info, lv, goal, capture_mid, plan):
     if own <= 0 and warehouse_count(info, rules.FORGET_FLOWER) <= 0:
         raise Halt('背包和仓库都没有去灵花，未捕捉或刷图')
     journal.initialize(map=lv.mid, captureMap=capture_mid, goal=goal, **plan,
-                       autoRelease=ctx.options.get('auto_release') is True,
-                       cleanupRejected=ctx.options.get('cleanup_rejected') is True,
+                       autoRelease=True, cleanupRejected=True,  # 用户 2026-12-04：两个放生开关删掉，一律放（只放本轮新捕的）
                        pets={}, selected={}, harvested=0, loan=0, ownFlowers=own, bought=0, fields=0,
                        captureAttempts=0, pending=None, field=None, status='running')
     ctx.session.begin_cultivation_capture_tracking(run_id=journal.run_id, capture_mid=capture_mid)
@@ -63,9 +62,6 @@ def _check_resume(ctx, journal, goal, capture_mid, plan):
         raise Halt('刷取目标、VIP档位或角色槽与断点不符，未重开捕捉')
     if d.get('captureMap', rules.CAPTURE_PET) != capture_mid:
         raise Halt('捕捉种类与断点不符，未混用宠物或重开捕捉')
-    # 续跑只能关掉放生开关，不能打开。
-    d['autoRelease'] = d['autoRelease'] and ctx.options.get('auto_release') is True
-    d['cleanupRejected'] = d['cleanupRejected'] and ctx.options.get('cleanup_rejected') is True
 
 
 def _pause(ctx, journal, engine, detail):

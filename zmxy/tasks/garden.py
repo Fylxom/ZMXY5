@@ -13,6 +13,8 @@
 三个写请求的请求体都是客户端的 ``removeCdParam`` + ``targetId``：``{plantId, soilIndex, ticket, targetId}``。``ticket`` 是“立即成熟”的点券数，
 只有 ``matureWithTicket`` 用得上（那条路由不声明，守卫也会拦）；这里一律填 0。客户端浇灌时这个字段不是 0，服务器认不认 0 **没在真机上验证**。
 每一步都以响应里的新 ``garden`` 为准：采摘后 ``pickNum`` 没变、铲除后地块还在、浇灌后 ``wateringNum`` 没加，就停止不重发。
+
+被顶号打断（recheck）：重跑重新读药园（``pickNum`` / 地块）、今日仙露已用次数和每棵的浇灌次数，做过的那一步不会再做。
 """
 
 from __future__ import annotations
@@ -175,11 +177,10 @@ class _Watering:
                 return garden
             if why := daycut.reason(ctx.session):
                 raise _Halt(why, watered=self.done)
-            ctx.session.spent[(ID,)] += 1  # 先占用：请求发出后可能已经用掉，不退回
             try:
-                response = _act(ctx, R_WATER, garden, index, soil)
+                with ctx.session.claim((ID,)):  # 先占用：请求发出后可能已经用掉；服务器明确拒绝才退回
+                    response = _act(ctx, R_WATER, garden, index, soil)
             except p.AllianceError as exc:
-                ctx.session.spent[(ID,)] -= 1  # 服务器明确拒绝 = 没用掉
                 self.refused += 1
                 ctx.log(f"浇灌{plant_name(soil)}被拒绝：{exc}")
                 return garden
@@ -267,7 +268,7 @@ def water(ctx: TaskContext, me: Any, now: int) -> tuple[int, str]:
     return job.finish()
 
 
-@task(ID, "联盟药园", reads={R_INFO, R_LIST, R_FRIEND, p.ROUTE_LEAGUE_INFO}, writes={R_PICK, R_UPROOT, R_WATER}, group="周常")
+@task(ID, "联盟药园", reads={R_INFO, R_LIST, R_FRIEND, p.ROUTE_LEAGUE_INFO}, writes={R_PICK, R_UPROOT, R_WATER}, group="周常", recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "用户停止，未处理药园")

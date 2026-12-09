@@ -2,6 +2,7 @@
 
 OnlineReward 按 nextTaskId 顺序解锁：领一档刷新一次，遇到未就绪的不越级提交。
 领了一部分但后续未就绪或被停止时返回 blocked，保留已确认收益。
+被顶号打断（recheck）：重跑开头先刷新，按服务器的任务状态跳过已领的档，服务器回“已领取”也按领过算；领取不花东西。
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ ID = "online_welfare"
 WAIT_MAX = 1260  # 一档最多等这么久（最长的第 5 档 20 分钟，留一分钟余量）
 WAIT_ROUNDS = 3  # 等完服务器进度还没到（它约 5 分钟才记一次）最多再等几轮
 WAIT_SLACK = 5   # 取整和服务器记录延迟
+CLAIM_RETRY_WAIT = 60  # 等够时长直接领仍被拒“未完成”：每分钟重领一次（不重进角色）
+CLAIM_RETRIES = 6      # 最多重领这么多次
 
 
 class _Halt(Exception):
@@ -134,7 +137,9 @@ class _Run:
     def wait_for(self, qid: int, name: str) -> bool:
         """这一档在计时（status=1、服务器有进度）就在线等到时长够，再刷新状态。等不了（没有进度、太久、停止、断线）返回 False。
         等够了就算这一档到点（``counted``）：客户端也是按读到的进度本地倒计时、到点直接提交；
-        服务器记录里的 progress 不会跟着涨（2026-11-15 真机：等了 9 分钟一直是 1029/1200）。没到的话服务器会拒绝，不会多领。"""
+        服务器记录里的 progress 不会跟着涨（2026-11-15 真机：等了 9 分钟一直是 1029/1200）。没到的话服务器会拒绝，不会多领。
+        **等完不重进角色，直接领**（2026-11-27 真机：等满 965 秒后先重进角色再领，被拒；之后每分钟重进 + 重领 6 次都被拒。
+        11-15、11-22 也都是等完重进后领不到，用户之后上线却能领。客户端整个过程只进一次角色——推测重进会打断服务器的在线计时）。"""
         row = state.row("OnlineReward", qid) or {}
         target, amount = state.num(row.get("targetNum")), server_progress(self.info, qid, row.get("targetId"))
         if self.statuses.get(qid) != quest.DOING or not target or target <= 0 or amount is None:
@@ -150,13 +155,13 @@ class _Run:
             waited += step
             self.ctx.log(f"在线福利：等{name} {waited}/{need} 秒（读到的进度 {amount}/{target}）")
         self.counted.add(qid)
-        self.reload("、".join(self.got) or "无")
         return True
 
     def claim_chain(self) -> TaskResult:
         chain = self.chain
         waiting, failed, unready, stopped = [], "", "", False
         rounds: dict[int, int] = {}
+        retries: dict[int, int] = {}
         index = 0
         while index < len(chain):
             qid = chain[index]
@@ -185,6 +190,16 @@ class _Run:
                 waiting = rest
                 break
             if refused := self.claim(qid, rest[0], rest[1:]):
+                # 本地已等够的档被拒“未完成”：隔一分钟原样重领，不重进角色（重进可能打断在线计时，见 wait_for）
+                if ("未完成" in refused and qid in self.counted and retries.get(qid, 0) < CLAIM_RETRIES
+                        and not self.ctx.stopped):
+                    retries[qid] = retries.get(qid, 0) + 1
+                    self.ctx.log(f"在线福利：{rest[0]}被拒“{refused}”，{CLAIM_RETRY_WAIT} 秒后重领"
+                                 f"（第 {retries[qid]}/{CLAIM_RETRIES} 次，不重进角色）")
+                    if self.ctx.sleep(CLAIM_RETRY_WAIT, background=False) and not self.ctx.stopped:
+                        continue
+                    waiting, stopped = rest, True
+                    break
                 failed = f"{rest[0]}({refused})"
                 break
             if index + 1 < len(chain):
@@ -203,7 +218,7 @@ class _Run:
         return TaskResult(ID, SUBMITTED if self.got else SKIPPED, "；".join(parts) or "在线福利后续奖励已领取")
 
 
-@task(ID, "在线福利", writes={quest.R_COMMIT}, group="活动", terminal=True, after_saves=True)
+@task(ID, "在线福利", writes={quest.R_COMMIT}, group="活动", terminal=True, after_saves=True, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if closed := _closed(ctx.now):
         return closed

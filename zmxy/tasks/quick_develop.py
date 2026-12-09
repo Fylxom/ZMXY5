@@ -6,6 +6,8 @@
 难度（行上点按切换：普通 / 噩梦，默认噩梦）：普通 = 活动 dungeonId 的第 1 个，噩梦 = 第 2 个。
 同一活动的普通/噩梦共用一个免费次数（DungeonHelper 共享组，上限取组内第一条，已用 = 成员 dailyCount 之和），
 读不到就不创建。
+
+被顶号打断（recheck）：每次的场数都是重新登录读到的免费剩余次数（不用 resume_done），被打断的那一场扣了次数就少打一场。
 """
 
 from __future__ import annotations
@@ -75,7 +77,7 @@ def _fallback_bosses(now: int | None, difficulty: str) -> list[dungeon.Level] | 
 
 
 @task(ID, "快速养成", writes=dungeon.ROUTES[dungeon.QUICK],
-      modes=tuple((d, d) for d in LEVELS), mode_default=DEFAULT_LEVEL)
+      modes=tuple((d, d) for d in LEVELS), mode_default=DEFAULT_LEVEL, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     difficulty = ctx.options.get("mode") or DEFAULT_LEVEL
     if difficulty not in LEVELS:

@@ -18,6 +18,9 @@
 “兑换并挑战”（选项 ``fight`` = True）：兑换来的次数马上打掉，再兑换下一批，直到兑换够设置的次数（``_fight_rounds``）。
 一批最多兑换“挑战次数上限”那么多（九宫上限 3、设置 9 次 = 兑换 3 次打 3 次，共三轮）。打用的是对应任务本身
 （``FIGHT``：九宫玄塔 / 神兽森林 / 噩梦关卡），关卡、模式等设置原样沿用那个任务在日常页的设置。
+
+被顶号：每换成一次记进 ``progress["n"]``，发之前留见证（``W_EXCHANGE`` 等），继续时按服务器上的本周已兑换次数判断那一次换没换成
+（``settled_done``）；用水晶、打兑换来的次数被顶号也留见证，继续时重读能量 / 挑战次数。打的那场按挑战次数判断（带盛典道具也一样，道具价值低）；那个任务没留见证时照样问用户。
 """
 
 from __future__ import annotations
@@ -26,7 +29,8 @@ from datetime import datetime
 from dataclasses import dataclass, field, replace
 
 from .. import data, dungeon, api, protocol as p, quota, servertime, state
-from ..core import BLOCKED, REGISTRY, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..core import BLOCKED, REGISTRY, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, is_kicked, task
+from ..taskdef import RECHECK, has_recheck
 from . import forest_sweep
 
 ID = "time_boat"
@@ -41,6 +45,10 @@ MAX_TIMES = 50
 FIGHT = {3: "nine_tower", 2: "forest", 4: "dungeon_nightmare"}  # 兑换并挑战：兑换来的次数交给哪个任务打（沿用它自己的设置）
 GROWTH_OFFER = {2: 3, 3: 2}  # 养成周（state.GROWTH_WEEKS 的序号）→ 这一周要用掉兑换次数的目标：幻兽法宝 → 九宫玄塔，灵宠宝石 → 神兽森林
 REGEN = 2  # 每天 0 点补充几点时光能量（Common.timeEnergyRePoint 读不到时用）
+# 被顶号时的断点见证（taskdef.RECHECK，有它执行器就记成暂停，继续时自动判断）：
+W_EXCHANGE = f"x{RECHECK}"  # 正要兑换的这一次之前，本周还能换几次（见 settled_done）
+W_CRYSTAL = f"crystal{RECHECK}"  # 正在用时光水晶补能量：继续时重读能量和背包，只补还差的
+W_FIGHT = f"fight{RECHECK}"  # 正在打兑换来的次数，那个任务留了自己的见证：继续时按服务器上的挑战次数接着打
 
 
 @dataclass
@@ -220,8 +228,8 @@ def urgent(acc, now: float, live: int | None = None) -> set[int]:
     return {i for i, _ in catalog() if i in due and not confirmed_this_week(rows.get(str(i)) or {})}
 
 
-@task(ID, "时光之舟", spends={R_COPY, R_TREASURE}, group="周常", needs=(("levels",),),
-      reads={dungeon.R_SELECT_MONSTER, forest_sweep.R_POWER},  # “兑换并挑战”要用到九宫 / 神兽森林（手打、扫荡）/ 噩梦关卡的路由
+@task(ID, "时光之舟", keys={"levels", "times", "crystal", "fight", "counts"}, spends={R_COPY, R_TREASURE}, group="周常", needs=(("levels",),),
+      reads={dungeon.R_SELECT_MONSTER, api.R_POWER},  # “兑换并挑战”要用到九宫 / 神兽森林（手打、扫荡）/ 噩梦关卡的路由
       writes={R_COPY, R_TREASURE, R_USE, forest_sweep.R_SWEEP} | dungeon.ROUTES[dungeon.SPECIAL] | dungeon.ROUTES[dungeon.NIGHTMARE],
       auto=lambda ctx: ("时光之舟", profile(ctx.info)))  # 周常页“自动配置”顺带刷新时光之舟看板
 def run(ctx: TaskContext) -> TaskResult:
@@ -232,8 +240,9 @@ def run(ctx: TaskContext) -> TaskResult:
         snapshot = profile(info)
         snapshot[PROFILE_KEY] = merge_profile(snapshot[PROFILE_KEY], confirmed=wrote.offers, baseline=False)
         return replace(result, profile=snapshot)
-    except Exception:
-        return result
+    except Exception as exc:  # 看板只是顺带刷新，出错不改任务本身的结果，但要说出来
+        why = str(exc) if isinstance(exc, p.AllianceError) else f"{type(exc).__name__}: {exc}"
+        return replace(result, detail=f"{result.detail}；时光之舟看板没刷新（{why}），周常页显示的还是上次的")
 
 
 def _picked(ctx: TaskContext) -> dict | None:
@@ -275,19 +284,42 @@ def _plan(ctx: TaskContext, times: int):
     return target, energy, used, left, planned
 
 
+def settled_done(ctx: TaskContext, target: dict) -> int | str:
+    """断点前已确认兑换的次数（进度 "n"）。被顶号时正在兑换的那一次（见证 W_EXCHANGE = 兑换前本周还能换几次）：
+    这次登录读到的本周剩余少了 = 换成了，计入；没少 = 没换成。读不到本周兑换次数 → 返回原因（不猜，不换）。"""
+    prior = dungeon.resume_done(ctx)
+    done = prior.get("n", 0)
+    before = prior.get(W_EXCHANGE)
+    if before is None:
+        return done
+    used = weekly_used(ctx.info, target["id"])
+    if used is None:
+        return f"被顶号时那次兑换换没换成确认不了（读不到{target['name']}本周已兑换次数），未继续"
+    left = target["weekly"] - used
+    if left < before:
+        ctx.log(f"被顶号时那次兑换已经换成（本周还能换 {before} → {left}），记成已兑换")
+        return done + 1
+    ctx.log(f"被顶号时那次兑换没有换成（本周还能换 {left}），接着兑换")
+    return done
+
+
 def _top_up(ctx: TaskContext, name: str, cost: int, energy: int, info, spent: list[int]):
-    """能量不够兑换一次：用时光水晶补足。返回 (最新 info, 能量, 停止原因)；用掉的水晶数累加到 spent[0]。"""
+    """能量不够兑换一次：用时光水晶补足。返回 (最新 info, 能量, 停止原因)；用掉的水晶数累加到 spent[0]。
+    用水晶时被顶号（见证 W_CRYSTAL）：继续时重新读能量和背包，只补还差的，不会多用。"""
     need = cost - energy
     try:
         for _ in range(need):
             if ctx.stopped:
                 return info, energy, "已被用户停止"
+            ctx.progress[W_CRYSTAL] = 1
             api.use_item(ctx.request, CRYSTAL)
             spent[0] += 1
         if ctx.stopped:
             return info, energy, "已被用户停止"
         info = ctx.refresh()
+        ctx.progress.pop(W_CRYSTAL, None)
     except p.AllianceError as exc:
+        ctx.progress.pop(W_CRYSTAL, None)
         return info, energy, f"使用时光水晶补足能量失败：{exc}"
     real = _energy(info)
     if real is None or real < cost:
@@ -313,7 +345,15 @@ def _run(ctx: TaskContext, wrote: Wrote) -> TaskResult:
     times = dungeon.read_times(ctx, ID, MAX_TIMES)
     if isinstance(times, TaskResult):
         return times
-    return _fight_rounds(ctx, times, wrote) if ctx.options.get("fight") else _exchange(ctx, times, wrote)[2]
+    if ctx.options.get("fight"):
+        return _fight_rounds(ctx, times, wrote)
+    target = _picked(ctx)
+    prior = settled_done(ctx, target) if target is not None and times else 0
+    if isinstance(prior, str):
+        return TaskResult(ID, BLOCKED, prior)
+    if prior and prior >= times:
+        return TaskResult(ID, SKIPPED, "断点前已兑换完设置的次数")
+    return _exchange(ctx, times - prior, wrote, prior)[2]
 
 
 def _fight_rounds(ctx: TaskContext, times: int, wrote: Wrote) -> TaskResult:
@@ -326,7 +366,9 @@ def _fight_rounds(ctx: TaskContext, times: int, wrote: Wrote) -> TaskResult:
     opts = {k: v for k, v in (ctx.all_options.get(spec.id) or {}).items() if k != "resume_done"}
     if not opts.get("levels"):
         return TaskResult(ID, BLOCKED, f"「{spec.title}」还没有选关卡（挑战沿用它自己的设置），未兑换")
-    prior = dungeon.resume_done(ctx).get("n", 0)
+    prior = settled_done(ctx, target)
+    if isinstance(prior, str):
+        return TaskResult(ID, BLOCKED, prior)
     done, rounds, crystals, fights, why, note, before = 0, 0, 0, [], None, "", None  # before：上一次挑战前的剩余次数
     while True:
         if ctx.stopped:
@@ -346,7 +388,15 @@ def _fight_rounds(ctx: TaskContext, times: int, wrote: Wrote) -> TaskResult:
                 why = f"「{spec.title}」按现在的设置打不掉剩下的 {left} 次挑战次数，停止"
                 break
             before = left
-            result = spec.run(replace(ctx, options=opts, progress={}))
+            sub: dict = {}  # 那个任务自己的断点进度：只用来看它有没有留见证
+            try:
+                result = spec.run(replace(ctx, options=opts, progress=sub))
+            except UncertainOutcome as exc:
+                # 被顶号时那一场：那个任务留了见证（没用盛典道具等）或本身标了 recheck，就记成暂停，
+                # 继续时这里的循环按服务器上的挑战次数接着打（算了数的不会多打）；否则照常是结果未知，要你核对
+                if is_kicked(exc) and (spec.recheck or has_recheck(sub)):
+                    ctx.progress[W_FIGHT] = 1
+                raise
             if result.status != SKIPPED:  # 挑战可能打掉几次才被阻止
                 wrote.anything = True
             if result.status != SUBMITTED:
@@ -357,10 +407,8 @@ def _fight_rounds(ctx: TaskContext, times: int, wrote: Wrote) -> TaskResult:
         before = None
         if prior + done >= times:
             break
-        n, used, result = _exchange(ctx, min(times - prior - done, cap), wrote)
+        n, used, result = _exchange(ctx, min(times - prior - done, cap), wrote, prior + done)  # 每换成一次都记进 progress["n"]
         done, crystals, rounds = done + n, crystals + used, rounds + bool(n)
-        if n:
-            ctx.progress["n"] = prior + done
         if result.status == SKIPPED:
             note = result.detail  # 本周兑换次数用完 / 能量不够：正常结束
             break
@@ -376,14 +424,20 @@ def _fight_rounds(ctx: TaskContext, times: int, wrote: Wrote) -> TaskResult:
     return TaskResult(ID, SUBMITTED, f"{detail}；{note}" if note else detail)
 
 
-def _exchange(ctx: TaskContext, times: int, wrote: Wrote) -> tuple[int, int, TaskResult]:
-    """兑换 times 次。返回 (兑换成功的次数, 用掉的时光水晶, 结果)。"""
+def _exchange(ctx: TaskContext, times: int, wrote: Wrote, base: int = 0) -> tuple[int, int, TaskResult]:
+    """兑换 times 次。返回 (兑换成功的次数, 用掉的时光水晶, 结果)。
+    断点进度：每换成一次 progress["n"] = base + 已换次数；每次发之前记见证 W_EXCHANGE（见 settled_done）。"""
     plan = _plan(ctx, times)
     if isinstance(plan, TaskResult):
         return 0, 0, plan
     target, energy, used, left, planned = plan
     name, cost, info = target["name"], target["cost"], ctx.info
     done, why, spent = 0, None, [0]  # spent[0]：用掉的时光水晶
+
+    def counted() -> None:  # 服务器接受了这一次：记进度、撤见证
+        ctx.progress["n"] = base + done
+        ctx.progress.pop(W_EXCHANGE, None)
+
     for number in range(1, planned + 1):
         if ctx.stopped:
             why = "已被用户停止"
@@ -400,9 +454,11 @@ def _exchange(ctx: TaskContext, times: int, wrote: Wrote) -> tuple[int, int, Tas
             route, body = R_COPY, {"energyId": target["id"], "dungeonId": mid}
         else:
             route, body = R_TREASURE, {"energyId": 4}
+        ctx.progress[W_EXCHANGE] = target["weekly"] - used  # planned ≤ 本周剩余，这里一定 ≥ 1
         try:
             response = ctx.request(route, body)
         except p.AllianceError as exc:
+            ctx.progress.pop(W_EXCHANGE, None)
             why = f"第 {number} 次被服务器拒绝：{exc}"
             break
         wrote.anything = True  # 服务器已接受，后面即使响应不全要停止也算写过
@@ -412,16 +468,21 @@ def _exchange(ctx: TaskContext, times: int, wrote: Wrote) -> tuple[int, int, Tas
             if not isinstance(update, dict) or state.num(update.get("id")) != mid or count is None or count < 0:
                 why = f"第 {number} 次响应没有带回关卡 {mid} 的 dailyCount，停止"
                 done += 1  # 请求已被服务器接受（code 200），能量按已消耗计
+                counted()
                 break
             info["dungeon"] = _with_record(info.get("dungeon"), mid, update)
+            used += 1
         else:
             now = _treasure_used(ctx, response)
             if now != used + 1:
                 why = f"第 {number} 次后服务器兑换次数没有明确 +1（{used}→{now}），停止且不重发"
+                done += 1  # 请求已被服务器接受（code 200），能量按已消耗计（同副本次数分支）
+                counted()
                 break
             used = now
         wrote.offers.add(target["id"])
         done += 1
+        counted()
         energy -= cost
         ctx.log(f"{name} {done}/{planned}")
     used_crystals = spent[0]
@@ -443,3 +504,20 @@ def _with_record(records, mid: int, update):
     merged = dict(records) if isinstance(records, dict) else {}
     merged[str(mid)] = {**(merged.get(str(mid)) or {}), **update}
     return merged
+
+
+def board_text(acc) -> str:
+    """给命令行看的看板（手机 zmxy.run 和电脑 zmxy.cli 共用）：能量、每个目标的本周剩余兑换次数、挑战次数，本周该用了的标出来。"""
+    import time
+    from .. import online
+    snap = board(acc)
+    if not snap["at"]:
+        return "时光之舟还没读取"
+    now = servertime.now()
+    guess = estimate(acc, now)
+    energy = f"{snap['energy']} / {snap['max']}" + (f"（预估现在 {guess}）" if guess is not None and guess != snap["energy"] else "")
+    due = urgent(acc, now, online.known_growth_week(now))
+    lines = [f"时光能量 {energy}　{time.strftime('%m-%d %H:%M', time.localtime(snap['at']))} 读取"]
+    for i, (oid, name, cost, remain, fight) in enumerate(snap["rows"], 1):
+        lines.append(f"  {i}. {name}（levels=[{oid}]）　每次 {cost} 点　本周还能换 {remain}　挑战次数 {fight}" + ("　← 本周该用了" if oid in due else ""))
+    return "\n".join(lines)

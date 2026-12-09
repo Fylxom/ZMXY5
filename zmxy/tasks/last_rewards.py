@@ -7,6 +7,8 @@
 所以 > 0 = 已领取，否则 = 未领取（不代表一定有奖励）。进角信息里没有这段就读一次 ``getArenaInfo``。
 领取前分不出“没有奖励”和“有奖励没领”，所以执行后把每个入口的结果（领到 / 无奖励）及响应里读到的上周排名记进存档 profile 的 ``last_rewards_out``（带周序号），
 任务结果日志保留排名；周常行的领取状态摘要通过 ``describe`` 显示，但不显示排名。
+
+被顶号打断（recheck）：重跑按 ``rewardTime`` 重新判断，领过的入口跳过；服务器回“已领取”也按之前领过处理，不会重复领。
 """
 
 from __future__ import annotations
@@ -95,7 +97,7 @@ def auto_status(ctx: TaskContext) -> tuple[str, bool | None, dict[str, bool | No
     return (*describe(states), states, week_key(ctx.now))
 
 
-@task(ID, "上届奖励", reads={R_INFO_ARENA, R_INFO_PET}, writes={R_ARENA, R_PET}, group="周常", auto=auto_status)
+@task(ID, "上届奖励", reads={R_INFO_ARENA, R_INFO_PET}, writes={R_ARENA, R_PET}, group="周常", auto=auto_status, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     got, none, failed, already = [], [], [], []
     unprocessed: list[str] = []

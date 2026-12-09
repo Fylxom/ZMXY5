@@ -42,6 +42,7 @@ WING = 150080001  # 孔雀之翼
 BLUE = 160000002  # 蓝凫之羽：一次 6 羽枝
 FLAG = 220031001  # 天气血魄：一次 297 魄心，生命 454–1375、回血 3–8、闪避 91–275
 GROWTH_STONE, WISH_STONE, TWIG, HEART = 101301003, 101301002, 101026002, 101026004
+FABAO_FILTERS = ("growth_on", "growth", "wish_on", "wish_num", "wish")
 
 
 def vip(free=50, level=8):
@@ -76,6 +77,9 @@ def on(key, **opt):
         opt.setdefault("pick", pick())  # 默认选中 0 号孔的金鹏
     if key == "fabao":
         opt.setdefault("pick", {"entity": "a1", "id": FABAO})  # 默认选中身上那一件
+        filters = {k: opt.pop(k) for k in FABAO_FILTERS if k in opt}
+        if filters and "per_pick" not in opt:  # 筛选条件按设置窗口的格式存在选中那一件下面
+            opt["per_pick"] = [{"entity": (opt["pick"] or {}).get("entity"), "id": FABAO, **filters}]
     return {key: {"on": True, "times": 50, **opt}}
 
 
@@ -216,17 +220,33 @@ class FabaoTest(unittest.TestCase):
         self.assertEqual(len(sv.conn.sent), 1)
         self.assertEqual(result.profile[rf.IDLE], "")
 
-    def test_wish_needs_count_and_the_wanted_ones(self):
-        sv = fabao([w("3"), w("1,2"), w("3,4")])
-        r = run(rf.ID, sv.conn, info(), on("fabao", **wish(2, 3)))
-        self.assertEqual(len(sv.conn.sent), 3)  # 玄武只有 1 个不够数；白虎青龙够数没有玄武；玄武朱雀才行
-        self.assertIn("祝福玄武、朱雀 已达标", r.detail)
+    def test_wish_needs_enough_hits_among_candidates(self):
+        sv = fabao([w("3"), w("1,3"), w("3,5")])
+        r = run(rf.ID, sv.conn, info(), on("fabao", **wish(2, 3, 4, 5)))
+        self.assertEqual(len(sv.conn.sent), 3)  # 候选玄武朱雀黄麟、要中 2 个：玄武 1 个不够；白虎玄武只中 1 个；玄武黄麟才行
+        self.assertIn("祝福玄武、黄麟 已达标", r.detail)
 
-    def test_wish_count_alone_takes_any(self):
-        sv = fabao([w("4"), w("2,5")])
-        r = run(rf.ID, sv.conn, info(), on("fabao", **wish(2)))
-        self.assertEqual(len(sv.conn.sent), 2)
-        self.assertIn("已达标", r.detail)
+    def test_fewer_candidates_than_target_not_washed(self):
+        for need in ((), (3,)):  # 没选候选、候选只有 1 个：要中 2 个永远到不了
+            with self.subTest(need=need):
+                sv = fabao([])
+                r = run(rf.ID, sv.conn, info(), on("fabao", **wish(2, *need)))
+                self.assertEqual(sv.conn.sent, [])
+                self.assertIn("凑不齐", r.detail)
+
+    def test_flat_filters_without_per_pick_are_not_washed(self):
+        sv = fabao([])
+        opts = {"fabao": {"on": True, "times": 50, "pick": {"entity": "a1", "id": FABAO}, **GROW, **wish(2, 3, 4)}}
+        r = run(rf.ID, sv.conn, info(), opts)  # 旧版平铺格式：当成没设置
+        self.assertEqual((r.status, sv.conn.sent), (SKIPPED, []))
+        self.assertIn("还没有单独设置筛选条件", r.detail)
+
+    def test_per_pick_for_another_fabao_not_used(self):
+        sv = fabao([])
+        opts = on("fabao", per_pick=[{"entity": "b9", "id": FABAO, **GROW}])  # 条件设在别的那件上
+        r = run(rf.ID, sv.conn, info(), opts)
+        self.assertEqual(sv.conn.sent, [])
+        self.assertIn("还没有单独设置筛选条件", r.detail)
 
     def test_both_conditions_must_hold(self):
         sv = fabao([g(62, "1"), g(40, "3,4"), g(63, "3,4")])
@@ -236,7 +256,7 @@ class FabaoTest(unittest.TestCase):
 
     def test_wish_more_than_quality_allows(self):
         sv = fabao([])
-        r = run(rf.ID, sv.conn, info(), on("fabao", **wish(3)))
+        r = run(rf.ID, sv.conn, info(), on("fabao", **wish(3, 1, 2, 3)))  # 候选够 3 个，但这个品质最多 2 个祝福
         self.assertEqual(sv.conn.sent, [])
         self.assertIn("凑不齐", r.detail)
 

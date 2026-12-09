@@ -8,12 +8,11 @@ from dataclasses import replace
 from zmxy import core, protocol as p, state
 from zmxy.core import Account, Session, TaskContext, UncertainOutcome, GuardViolation, load_tasks
 from zmxy.tasks import vip_gift, alliance
-from tests.support import FakeConn, ts
+from tests.support import FakeConn, new_session, ts
 
 
 def make(spec_id, conn, info=None, options=None):
-    s = Session(p.ClientConfig(uid=1, username="u"))
-    s._conn, s.info = conn, info or {}
+    s = new_session(conn, info or {}, link=False)
     spec = load_tasks()[spec_id]
     s.bind(spec)
     return spec, TaskContext(s, options or {})
@@ -273,7 +272,7 @@ class RunnerTests(unittest.TestCase):
         account = Account("a", p.ClientConfig(uid=1, username="u"))
         runner = runner_module._AccountRun(account, None, lambda n, r: events.append((n, r)))
         first = core.TaskResult("pet_arena", core.SUBMITTED, "斗宠大会已挑战 5/5 次")
-        runner.show("a", first, True)
+        runner.show(account, first, True)
         updated = replace(first, account_profile={"updated": True})
         runner.record(updated)
         self.assertEqual([r.log for _, r in events], [True, False])
@@ -282,13 +281,14 @@ class RunnerTests(unittest.TestCase):
 
     def test_final_dedup_respects_account_and_actual_result_changes(self):
         events = []
-        account = Account("a", p.ClientConfig(uid=1, username="u"))
-        runner = runner_module._AccountRun(account, None, lambda n, r: events.append((n, r)))
+        account = Account("a", p.ClientConfig(uid=1, username="u", record_index=0))
+        other = Account("b", p.ClientConfig(uid=1, username="u", record_index=1))  # 同账号另一个存档：按 key 分开
+        runner = runner_module._AccountRun(account, None, lambda n, r: events.append((n.name, r)))
         first = core.TaskResult("arena", core.SUBMITTED, "已挑战 5/5 次")
-        runner.show("a", first, True)
-        runner.emit_result("b", first)
-        runner.emit_result("a", replace(first, detail="已挑战 5/5 次；额外领奖完成"))
-        runner.emit_result("a", first)  # 上次报告已收束，下一次独立执行不可吞掉
+        runner.show(account, first, True)
+        runner.emit_result(other, first)
+        runner.emit_result(account, replace(first, detail="已挑战 5/5 次；额外领奖完成"))
+        runner.emit_result(account, first)  # 上次报告已收束，下一次独立执行不可吞掉
         self.assertEqual([n for n, _ in events], ["a", "b", "a", "a"])
         self.assertTrue(all(r.log for _, r in events))
 
@@ -338,8 +338,31 @@ class RunnerTests(unittest.TestCase):
             result = core.run_batch(accounts)
         self.assertEqual(calls, [(1, "x"), (1, "f"), (2, "x"), (2, "f"),
                                  (1, "f.stage"), (1, "w"), (2, "f.stage"), (2, "w")])
-        for name in ("u1", "u2"):
-            self.assertEqual([(r.task, r.detail) for r in result[name]], [("x", "x"), ("f", "f；f.stage"), ("w", "w")])
+        for acc in accounts:
+            self.assertEqual([(r.task, r.detail) for r in result[acc.key]], [("x", "x"), ("f", "f；f.stage"), ("w", "w")])
+
+    def test_watch_is_called_for_every_step_with_its_context(self):
+        """run_batch 的 watch：前置步骤、本体、收尾每一步建好上下文后、开始做之前调一次 (ctx, 任务, 执行项)；换掉的 ctx.progress 任务里看得到。"""
+        seen, got = [], []
+
+        class Mark(dict):
+            pass
+
+        def body(ctx):
+            got.append(type(ctx.progress))
+            return core.TaskResult("a", core.SUBMITTED)
+
+        specs = {"a": core.TaskSpec("a", "a", body, prelude=lambda ctx: None, finale=lambda ctx: None)}
+
+        def watch(ctx, spec, owner):
+            seen.append((spec.id, owner.name, ctx.options))
+            ctx.progress = Mark(ctx.progress)
+
+        acc = Account("n", p.ClientConfig(uid=1, username="u"), tasks=("a",), options={"a": {"k": 1}})
+        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", side_effect=self._fake_session()):
+            core.run_batch([acc], watch=watch)
+        self.assertEqual(seen, [("a", "n", {"k": 1})] * 3)
+        self.assertEqual(got, [Mark])
 
     def test_batch_uncertain_stops_same_login_saves_only(self):
         accounts = [Account(name, p.ClientConfig(uid=1, username=user, record_index=index), tasks=("a",))
@@ -353,14 +376,14 @@ class RunnerTests(unittest.TestCase):
         with mock.patch("zmxy.runner.run_account", side_effect=execute):
             result = core.run_batch(accounts)
         self.assertEqual(set(seen), {"u1", "v1"})
-        self.assertEqual(set(result), {"u1", "v1"})
+        self.assertEqual(set(result), {accounts[0].key, accounts[2].key})  # 结果按执行项的 key（登录名, 存档, 是否账号级）
 
     def test_uncertain_login_has_no_resume_entries_for_later_saves(self):
         accounts = [Account(name, p.ClientConfig(uid=1, username=user, record_index=index), tasks=("dungeon_main",))
                     for name, user, index in (("u1", "u", 0), ("u2", "u", 1), ("v1", "v", 0))]
-        results = {"u1": [core.TaskResult("dungeon_main", core.UNCERTAIN)],
-                   "v1": [core.TaskResult("dungeon_main", core.PAUSED)]}
-        self.assertEqual(core.pending(iter(accounts), results), {"v1": ["dungeon_main"]})
+        results = {accounts[0].key: [core.TaskResult("dungeon_main", core.UNCERTAIN)],
+                   accounts[2].key: [core.TaskResult("dungeon_main", core.PAUSED)]}
+        self.assertEqual(core.pending(iter(accounts), results), {accounts[2].key: ["dungeon_main"]})
 
     def _later_run(self, a_results):
         fake = mock.MagicMock()
@@ -440,8 +463,10 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(core.BAG_FULL_HINT, res[0].detail)
 
     def test_kicked_session_pauses_like_bag_full(self):
-        for exc in (core.UncertainOutcome("scene.shopHandler.buy 请求结果未知（Pomelo 连接尚未完成握手），请登录游戏核对后再运行"),
-                    p.AllianceError("服务器踢出了当前会话")):
+        """被顶号：服务器拒绝的照暂停；写请求没等到结果的记“结果未知”（带被顶号提示和确认过的进度，见 kicked_unsure），后面的都不做。"""
+        for exc, status in ((core.UncertainOutcome("scene.shopHandler.buy 请求结果未知（Pomelo 连接尚未完成握手），请登录游戏核对后再运行"),
+                             "uncertain"),
+                            (p.AllianceError("服务器踢出了当前会话"), "paused")):
             fake = mock.MagicMock()
             fake.__enter__.return_value = fake
             calls = []
@@ -455,8 +480,36 @@ class RunnerTests(unittest.TestCase):
             with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
                 res = core.run_account(Account("n", p.ClientConfig(uid=1, username="u"), tasks=("a", "b")))
             self.assertEqual(calls, ["a"])
-            self.assertEqual((res[0].status, dict(res[0].progress)), ("paused", {"n": 3}))
-            self.assertEqual(res[0].detail, str(exc))  # 日志保持原样
+            self.assertEqual((res[0].status, dict(res[0].progress)), (status, {"n": 3}))
+            self.assertTrue(res[0].detail.startswith(str(exc)))  # 日志保持原样（结果未知的后面接上被顶号提示）
+            self.assertEqual(core.kicked_unsure(res[0]), status == "uncertain")
+
+    def test_kick_with_witness_pauses_instead_of_unsure(self):
+        """任务留了见证（{关卡}?left）：被顶号照暂停进断点，继续时任务自己按服务器次数判断，不用问用户。"""
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+
+        def work(ctx):
+            ctx.progress.update({"30600": 1, "30600?left": 1})
+            raise core.UncertainOutcome("createSinglePlayerCopy 请求结果未知（服务器踢出了当前会话）")
+
+        specs = {"a": core.TaskSpec("a", "a", work)}
+        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
+            [res] = core.run_account(Account("n", p.ClientConfig(uid=1, username="u"), tasks=("a",)))
+        self.assertEqual((res.status, dict(res.progress)), ("paused", {"30600": 1, "30600?left": 1}))
+        self.assertFalse(core.kicked_unsure(res))
+
+    def test_kick_in_recheck_task_pauses(self):
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+
+        def work(ctx):
+            raise core.UncertainOutcome("x.buy 请求结果未知（服务器踢出了当前会话）")
+
+        specs = {"a": core.TaskSpec("a", "a", work, recheck=True)}
+        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
+            [res] = core.run_account(Account("n", p.ClientConfig(uid=1, username="u"), tasks=("a",)))
+        self.assertEqual(res.status, "paused")
 
     def test_swallowed_kick_pauses_and_stops_remaining(self):
         fake = mock.MagicMock()

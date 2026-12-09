@@ -8,6 +8,8 @@
 ``beginChallenge {uid,pos}`` → ``endChallenge {type:"game pass", win:true, criticism:{0:0,1:0,2:0}}``
 （客户端通关后的原样提交，三个评价没点选就是 0）。奖励只认响应里的 ``give``（``subType`` 为 ``yuanbao`` / ``freeMazeMoney``）。
 ``beginChallenge`` 之后任何失败都不重发结算。
+被顶号打断（recheck）：挑战不花任何东西，重跑按重新登录的今日元宝 / 迷宫币已得数重算还能拿多少；
+重打同一个迷宫也不会多给奖励（同一迷宫只有一次奖励）。
 """
 
 from __future__ import annotations
@@ -193,7 +195,7 @@ def challenge(ctx: TaskContext, uid: int, pos: int, name: str) -> tuple[tuple[du
     return (gains, response), label
 
 
-@task(ID, "造梦迷宫", reads={R_RANK, R_DATA}, writes={R_BEGIN, R_END})
+@task(ID, "造梦迷宫", reads={R_RANK, R_DATA}, writes={R_BEGIN, R_END}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     me = state.num(ctx.info.get("uid"))
     if me is None:

@@ -17,14 +17,20 @@
 * 节奏：服务器限制寻宝请求的频率（真机 2026-10-05：连着掷第 2 次被拒“请勿频繁请求”；客户端每一掷之间有骰子和走格子的动画）。
   每个寻宝 / 答题请求前等 ``PACE`` 秒；仍被拒“频繁”（= 没执行）就多等一会儿再发，最多 ``RETRIES`` 次。
 
-骰子数和任务状态每一轮都重新进角色读，不自己推算。
+骰子数每一轮掷完都读一次状态；只领了任务的那一轮，照客户端用领取回复（任务新状态、give）改本地，不重读。
+
+被顶号打断（recheck）：这个任务没有固定次数，目标就是“用完背包里的骰子、领完可领的任务”，重跑时一开头就重新读背包骰子数和
+任务状态。被打断的那一掷扣了骰子就少掷一次，没扣就照常掷；领过的任务服务器上已是已领，不会再领。
+客户端也只认进角信息里的 ``dragonTreasure = {pos, map}``（Game45Manager），没有“还有一道题没答”的字段，重新登录后客户端
+同样不会再弹出那道龟丞相题；所以被打断时如果正好掷到答题格、或答题请求没等到回复，那道题没法补答，也不重发答题请求
+（结果未知的写请求不重发）。这种情况下服务器若不让接着掷，下一掷会被拒绝，任务照常记成阻止，不会多花东西。
 """
 
 from __future__ import annotations
 
 from itertools import count
 
-from .. import dungeon, protocol as p, quest, state
+from .. import dungeon, localbag, protocol as p, quest, state
 from . import limited_quest
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
 from .rewards import record, with_idle_error
@@ -88,6 +94,7 @@ class _Run:
         self.refused: list[str] = []  # 领取被拒绝的任务：只记下来，不影响接着寻宝
         self.rolls = self.cells = self.quizzes = 0
         self.stop = ""
+        self.local = False  # ctx.info 已按领取回复改到和服务器一致，下一轮可以不读状态
 
     @property
     def halted(self) -> bool:
@@ -114,13 +121,18 @@ class _Run:
                 ctx.log(f"跳过领取「{name}」：本次已勾选限时任务，由它领取")
                 continue
             ctx.log(f"领取龙宫任务「{name}」")
+            self.local = False
             try:
-                note = record(ctx, self.gains, quest.commit(ctx.request, qid))
+                reply = quest.commit(ctx.request, qid)
             except p.AllianceError as exc:
                 self.failed.add(qid)
                 self.refused.append(f"{name}({exc})")
                 ctx.log(f"  领取被拒绝：{self.refused[-1]}")
                 continue
+            note = record(ctx, self.gains, reply)
+            # 会话已把回复里的任务新状态并进 info.quest（quest.absorb_reply）；道具照 give 记上，认不全就下一轮读状态
+            done = reply.get("quest") if isinstance(reply.get("quest"), dict) else {}
+            self.local = state.num(done.get("status")) == quest.DONE and localbag.apply_lists(ctx.info, reply)
             ctx.log(f"  已领取{note}")
             self.claimed.append(name)
             got = True
@@ -184,8 +196,11 @@ class _Run:
             if self.halted:
                 self.stop = "已被用户停止"
                 return
-            ctx.log("读取角色状态（骰子数、龙宫任务）")
-            info = ctx.refresh()  # 前面的任务会完成龙宫每日任务，寻宝会推进每期任务
+            if self.local:  # 上一轮只领了任务、回复都记进本地了
+                info, self.local = ctx.info, False
+            else:
+                ctx.log("读取角色状态（骰子数、龙宫任务）")
+                info = ctx.refresh()  # 前面的任务会完成龙宫每日任务，寻宝会推进每期任务
             ready = ready_tasks(info)
             dice = state.bag_count(info, self.dice_id)
             if ready is None or dice is None:
@@ -194,7 +209,7 @@ class _Run:
                 return
             ctx.log(f"寻宝骰子 ×{dice}；可领取的龙宫任务：{'、'.join(ready.values()) or '无'}")
             if self.claim_tasks(ready):
-                continue  # 领到的可能有骰子、可能解锁下一档：重新读
+                continue  # 领到的可能有骰子、可能解锁下一档：再看一轮（回复都认得就不读）
             if dice <= 0:
                 ctx.log("没有骰子了，寻宝结束")
                 return
@@ -221,7 +236,7 @@ class _Run:
         return TaskResult(ID, SKIPPED, "没有寻宝骰子，也没有可领取的龙宫任务")
 
 
-@task(ID, "龙宫寻宝", writes={R_GO, R_GUESS, quest.R_COMMIT}, group="活动", last=True, window=is_open)
+@task(ID, "龙宫寻宝", writes={R_GO, R_GUESS, quest.R_COMMIT}, group="活动", last=True, window=is_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     dice_id = state.num(helper().get("treasureItemId"))
     if dice_id is None or ctx.now is None:

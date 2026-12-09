@@ -7,6 +7,9 @@
 每一步都核对服务器状态：开始后 ``count`` 必须恰好少 1、``cur.index`` 必须等于小层序号 − 2；结算后 ``cur.index`` 必须等于序号 − 1；
 整组结束后重新读 ``count`` 必须恰好少 1。任何一项对不上就停止，不继续下一层。
 选项：``levels`` = 层组编号列表（``DemonTowerChallenge`` 表的 id），``times`` = 每个层组打几组（留空不执行）。付费挑战（type=1）、购买次数一律不做。
+
+被顶号打断（见证）：每组开打前在 ctx.progress 记 ``{层组}?left`` = 开打前的剩余次数，这一组有了结果就删掉。
+被打断在这一组的任何一步，见证留在断点里；继续时先读一次服务器次数：少了 = 这一组已经扣了次数，算打过（不补）；没少 = 重打。
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from typing import Any, Mapping
 
 from .. import data, dungeon, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, TaskContext, TaskResult, task
+from ..taskdef import RECHECK
 
 ID = "demon_tower"
 R_QUERY = "scene.demonTowerHandler.switchToLayer"
@@ -167,6 +171,8 @@ def run_group(ctx: TaskContext, wanted: int, gains: dungeon.Gains, group: int = 
     left = tower.count
     if left < 1:  # count 每组都从服务器重读，已含上一组的消耗，不能再减本连接已用次数（会重复扣）
         return 0
+    if isinstance(getattr(ctx, "progress", None), dict):  # 见证：被顶号打断时留在断点里，继续时按服务器次数判断这一组算没算
+        ctx.progress[f"{wanted}{RECHECK}"] = left
     floors, done = tower.floors, 0
     for number in range(1, len(floors) + 1):
         if ctx.stopped:
@@ -201,6 +207,26 @@ def run_group(ctx: TaskContext, wanted: int, gains: dungeon.Gains, group: int = 
     return done
 
 
+def settle_witness(ctx: TaskContext, prior: Mapping[str, int]) -> dict[str, int] | str:
+    """断点里被顶号打断的那一组（见证 {层组}?left = 开打前剩余次数）：按服务器现在的次数判断算没算。
+    少了 = 已扣次数，计入已打组数；没少 = 没算，重打。读不出次数 → 返回原因（不猜，不打）。"""
+    out = {k: n for k, n in prior.items() if not k.endswith(RECHECK)}
+    marks = {k[: -len(RECHECK)]: n for k, n in prior.items() if k.endswith(RECHECK)}
+    if not marks:
+        return out
+    try:
+        now = _read(ctx).count
+    except Halt as exc:
+        return f"被顶号时那一组算没算确认不了（{exc}），未继续"
+    for layer, before in marks.items():
+        if now < before:
+            out[layer] = out.get(layer, 0) + 1
+            ctx.log(f"被顶号时那一组已经扣了次数（剩余 {before} → {now}），记成打过，不补")
+        else:
+            ctx.log(f"被顶号时那一组没有扣次数（剩余仍是 {now}），重打")
+    return out
+
+
 def auto_times(ctx: TaskContext) -> int | None:
     """界面“自动配置”：服务器当前层组的剩余免费次数（只读 switchToLayer）。"""
     try:
@@ -224,19 +250,24 @@ def run(ctx: TaskContext) -> TaskResult:
     if any(w not in known for w in wanted):
         return TaskResult(ID, BLOCKED, "所选层组不在镇妖塔配置里，未执行")
     gains, groups, floors, why, dry = dungeon.Gains(), 0, 0, None, False
-    prior = dungeon.resume_done(ctx)  # 暂停前每个层组已打的组数
+    prior = settle_witness(ctx, dungeon.resume_done(ctx))  # 暂停前每个层组已打的组数（含被顶号时那一组的判断）
+    if isinstance(prior, str):
+        return TaskResult(ID, BLOCKED, prior)
     ctx.progress.update(prior)
     if all(prior.get(str(layer), 0) >= times for layer in wanted):
         return TaskResult(ID, SKIPPED, "断点前已用完设置的次数，不再挑战")
     for layer in dict.fromkeys(wanted):
         for _ in range(times - prior.get(str(layer), 0)):
+            witness = f"{layer}{RECHECK}"
             try:
                 n = run_group(ctx, layer, gains, ctx.progress.get(str(layer), 0) + 1)
             except Halt as exc:
+                ctx.progress.pop(witness, None)  # 这一组有了结果（spent 已说明扣没扣），不再需要见证
                 why = str(exc)
                 if exc.spent:  # 次数已扣：这一组没打完也算一组，继续时不再补
                     ctx.progress[str(layer)] = ctx.progress.get(str(layer), 0) + 1
                 break
+            ctx.progress.pop(witness, None)
             if not n:
                 dry = True
                 break  # 免费次数用完

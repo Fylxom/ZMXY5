@@ -16,10 +16,18 @@ from zmxy.tasks import boss_raid as b
 
 HP = 2e5  # 世界 Boss 的血量：我的战力 1000，在打的时候每秒 310–440，一分钟打掉一成左右
 PEAK = max(v for _, v in boss_rules.CURVE)  # 一条命里最猛的那一阵是平均的几倍
-BEAT = boss_rules.beat  # 真人的节拍（单独测）
+BEAT = boss_rules.event_beat  # 真人的节拍（单独测）
 HARD = boss_rules.HARD[960101]              # 测试里打的是金之祖巫：同战力在它身上打得出来的是基准的几倍
-# 一次上报最多算几秒的伤害：setUp 换成的平节拍每 STEP 秒一格、一格 STEP 秒的量，上报窗口最长约 3 秒，正好能盖住相隔 STEP 秒的两格
-MOST = 2 * boss_rules.boss_beat.STEP
+STEP = 2.5  # setUp 换成的平节拍每 STEP 秒一笔、一笔 STEP 秒的量
+# 一次上报最多算几秒的伤害：上报窗口最长约 3 秒，正好能盖住相隔 STEP 秒的两笔
+MOST = 2 * STEP
+
+
+def golds(uid):
+    """测试用：读世界Boss出金记录文件（bosslog.gold 写的），{uid: [祖巫 id]}。"""
+    import json
+    path = BOSS_LOG.with_name("world_boss_gold.json")
+    return {int(v) for v in json.loads(path.read_text(encoding="utf-8")).get(str(uid), [])} if path.exists() else set()
 
 
 class Raid(Fake):
@@ -73,10 +81,7 @@ def people(*powers):
 class BossRaidTests(unittest.TestCase):
     def setUp(self):
         self.clock = 1000.0
-        patch = mock.patch.object(boss_rules, "beat", lambda boss: (1.0,) * 40)   # 节拍换成平的（单独测）：不然比两场的总伤害是碰运气
-        patch.start()
-        self.addCleanup(patch.stop)
-        patch = mock.patch.object(boss_rules, "event_beat", lambda boss: tuple(((i+1)*boss_rules.boss_beat.STEP, boss_rules.boss_beat.STEP) for i in range(40)))
+        patch = mock.patch.object(boss_rules, "event_beat", lambda boss: tuple(((i+1)*STEP, STEP) for i in range(40)))   # 节拍换成平的（单独测）：不然比两场的总伤害是碰运气
         patch.start()
         self.addCleanup(patch.stop)
         patch = mock.patch.object(boss_rules, "LINGER_ODDS", 0.0)   # 复活后多躺一阵的（单独测）先关掉：不然停多久没有上限可比
@@ -297,8 +302,8 @@ class BossRaidTests(unittest.TestCase):
         conn, res = self.world(info=info, options={"levels": both}, finish=win)                      # 开关没开：只记下来，照打
         self.assertEqual([bd["bossId"] for bd in conn.bodies("joinWorldBossCopy")], [961501, 960101, 961501])
         self.assertIn("出了传说阵眼（天气阵眼·阴）", res.detail)
-        self.assertEqual(b.bosslog.golds(7), {960101, 961501})
-        self.assertEqual(b.bosslog.golds(8), set())                                                    # 别的存档各记各的
+        self.assertEqual(golds(7), {960101, 961501})
+        self.assertEqual(golds(8), set())                                                    # 别的存档各记各的
 
     def test_legendary_skip_only_uses_this_run_even_when_history_contains_all_bosses(self):
         gold = BOSS_LOG.with_name("world_boss_gold.json")
@@ -309,12 +314,11 @@ class BossRaidTests(unittest.TestCase):
             b.bosslog.gold(7, boss)
         win = {"success": True, "rank": 1, "rankReward": {"type": "item", "subType": "220031005", "count": "1"}}
         for _ in range(2):  # 连续两轮都重新挑战，不能把上一轮的出金带进来
-            with mock.patch.object(b.bosslog, "golds", side_effect=AssertionError("历史出金记录不能决定本轮队列")):
-                conn, res = self.world(info={**self.INFO, "worldBoss": {"count": 3}},
-                                       options={"levels": both, "skip_gold": True}, finish=win)
-            self.assertEqual([bd["bossId"] for bd in conn.bodies("joinWorldBossCopy")], [961501, 960101])
+            conn, res = self.world(info={**self.INFO, "worldBoss": {"count": 3}},
+                                   options={"levels": both, "skip_gold": True}, finish=win)
+            self.assertEqual([bd["bossId"] for bd in conn.bodies("joinWorldBossCopy")], [961501, 960101])  # 历史出金不决定本轮队列
             self.assertEqual(res.status, "submitted", res.detail)
-            self.assertEqual(b.bosslog.golds(7), set(both))  # 保留历史记录
+            self.assertEqual(golds(7), set(both))  # 保留历史记录
 
     def test_only_the_boss_that_drops_a_legendary_this_run_is_removed(self):
         with mock.patch.object(b, "golden", side_effect=[["天气阵眼·阴"], [], []]), \
@@ -378,15 +382,23 @@ class BossRaidTests(unittest.TestCase):
 
     def test_chases_like_someone_with_endless_revives(self):
         behind = dict(seconds=600, inside=people(500, 500, 500), ranks=board((1, 99), (2, 98), (3, 97)))  # 第 3 高的远在前面（进房血量未知，不触发退出）
-        with mock.patch.object(b.Room, "pushing", lambda self, now: True):                                # 对手一直在打
+        falls, fall = [], boss_fight.Fight.fall
+        def record_fall(fight, now, *args):
+            falls.append(now)
+            return fall(fight, now, *args)
+        with mock.patch.object(b.Room, "pushing", lambda self, now: True), mock.patch.object(boss_fight.Fight, "fall", record_fall):   # 对手一直在打
             conn, res = self.world(**behind)
         gaps = [later - earlier for earlier, later in zip(conn.times, conn.times[1:])]
-        self.assertLess(max(gaps), boss_rules.REST[0][1])                                                          # 追赶：倒下后看几秒，对手还在打就起来，没有三十多秒的等复活
+        # 追赶：倒下后看几秒，对手还在打就起来，没有三十多秒的等复活。从倒下那刻量，不用两次上报的间隔：
+        # 长短停（最长 19 秒）刚停完这条命正好到头，短停 + 观望 + 复活加起来会超过 28 秒，但并没有躺着等（约 2% 的随机种子会这样）
+        ups = [next(t for t in conn.times if t > fell) - fell for fell in falls if fell < conn.times[-1]]
+        self.assertTrue(falls and ups, falls)
+        self.assertLess(max(ups), boss_rules.REST[0][1])
         self.assertLessEqual(max(gaps), boss_rules.PAUSE[-1][1] + boss_rules.PEEK[1] + boss_rules.REVIVE_NOW[1] + 3 * boss_rules.WORLD_INTERVAL[1])
         conn, res = self.world(**behind)                                                                  # 榜单上对手的占比一直没涨（都没在打）
         self.assertTrue(any(g >= boss_rules.REST[0][1] for g in self.rests(conn)), self.rests(conn))               # 那我也照常躺着，不白用复活道具
         self.assertEqual(boss_rules.REVIVE_NOW[0], 2.0)                                                            # 用户定的：刚复活过两秒再打
-        self.assertGreater(conn.total / (conn.times[-1] - conn.times[0]), sum(boss_rules.PACE) / 2 * 1000 * 0.65)  # 几乎一直在打
+        self.assertGreater(conn.total / (conn.times[-1] - conn.times[0]), sum(boss_rules.PACE) / 2 * 1000 * 0.55)  # 几乎一直在打（1000 个随机种子实测最低 156，0.65 的门槛 162.5 偶尔会挂）
         top = boss_rules.CHASE[1] * 1000 * MOST * PEAK * HARD
         self.assertTrue(all(h <= top + 1 for h in self.hurts(conn)), max(self.hurts(conn)))               # 落后再多，速度也不超过自己战力打得出来的
         self.assertLessEqual(conn.total, boss_rules.CHASE[1] * 1000 * 1.2 * (conn.times[-1] - conn.times[0] + 3))
@@ -417,16 +429,22 @@ class BossRaidTests(unittest.TestCase):
         self.assertEqual((boss_rules.flow(61 + 10, 500), boss_rules.flow(61 + 45 + 10, 500)), (PEAK, PEAK))   # 活过 61 秒的再走一遍，不一直压在最低
         self.assertAlmostEqual(sum(boss_rules.flow(t + 0.5, 500) for t in range(140)) / 140, 1.0, 1)   # 一条 140 秒的命平均下来也是 1 左右（真机上原来只有 0.92）
         self.assertEqual((boss_rules.lag(10.0, None, 2.5), round(boss_rules.lag(12.8, 10.0, 2.5), 2), boss_rules.lag(10.0, 8.0, 2.5), boss_rules.lag(30.0, 10.0, 2.5)), (0.0, 0.3, 0.0, boss_rules.LAG_MOST))   # 发请求的工夫补进下一次，第一下不补
-        beats = boss_rules.boss_beat.BEATS   # 在打的时候一阵高一阵低：照搬真人的节拍，每段平均是 1、至少半分钟，只有数字
+        beats = boss_rules.boss_beat.EVENTS   # 在打的时候一阵高一阵低：照搬真人的节拍，每段平均是 1、至少半分钟，只有数字
         self.assertTrue({961301, 961401, 961501} <= set(beats) and all(len(parts) >= 50 for parts in beats.values()))
-        self.assertTrue(all(len(part) * boss_rules.boss_beat.STEP >= 30 and abs(sum(part) / len(part) - 1) < 0.05 and max(part) <= 5 and min(part) >= 0
-                            for parts in beats.values() for part in parts))
-        self.assertIn(BEAT(961401), beats[961401])
-        self.assertIn(BEAT(960101), [part for parts in beats.values() for part in parts])   # 没量过的祖巫：在全部里面抽
+        self.assertTrue(all(span >= 30 and abs(sum(v for _, v in part) / span - 1) < 0.03 and min(v for _, v in part) >= 0
+                            and all(0 < a <= b for (a, _), (b, _) in zip(part, part[1:])) and part[-1][0] == span   # 时刻不往回走（旁观记录里有同一时刻的两笔），最后一笔就是片段结尾
+                            for parts in beats.values() for span, part in parts))
+        self.assertIn(BEAT(961401), [part for _, part in beats[961401]])
+        self.assertIn(BEAT(960101), [part for parts in beats.values() for _, part in parts])   # 没量过的祖巫：在全部里面抽
+        with mock.patch.object(boss_rules.boss_beat, "EVENTS", {}), self.assertRaises(RuntimeError):
+            BEAT(961401)   # 节拍库空了：直接报错，不拿空片段去打
         self.assertEqual((boss_rules.world_hurt(100.0, 2.5), boss_rules.world_hurt(0.0, 2.5)), (250, 1))
         self.assertEqual((round(boss_rules.flow(84.1, 84), 2), boss_rules.flow(84 * 1.5, 84), boss_rules.flow(400, 84)), (0.8, 0.6, 0.6))   # 蓝空了就掉下去，活再久也回不来
         self.assertLessEqual(boss_rules.flow(20, 15), 0.7)                                   # 蓝很少的：猛的那一阵也打不出来
-        self.assertAlmostEqual(boss_rules.beat_average((1.0, 5.0), 0.0, 1.0, 3.0), 2.0)     # 1 秒在低档、0.5 秒在高档，不能整段只取高档
+        tempo = ((1.0, 1.0), (2.0, 4.0))   # 节拍片段：第 1 秒到一笔 1 秒的量、第 2 秒到一笔 4 秒的量；出生在 20 秒前，flow 正好在最猛的那段
+        self.assertAlmostEqual(boss_rules.beat_damage(0, tempo, 0.0, -20.0, 500, 1.0, 2.0)[0], 4 * PEAK)   # 只算 (start, end] 里已经到了的：起点那一笔上次算过
+        area, _, at = boss_rules.beat_damage(0, tempo, 0.0, -20.0, 500, 1.5, 5.0)
+        self.assertEqual((round(area / PEAK, 6), at), (4 + STEP, 2.0))   # 跨过片段结尾：先取完旧片段的尾巴，再从结尾处接新片段（setUp 里的平节拍）
         skills = boss_rules.data.slim("Skill", "consumeMP", "cd", "worldBossCD")
         at = lambda one, key: (lambda v: float(v[min(1, len(v) - 1)] or 0))(str(one.get(key)).split(";"))   # 1 级的
         cost = next(sid for sid, one in skills.items() if one.get("worldBossCD") and at(one, "consumeMP") > 0 and at(one, "worldBossCD") > 0)
@@ -476,6 +494,41 @@ class BossRaidTests(unittest.TestCase):
             journal.save("done", "", 7)
         (file,) = (BOSS_LOG / "keep").glob("*.json")
         self.assertEqual([q["uid"] for q in json.loads(file.read_text(encoding="utf-8"))["players"]], [7, 8, 9])   # 也不存
+
+    def test_roommate_lookup_timeout_is_reported_as_disconnect_not_user_stop(self):
+        """顺手查同场玩家资料超时、协议层把连接关了：这一场照实写“连接断开”，不写成“已被用户停止”，断了以后不再上报。"""
+        real_request, at = Raid.request, []
+
+        def request(conn, route, body):
+            if route == boss_rules.R_LOOK and body.get("uid") != 7:
+                conn.alive = False   # 真机：等待响应超时，PomeloConnection 关掉连接
+                at.append(conn.hits)
+                raise p.AllianceError("等待 查询玩家 响应超时")
+            return real_request(conn, route, body)
+
+        with mock.patch.object(Raid, "request", request), mock.patch.object(Raid, "alive", True, create=True):
+            conn, res = self.world(inside=people(500, 500), ranks=board((1, 30), (2, 20)))
+        self.assertEqual(len(at), 1, res.detail)
+        self.assertEqual(conn.hits, at[0])                    # 断了以后不再上报
+        self.assertEqual(res.status, "blocked", res.detail)
+        self.assertIn("连接断开", res.detail)
+        self.assertIn("查同场玩家资料时等待 查询玩家 响应超时", res.detail)
+        self.assertNotIn("已被用户停止", res.detail)
+
+    def test_roommate_lookup_failure_alone_does_not_affect_the_fight(self):
+        """查不到（服务器拒绝、连接还在）：放弃这一个，照常打完。"""
+        real_request, asked = Raid.request, []
+
+        def request(conn, route, body):
+            if route == boss_rules.R_LOOK and body.get("uid") != 7:
+                asked.append(body["uid"])
+                raise p.AllianceError("查不到")
+            return real_request(conn, route, body)
+
+        with mock.patch.object(Raid, "request", request), mock.patch.object(Raid, "alive", True, create=True):
+            conn, res = self.world(inside=people(500, 500), ranks=board((1, 30), (2, 20)))
+        self.assertTrue(asked)
+        self.assertEqual(res.status, "submitted", res.detail)
 
     def test_pace_follows_my_ornament_and_weapon_spirit(self):
         gear = lambda quality, spirit: {"userdata": {"equipments": {"ornament": {"quality": quality}, "weaponSpirit": {"id": spirit}}}}

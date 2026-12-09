@@ -66,6 +66,24 @@ class LimitedShopTests(unittest.TestCase):
         self.assertIn("法宝洗炼石×1", result.detail)
         self.assertIn("周年礼包×1", result.detail)
 
+    def test_two_role_save_uses_double_cap(self):
+        """真机 11-19：双11超值礼包 purchaseMaxNum 1 / _double 2，有 2P 的存档能买 2 个，原来只买了 1 个。"""
+        row = {**offer(9001, "双11超值礼包1", cost=1111), "purchaseMaxNum_double": 2}
+        with mock.patch.object(shop.state, "table_rows", return_value=[row]):
+            def server(route, body):
+                if route == shop.R_INFO:
+                    return {"data": {"9001": 100}}
+                return {}
+
+            for info, want in (({"spirit": 99999, "shop": {"9001": {"buyCount": 1}}, "p1": {"level": 99}, "p2": {"level": 99}}, [{"shopId": 9001, "count": 1}]),
+                               ({"spirit": 99999, "shop": {}, "p1": {"level": 99}, "p2": {"level": 99}}, [{"shopId": 9001, "count": 2}]),
+                               ({"spirit": 99999, "shop": {"9001": {"buyCount": 1}}, "p1": {"level": 99}}, []),
+                               ({"spirit": 99999, "shop": {"9001": {"buyCount": 2}}, "p1": {}, "p2": {"level": 1}}, [])):
+                with self.subTest(info=info):
+                    conn = Fake(server)
+                    result = run("limited_time_shop", conn, info, now=self.NOW)
+                    self.assertEqual(conn.bodies("buyGlobalLimitShop"), want, result.detail)
+
     def test_respects_server_counts_and_per_account_cap(self):
         rows = [offer(9001, "商品一", maximum=2), offer(9002, "商品二", maximum=1)]
         with mock.patch.object(shop.state, "table_rows", return_value=rows):

@@ -150,14 +150,6 @@ class PetCardMixin:
         row = self._pet_action_row(self._name_label(spec.id, spec.title, clickable=False),
                                    "刷取次数", self.pet_harvest_count, self.exec_btns[spec.id], details)
         col.addLayout(row)
-        flags = hbox(spacing=6, margins=(98, 0, 0, 0))  # 开关另起一行，和上面“说明”对齐（接在执行后面窗口窄时放不下）
-        for key, title in spec.choices.toggles:
-            flags.addWidget(label(title, 9))
-            self.pet_harvest_flags[key] = Switch(False, self.save_pet_harvest)
-            flags.addWidget(self.pet_harvest_flags[key])
-            flags.addSpacing(12)
-        flags.addStretch(1)
-        col.addLayout(flags)
 
     def save_pet_harvest(self) -> None:
         if self.current is None or self._loading_pet:
@@ -165,16 +157,12 @@ class PetCardMixin:
         cfg = self.store.save_cfg(self._acc(), self.slot)
         opts = cfg.setdefault("options", {}).setdefault("pet_cultivation", {})
         opts["harvest_times"] = self.pet_harvest_count.get().strip()
-        for key, switch in self.pet_harvest_flags.items():
-            opts[key] = switch.get()
         self.store.save()
 
     def _load_pet_harvest(self, sv: dict) -> None:
         opts = sv.get("options", {}).get("pet_cultivation", {})
         self._loading_pet = True
         self.pet_harvest_count.set(str(opts.get("harvest_times") or ""))
-        for key, switch in self.pet_harvest_flags.items():
-            switch.set(opts.get(key) is True)
         self._loading_pet = False
 
     def _picked_pet(self) -> int | None:

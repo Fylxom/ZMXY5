@@ -1,4 +1,6 @@
-"""善法堂：给瑶瑶战力榜榜首点赞（每日免费次数）。每次先查榜首，不做缓存。"""
+"""善法堂：给瑶瑶战力榜榜首点赞（每日免费次数）。每次先查榜首，不做缓存。
+
+被顶号打断（recheck）：重跑按重新登录的 ``criticiseTop1`` 已用次数判断，免费次数用完就不再点。"""
 
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ def top_uid(rows) -> str | None:
     return uid if uid.isdigit() else None
 
 
-@task(ID, "善法堂", reads={ROUTE_RANK}, writes={ROUTE_LIKE}, account_wide=True)
+@task(ID, "善法堂", reads={ROUTE_RANK}, writes={ROUTE_LIKE}, account_wide=True, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     left = free_remaining(ctx.info)
     if left is None:

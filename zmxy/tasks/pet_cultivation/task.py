@@ -1,4 +1,7 @@
-"""刷益灵花：按 VIP 分档培养宠物，以确认到账的益灵花计次。流程在 harvest.py，这里是任务声明和读状态的小工具。"""
+"""刷益灵花：按 VIP 分档培养宠物，以确认到账的益灵花计次。流程在 harvest.py，这里是任务声明和读状态的小工具。
+
+被顶号打断（recheck）：每个写请求发出前先把 pending 存进断点（ledger.op），续跑时 resolve_pending 按重新登录的
+背包 / 仓库 / 宠物 / 灵魂逐项核验，一律不重发；核验不上就停下暂停（Halt），不会重复购买、放生或捕捉。"""
 
 from __future__ import annotations
 
@@ -122,21 +125,18 @@ def _choice() -> Choices:
         None, button="设置",
         picks=(Pick("harvest_times", "刷取次数（每朵益灵花记1次）", lambda _a: [],
                     number=(0, 1000000), integer=True),),
-        toggles=(("auto_release", "自动放生（回收后）"),
-                 ("cleanup_rejected", "落选清理")),
-        toggle_defaults=(("auto_release", False), ("cleanup_rejected", False)),
         note="目标潜能：VIP3 及以上 3 级，以下 4 级。\n"
              "3 级：实测约 150 只、2.8 分钟一朵（双宠，2026-11-08）；理论约 120 只、2.3 分钟。\n"
              "4 级：理论约 1500 只、35 分钟一朵（按 3 级实测推算，未实测）。\n"
              "只数 = 成功捕获数（含初筛、培养落选，不含没捕到的），均值不保底。\n"
-             "自动放生（回收后）：结出益灵花回收后的放掉；落选清理：没达到目标潜能的放掉。只放本轮新捕的，关着就留在背包。",
+             "放生：结出益灵花回收后的那只和没达到目标潜能的都放掉，只放本轮新捕的。",
     )
 
 
-@task(ID, "刷益灵花", writes={dungeon.R_CREATE, dungeon.R_FINISH, dungeon.R_PICKUP,
+@task(ID, "刷益灵花", keys={"capture_pet"}, writes={dungeon.R_CREATE, dungeon.R_FINISH, dungeon.R_PICKUP,
        api.R_PET_CAPTURE, api.R_PET_FREE, api.R_SHOP_BUY, R_EQUIP, R_TAKEOFF, R_REMOVE,
        api.R_WAREHOUSE_TO_BAG, api.R_BAG_TO_WAREHOUSE},
-      spends={api.R_SHOP_BUY}, group="周常", choices=_choice(), overnight=True)  # 主线不限次数：跨 0 点照常刷
+      spends={api.R_SHOP_BUY}, group="周常", choices=_choice(), overnight=True, recheck=True)  # 主线不限次数：跨 0 点照常刷
 def run(ctx: TaskContext) -> TaskResult:
     from . import harvest  # harvest 要用本模块的工具，这里才导入
     return harvest.run(ctx)

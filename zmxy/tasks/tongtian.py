@@ -11,6 +11,8 @@
 没有可请教的目标就每 10 秒刷新一次，最多等 30 分钟；有目标还在安全区时，按列表的 ``serverTime`` 算好进入请教区的时刻（扣掉读完列表后筛选花的时间），等到前 1 秒再每 0.1 秒试 ``beginAttack``。
 被别人抢先（“正在被请教”等）→ 换下一个目标；结算前任何一步失败都不发 ``endAttack``；写请求超时 → 结果未知，不重发。
 旧版用一个“本地战斗引擎”假装打赢，协议上它什么也没发，新版直接去掉。付费刷新/移除冷却的路由一律不碰。
+被顶号打断：每请教一个目标前在断点里记见证 ``n?left`` = 这时今日还剩几次；继续时按重新登录读到的
+``tongtianRiverRobNum`` 判断：剩余少了 = 那一次算了，记成请教过；没少 = 没算，接着找目标；读不到就不请教。
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from typing import Any, Mapping
 
 from .. import data, dungeon, api, protocol as p, state, timeplan
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, UncertainOutcome, task
+from ..taskdef import RECHECK
 
 ID = "tongtian_consult"
 R_LIST = api.R_ESCORT_LIST
@@ -38,6 +41,7 @@ POLL_SECONDS = 0.1
 MAX_POLL_SECONDS = 20.0  # 每 0.1 秒试一次 beginAttack 最多试这么久（提前 2 秒开始试，正常几秒内就进请教区）
 MAX_WAIT_SECONDS = 1800.0
 MAX_TIMES = 4  # 次数输入框的上限（每日请教次数）
+WITNESS = "n" + RECHECK  # 断点里的见证：请教这一个目标前今日还剩几次
 BUSY = ("正在被其他人请教", "正在被请教", "已被其他人", "目标不存在", "目标已变化", "请稍后再试", "重复请求", "被其他人挑战", "正在被挑战", "对方正在战斗中")
 NOT_READY = ("未到请教区域", "不可请教", "不能请教", "尚未进入请教", "当前区域", "安全区域", "安全区", "请教时间未到")
 
@@ -248,12 +252,21 @@ def _plan(ctx: TaskContext, times: int):
     if not wanted & legal:
         return TaskResult(ID, SKIPPED, f"所选材料不属于{ship}（可选：{'、'.join(material_name(m) for m in sorted(legal))}）")
     wanted &= legal
-    prior = dungeon.resume_done(ctx).get("n", 0)  # 暂停前已请教的次数
+    resume = dungeon.resume_done(ctx)
+    prior = resume.get("n", 0)  # 暂停前已请教的次数
+    used, cap = state.used(ctx.info, "tongtianRiverRobNum"), state.num(common().get("tongtianRiverRobNum"))
+    if WITNESS in resume:  # 被顶号打断的那一次：按重新登录读到的今日次数判断算没算
+        if used is None or not cap:
+            return TaskResult(ID, BLOCKED, "被顶号时那一次请教算没算确认不了（读不到今日请教次数），未请教")
+        if cap - used < resume[WITNESS]:
+            prior += 1
+            ctx.log(f"被顶号时那一次请教已经算数（剩余 {resume[WITNESS]} → {cap - used}），记成请教过")
+        else:
+            ctx.log(f"被顶号时那一次请教没有算数（剩余仍是 {cap - used}），重新找目标")
     ctx.progress["n"] = prior
     times -= prior
     if times <= 0:
         return TaskResult(ID, SUBMITTED, "暂停前已经打完设置的次数")
-    used, cap = state.used(ctx.info, "tongtianRiverRobNum"), state.num(common().get("tongtianRiverRobNum"))
     if used is None or not cap:
         return TaskResult(ID, BLOCKED, "读不到今日请教次数（everyDaySetting.tongtianRiverRobNum），未请教")
     left = min(max(0, cap - used), times)
@@ -268,6 +281,7 @@ def _plan(ctx: TaskContext, times: int):
 def _hunt(ctx: TaskContext, chosen: set[str], wanted: set[int], ship: str, prior: int, left: int, mine, gains: dungeon.Gains) -> tuple[int, str | None, bool]:
     """反复刷新目标列表、挑一个去请教，直到打满 left 次。返回 (次数, 原因, 是否失败)。"""
     me = str(ctx.info.get("uid", ""))
+    room = state.num(common().get("tongtianRiverRobNum")) - state.used(ctx.info, "tongtianRiverRobNum")  # 进角时今日还剩几次（_plan 已确认读得到）
     done, skip, full = 0, set(), set()
     deadline = time.monotonic() + MAX_WAIT_SECONDS
     why = None
@@ -299,7 +313,13 @@ def _hunt(ctx: TaskContext, chosen: set[str], wanted: set[int], ship: str, prior
                 ctx.log(f"请教 {done}/{left}，没有可请教的目标（列表 {seen} 条{'，筛掉：' + detail if detail else ''}{'，已满次 ' + str(len(full)) if full else ''}），10 秒后刷新")
                 _pause(ctx, REFRESH_SECONDS, "刷新请教目标期间连接中断")
                 continue
-            outcome = consult(ctx, target, gains, deadline)
+            ctx.progress[WITNESS] = int(room - done)  # 见证：被顶号时留在断点里（room - done ≥ left - done > 0）
+            try:
+                outcome = consult(ctx, target, gains, deadline)
+            except dungeon.Stop:
+                ctx.progress.pop(WITNESS, None)
+                raise
+            ctx.progress.pop(WITNESS, None)
             if outcome == "busy":
                 skip.add(str(target.get("uid")))
                 continue

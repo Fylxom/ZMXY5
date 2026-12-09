@@ -1,9 +1,14 @@
-"""诸星封印（宠物捕捉入口内）：消耗已有诸星挑战券通关取材料，不投葫芦、不买券。"""
+"""诸星封印（宠物捕捉入口内）：消耗已有诸星挑战券通关取材料，不投葫芦、不买券。
+
+被顶号打断：每开一场前在断点里记见证 ``{关卡}?left`` = 进场前背包里的诸星挑战券数；继续时重新登录读到的券少了 =
+那一场已经付了券，记成打过不重打（不再多花券）；没少 = 重打；读不到券数就不打。
+"""
 
 from collections.abc import Mapping
 
 from .. import data, dungeon, protocol as p, quota, state
 from ..core import BLOCKED, PAUSED, SKIPPED, SUBMITTED, Choices, TaskContext, TaskResult, UncertainOutcome, task
+from ..taskdef import RECHECK
 
 ID = "star_seal"
 MAX_TIMES = 1000000
@@ -89,6 +94,17 @@ def run(ctx: TaskContext, task_id: str, mid: int, times: int) -> TaskResult:
     if times == 0:
         return TaskResult(task_id, SKIPPED, "次数留空，不执行")
     prior = dungeon.resume_done(ctx)
+    witness = f"{mid}{RECHECK}"
+    before = prior.pop(witness, None)
+    if before is not None:  # 被顶号打断的那一场：按重新登录读到的券数判断付没付券
+        owned = state.bag_count(ctx.info, PASS_ID)
+        if owned is None:
+            return TaskResult(task_id, BLOCKED, "被顶号时那一场付没付券确认不了（读不到诸星挑战券数量），未继续")
+        if owned < before:
+            prior[str(mid)] = prior.get(str(mid), 0) + 1
+            ctx.log(f"被顶号时那一场已经付了券（{before} → {owned} 张），记成打过，不重打")
+        else:
+            ctx.log(f"被顶号时那一场没有付券（仍是 {owned} 张），重打")
     ctx.progress.update(prior)
     done = prior.get(str(mid), 0)
     if done >= times:
@@ -116,12 +132,14 @@ def run(ctx: TaskContext, task_id: str, mid: int, times: int) -> TaskResult:
             break
         ctx.log(f"诸星封印·{name} {done}/{times}；本次使用诸星挑战券 {cost} 张")
         settled = True
+        ctx.progress[witness] = int(state.bag_count(info, PASS_ID))  # 见证：进场前的券数（_refused 已确认读得到且 ≥ cost > 0）
         try:
             dungeon.play(ctx, lv, gains, win=True)
         except UncertainOutcome as exc:
             raise UncertainOutcome(f"诸星封印·{name} 已确认完成 {done}/{times} 次；{exc}") from exc
         except dungeon.Stop as exc:  # 进场后的异常不重试，也不开下一场
             settled, why = exc.settled, str(exc)
+        ctx.progress.pop(witness, None)
         if settled:
             done += 1
             spent += cost

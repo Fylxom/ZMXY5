@@ -4,6 +4,9 @@
 同一账号同一时间只能有一个存档在线，所以出售要临时登录别的存档（``Session.other_save``），
 结束后重新登录回当前存档。出售前先核对：该存档属于同一联盟、持有足够的该材料；
 出售后必须看到仓库库存确实增加才继续，否则停止，不自动重试。
+
+被顶号打断（recheck）：继续时重新登录，买没买按新的 leagueBuyItemCnt 判断（买了就跳过），
+卖没卖按重新读到的仓库库存判断（库存已够 2 个就不再卖），两边都不会重复。
 """
 
 from __future__ import annotations
@@ -54,6 +57,12 @@ def read_stock(session, league_id, item_id: int, who: str) -> int:
     if n is None:
         raise _Stop(BLOCKED, f"{who}读到的仓库库存格式无效")
     return n
+
+
+def bought(ctx: TaskContext) -> int | None:
+    """今天已买的半价个数：登录快照的 leagueBuyItemCnt + 本连接已买的（快照里还没算上；刷新角色后 spent 清零）。读不到 → None。"""
+    used = state.used(ctx.info, "leagueBuyItemCnt")
+    return None if used is None else used + ctx.session.spent[(ID,)]
 
 
 def league_of(info):
@@ -131,7 +140,7 @@ def restock(ctx: TaskContext, sellers: list[int], league_id, item_id: int, name:
 @task(ID, "联盟仓库", reads={ROUTE_GET}, writes={ROUTE_BUY, ROUTE_SELL}, spends={ROUTE_BUY},
       choices=Choices(materials, "材料", option="materials", limit=1, picks=(
           Pick("sellers", "缺货时从这些存档出售补货", lambda acc: [(i, f"存档 {i}") for i in range(1, 9)], single=False),
-      )))
+      )), recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     picked = ctx.options.get("materials") or []
     item_id = state.num(picked[0]) if picked else None
@@ -143,7 +152,7 @@ def run(ctx: TaskContext) -> TaskResult:
     name, currency, cost = str(row.get("name")), state.num(row.get("itemId")), state.num(row.get("buy_count"))  # 两个半价 = 一份原价
     sellers = sorted({n for n in (state.num(x) for x in ctx.options.get("sellers") or []) if n and 1 <= n <= 8})
 
-    used = state.used(ctx.info, "leagueBuyItemCnt")
+    used = bought(ctx)
     if used is None:
         return TaskResult(ID, BLOCKED, "没有读到今日联盟仓库购买计数，未购买以免误买原价")
     if DAILY_LIMIT - used < 2:
@@ -166,7 +175,7 @@ def run(ctx: TaskContext) -> TaskResult:
             sold = restock(ctx, sellers, league_id, item_id, name)
             if sold:  # 切换过存档：以重新登录后的数据为准
                 ctx.refresh()
-                fresh_used = state.used(ctx.info, "leagueBuyItemCnt")
+                fresh_used = bought(ctx)
                 if fresh_used is None or DAILY_LIMIT - fresh_used < 2:
                     return TaskResult(ID, BLOCKED, f"已出售 {'、'.join(sold)}，但刷新后无法确认还剩 2 个半价名额，未购买")
             # 无论是否由本任务出售，都刷新共享仓库库存；restock 可能因其他成员补足而返回空记录。
@@ -177,13 +186,14 @@ def run(ctx: TaskContext) -> TaskResult:
             if have is None or have < cost:
                 return TaskResult(ID, BLOCKED, f"已出售 {'、'.join(sold)}，但重新读取后{_name(currency)}不足，未购买")
     except _Stop as stop:
-        status = SUBMITTED if sold and stop.status == SKIPPED else stop.status
+        status = BLOCKED if sold and stop.status == SKIPPED else stop.status  # 出售了一部分后停止：受阻（写明卖了什么）
         return TaskResult(ID, status, (f"已出售 {'、'.join(sold)}；" if sold else "") + stop.detail)
     prefix = f"出售补货：{'、'.join(sold)}；" if sold else ""
     if ctx.stopped:
-        return TaskResult(ID, SUBMITTED if sold else SKIPPED, f"{prefix}用户停止，未购买")
+        return TaskResult(ID, BLOCKED if sold else SKIPPED, f"{prefix}用户停止，未购买")
     try:
-        ctx.request(ROUTE_BUY, {"itemId": item_id, "count": 2, "type": "whBuy", "buyType": 0})
+        with ctx.session.claim((ID,), 2):  # 先占用：请求发出后可能已经买到，同一连接里不再当作没买过；服务器明确拒绝才退回
+            ctx.request(ROUTE_BUY, {"itemId": item_id, "count": 2, "type": "whBuy", "buyType": 0})
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"{prefix}购买 {name}×2 失败：{exc}")
     return TaskResult(ID, SUBMITTED, f"{prefix}已半价购买 {name}×2，消耗{_name(currency)}×{cost}")

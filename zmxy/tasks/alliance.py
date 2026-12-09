@@ -1,4 +1,6 @@
-"""联盟贡献：灵魂贡献 devoteId=1，每日 1 次。"""
+"""联盟贡献：灵魂贡献 devoteId=1，每日 1 次。
+
+被顶号打断（recheck）：继续时重新进角读今日贡献次数，被打断的那次算了就是“今日已完成”，不会再贡献一次。"""
 
 from __future__ import annotations
 
@@ -93,7 +95,7 @@ def _contribute(ctx: TaskContext, refreshed_day: datetime) -> TaskResult | None:
 
 
 @task(ID, "联盟贡献", reads={p.ROUTE_LEAGUE_INFO}, writes={p.ROUTE_DEVOTE}, account_wide=True,
-      defer_until=(0, 15))
+      defer_until=(0, 15), recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.config.devote_id != 1:
         return TaskResult(ID, BLOCKED, "仅允许灵魂联盟贡献 devoteId=1")

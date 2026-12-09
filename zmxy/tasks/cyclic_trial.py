@@ -5,6 +5,8 @@
 cur 是从 0 数的下一关序号，所以目标值就是总层数：人 1–10、地 11–20、天 21–30。
 开放时间按**挑战截止时间**判断：Activity 表的 ``underTime``（客户端界面 Tips 1176“挑战截止时间”），
 不是一般活动用的 ``showUnderTime``（同一句里的“活动下架时间”，通常晚一周）。
+被顶号打断（recheck）：继续时按重新进角读到的 rebirthTower.cur / reward 决定打哪一层、领哪些奖励；不耗次数或道具，
+被打断的那层过了就从下一层开始，奖励领过的状态不再是 1，不会重领。
 """
 
 from __future__ import annotations
@@ -108,8 +110,18 @@ def _claim_ready(ctx: TaskContext, tower: Mapping[str, Any], ids: list[int],
     return tower, claimed, None
 
 
-def _challenge(ctx: TaskContext, dungeon_id: int, continuation: bool, gains: dungeon.Gains) -> None:
-    """打一层。结算结果可能不在响应里，那时由调用方看刷新后的 cur。"""
+def _pushed_tower(bodies: list[Any]) -> Mapping[str, Any] | None:
+    """推送 onRebirthFinish 的消息体就是 rebirthTower 本身（NewBattleHander.onRebirthFinish）。"""
+    for body in reversed(bodies):
+        found = _tower(body) or _tower({"rebirthTower": body})
+        if found is not None:
+            return found
+    return None
+
+
+def _challenge(ctx: TaskContext, dungeon_id: int, continuation: bool, gains: dungeon.Gains) -> Mapping[str, Any] | None:
+    """打一层。返回结算后的 rebirthTower：照客户端（NewBattleHander.onEnd / onRebirthFinish）取结算回复或推送里的，
+    都没有返回 None，由调用方读一次状态看 cur。"""
     ctx.engage(True)
     try:
         opened = ctx.request(R_OPEN, {"rnd": random.randint(1, 2**31 - 1)})
@@ -126,10 +138,11 @@ def _challenge(ctx: TaskContext, dungeon_id: int, continuation: bool, gains: dun
     finally:
         ctx.engage(False)
     ctx.log(f"轮回试炼 {'连续' if continuation else '首'}层 {dungeon_id} 已提交")
+    return _tower(ended) or _pushed_tower(pushes)
 
 
 @task(ID, "轮回试炼", reads={R_OPEN, R_END, R_REWARD}, writes={R_OPEN, R_END, R_REWARD}, group="活动",
-      modes=MODES, window=_open)
+      modes=MODES, window=_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
         return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认轮回试炼是否开放，未开始挑战")
@@ -153,13 +166,13 @@ def run(ctx: TaskContext) -> TaskResult:
         if why or ctx.stopped or cur >= target:
             break
         try:
-            _challenge(ctx, ids[cur], fought > 0, gains)
+            updated = _challenge(ctx, ids[cur], fought > 0, gains)
         except p.AllianceError as exc:
             why = f"第 {cur + 1} 层结算未完成：{exc}"
             break
         fought += 1
         try:
-            updated = _tower(ctx.refresh())
+            updated = updated or _tower(ctx.refresh())  # 结算回复和推送里都没带进度才读状态
         except p.AllianceError as exc:
             why = f"第 {cur + 1} 层已提交，但刷新轮回进度失败：{exc}"
             break

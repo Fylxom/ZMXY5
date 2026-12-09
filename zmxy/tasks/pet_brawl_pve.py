@@ -15,13 +15,17 @@
 **这里不演算，每局等一会儿直接报赢**（用户 2026-11-17 定，先在一个存档上试）。对面是人机，没有对手的上报跟我们对不上；
 服务器会不会查血量、时长还不知道。所以默认不勾，结算不是胜、或者刷新后通关 / 次数没对上就停，不重试。
 客户端 PvE 发请求时不带有效的 roomId（``roomId`` 只在 PvP 进房时赋值），这里也不带。
+
+被顶号打断（recheck）：重跑开头重新向服务器读 ``petPve``（通关记录和今日已用次数），每次进已通关的关之前都按最新次数判断，
+被打断的那一关算了就少打一次，次数为 0 绝不进（不会走到花点券买次数）。
+另有第二道闸门（``_free_gate``，``guard.free_then_paid``）：发 ``enterPveWait`` 前会话再按刚读的次数核对一遍，任务逻辑出错也发不出去。
 """
 
 from __future__ import annotations
 
 import random
 
-from .. import data, dungeon, protocol as p, state
+from .. import data, dungeon, guard, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 from .pet_brawl import R_INFO  # getPetPVPInfo，PvE 带 type 2
 
@@ -30,8 +34,10 @@ R_ENTER = "scene.petPvpHandler.enterPveWait"
 R_START = "scene.petPvpHandler.startPveBattle"
 R_END = "scene.petPvpHandler.endPveBattle"
 WIN = 5
-WAIT_DELAY = (4.0, 8.0)     # 摆阵后多久点“开始”（客户端倒计时 15 秒，到点自动开）
-FIGHT_DELAY = (18.0, 32.0)  # 一局从开打到上报（客户端打完还要等 2.6 秒才报）
+# 每局合计约 2–4 秒（用户 2026-11-19 定：原来 4–8 + 18–32 秒太慢；11-18、11-19 真机按原来的等待报赢都正常结算）。
+# 服务器要是嫌太快拒绝或结算不是胜，任务会停下（打输不扣次数），再把这两个调回去
+WAIT_DELAY = (0.5, 1.0)     # 摆阵后多久点“开始”（客户端倒计时 15 秒，到点自动开）
+FIGHT_DELAY = (1.5, 3.0)    # 一局从开打到上报
 HP_LEFT = (0.25, 0.75)      # 报赢时自己剩余血量比例
 ROUND_MAX = 5               # 一关最多 5 局（先赢 3 局）
 PLAY_MAX = 10               # 一次执行最多打几关（6 关首通 + 2 次刷关，留点余量防死循环）
@@ -83,6 +89,25 @@ def pick(pve: dict) -> tuple[str, dict] | None:
     return None
 
 
+INFO_KEY = "_petPveRead"  # 任务刚读的 petPve 放进 session.info 的这个键（登录信息里没有万兽秘境的次数）
+FIRST_CLEAR_FREE = 1 << 30  # 首通不吃次数：闸门当作次数用不完
+
+
+def _free_gate(info, body) -> int | None:
+    """规则 4 的第二道闸门（guard.free_then_paid）：进已通关的关吃每日免费次数，用完再进客户端会花点券买次数。
+    按任务刚读的 petPve 算剩几次；没读过 → None（闸门拒绝）。首通的关不吃次数，不拦。"""
+    pve = info.get(INFO_KEY) if isinstance(info, dict) else None
+    cid = body.get("copyId") if isinstance(body, dict) else None
+    if not isinstance(pve, dict) or state.num(cid) is None:
+        return None
+    if not passed(pve, cid):
+        return FIRST_CLEAR_FREE
+    return left_of(pve)
+
+
+guard.free_then_paid(R_ENTER, _free_gate)
+
+
 def hps(session: int, mine: float) -> list[float]:
     return [mine, 0.0] if session % 2 == 1 else [0.0, mine]
 
@@ -98,6 +123,11 @@ class _Run:
         pve = state.find(reply, "petPve", depth=3)
         if not isinstance(pve, dict):
             raise dungeon.Stop("服务器没返回万兽秘境数据（petPve）")
+        # 给第二道闸门（_free_gate）看：刚读的次数已经含之前进过的关，计数从这里重新算
+        session = self.ctx.session
+        if isinstance(session.info, dict):
+            session.info[INFO_KEY] = dict(pve)
+            session.free_sent.pop(R_ENTER, None)
         return pve
 
     def wait(self, span: tuple[float, float]) -> None:
@@ -154,7 +184,7 @@ class _Run:
         return after
 
 
-@task(ID, "万兽秘境", reads={R_INFO}, writes={R_ENTER, R_START, R_END}, group="日常", long_running=True,
+@task(ID, "万兽秘境", reads={R_INFO}, writes={R_ENTER, R_START, R_END}, group="日常", long_running=True, recheck=True,
       force_warning="正在打的这一关不会结算（打输、没打完都不扣次数）。")
 def run(ctx: TaskContext) -> TaskResult:
     if not levels() or state.num(helper().get("dayNumMax")) is None:

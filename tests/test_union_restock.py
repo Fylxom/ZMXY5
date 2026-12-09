@@ -5,8 +5,8 @@ import unittest
 from unittest import mock
 
 from zmxy import login, protocol as p, state
-from zmxy.core import Session, UncertainOutcome, load_tasks
-from tests.support import FakeConn, day, run_daily as run
+from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
+from tests.support import FakeConn, day, new_session, run_daily as run
 
 ITEM = 101045121  # 异鲲兽骨，半价货币 101026013，原价 40
 OPT = {"materials": [ITEM]}
@@ -60,6 +60,40 @@ class BuyTests(unittest.TestCase):
         self.assertEqual(run("union_warehouse", FakeConn(), bad, OPT).status, "blocked")
         self.assertEqual(run("union_warehouse", FakeConn(), info(), {"materials": [123]}).status, "blocked")
 
+    def test_second_run_on_same_connection_does_not_buy_again(self):
+        # 同一次执行里第二次插入联盟仓库、中间没刷新角色：登录快照还是 0，要扣掉本连接已买的
+        conn = FakeConn(warehouse(5))
+        s = new_session(conn, info(), link=False)
+        spec = load_tasks()["union_warehouse"]
+        s.bind(spec)
+        with league():
+            first = spec.run(TaskContext(s, OPT))
+            second = spec.run(TaskContext(s, OPT))
+        self.assertEqual(first.status, "submitted", first.detail)
+        self.assertEqual(second.status, "skipped", second.detail)
+        self.assertEqual(len(conn.bodies("scene.leagueHandler.buyItem")), 1)
+
+    def test_rejected_buy_does_not_use_allowance(self):
+        conn = FakeConn({**warehouse(5), "scene.leagueHandler.buyItem": "库存不足"})
+        s = new_session(conn, info(), link=False)
+        spec = load_tasks()["union_warehouse"]
+        s.bind(spec)
+        with league():
+            self.assertEqual(spec.run(TaskContext(s, OPT)).status, "blocked")
+        self.assertEqual(s.spent[("union_warehouse",)], 0)
+
+    def test_claim_refunds_only_when_server_refuses(self):
+        # session.claim：先占用；服务器明确拒绝才退回，结果未知 / 代码出错都不退回（宁可少用，不重发）
+        s = Session(p.ClientConfig(uid=1, username="u"))
+        with s.claim(("k",), 2):
+            pass
+        self.assertEqual(s.spent[("k",)], 2)
+        for exc, left in ((p.AllianceError("拒绝"), 2), (UncertainOutcome("超时"), 4), (KeyError("bug"), 6)):
+            with self.subTest(exc=type(exc).__name__), self.assertRaises(type(exc)):
+                with s.claim(("k",), 2):
+                    raise exc
+            self.assertEqual(s.spent[("k",)], left)
+
     def test_low_stock_without_sellers_skips(self):
         conn = FakeConn(warehouse(1))
         with league():
@@ -83,8 +117,7 @@ class RestockTests(unittest.TestCase):
 
         main = FakeConn({"league.leagueHandler.getLeagueWarehouse": read})
         seller_conn = FakeConn({"league.leagueHandler.getLeagueWarehouse": read, "scene.leagueHandler.sellItem": sell})
-        seller = Session(p.ClientConfig(uid=1, username="u"))
-        seller._conn, seller.info = seller_conn, info(own=own)
+        seller = new_session(seller_conn, info(own=own), link=False)
         seller.bind(load_tasks()["union_warehouse"])
 
         @contextlib.contextmanager
@@ -180,7 +213,7 @@ class OtherSaveTests(unittest.TestCase):
         first = s._conn
         logins = []
 
-        def connect(config, on_cookie=None):
+        def connect(config, on_cookie=None, **_):
             logins.append(config.record_index)
             return mock.MagicMock(config=config)
 
@@ -196,7 +229,7 @@ class OtherSaveTests(unittest.TestCase):
         s = self.make()
         calls = []
 
-        def connect(config, on_cookie=None):
+        def connect(config, on_cookie=None, **_):
             calls.append(config.record_index)
             if len(calls) == 2:
                 raise p.AllianceError("回连失败")
@@ -212,7 +245,7 @@ class OtherSaveTests(unittest.TestCase):
         s = self.make()
         calls = []
 
-        def connect(config, on_cookie=None):
+        def connect(config, on_cookie=None, **_):
             calls.append(1)
             if len(calls) == 2:
                 raise p.AllianceError("回连失败")

@@ -14,22 +14,20 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication
                            QRegularExpressionValidator)
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QScrollArea, QVBoxLayout, QWidget
 
+from .taskdef import STATUS_LABEL  # noqa: F401  状态的中文名放在 taskdef（手机执行器也用），这里照旧能 import
+
 
 _screens: set[Any] = set()
 
 
 def hold(screen: Any) -> Any:
     """取到的屏幕对象一直留着不放。不留的话每取一次 PySide 就新建、用完再销毁一个包装；两次点按钮开弹窗时堆损坏闪退
-    （2026-10-09、10-11），转储里都停在这一步（docs/LESSONS.md）。留着以后再取就只是查到同一个。"""
+    （2026-10-09、10-11），转储里都停在这一步（`git show e29b500:docs/LESSONS.md`）。留着以后再取就只是查到同一个。"""
     if screen is not None:
         _screens.add(screen)
     return screen
 
 
-STATUS_LABEL = {
-    "progress": "进行中", "submitted": "已完成", "skipped": "跳过",
-    "blocked": "已阻止", "error": "出错", "uncertain": "结果未知", "info": "信息", "paused": "已暂停", "todo": "待处理",
-}
 STATUS_COLOR = {
     "progress": "#0A64F0", "submitted": "#34C759", "skipped": "#AEAEB2",
     "blocked": "#FF9F0A", "error": "#FF3B30", "uncertain": "#FF3B30", "info": "#AEAEB2", "paused": "#FF9F0A", "todo": "#FF9F0A",

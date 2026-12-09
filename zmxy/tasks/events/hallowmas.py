@@ -2,6 +2,9 @@
 
 魔女一场掉两个球，累计到 10 个后不再出现；要到 11 只能走奇数：累计为偶数时领 1 个，奇数时领 2 个。
 每场后刷新核对累计数，对不上就停，不重发。
+
+被顶号打断（recheck）：重跑从服务器的 ``dungeonActivityCnt`` / 活动开关重新算这场领几个，没有固定次数；
+主线不限次数、只捡水晶球，被打断那场领没领到都以服务器累计数为准，不会多领、不花东西。
 """
 
 from __future__ import annotations
@@ -107,7 +110,7 @@ class CrystalPicker:
 
 
 @task(ID, "万圣活动", writes=dungeon.ROUTES[dungeon.MAIN] | {R_CLOSE},
-      group="活动", window=opened, first=True)
+      group="活动", window=opened, first=True, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     runs = 0
     try:

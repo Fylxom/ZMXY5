@@ -2,8 +2,8 @@
 import threading
 import unittest
 
-from tests.support import FakeConn, ts
-from zmxy import core, login, protocol as p, quest
+from tests.support import FakeConn, new_session, ts
+from zmxy import core, protocol as p, quest
 from zmxy.tasks import online_welfare as welfare
 from zmxy.tasks.double_drop import ONLINE_CLAIMED, online_quest_id
 
@@ -30,9 +30,7 @@ class OnlineWelfareTests(unittest.TestCase):
 
         conn = FakeConn({p.ROUTE_ENTER: lambda body: {"info": reader(), "time": FRIDAY},
                          quest.R_COMMIT: write})
-        session = core.Session(p.ClientConfig(uid=1, username="u"))
-        session._conn = conn
-        session._link = login.Link(conn, session.config, [{"index": 0}], {"time": FRIDAY})
+        session = new_session(conn, {}, now=FRIDAY)
         session.bind(core.load_tasks()[welfare.ID])
         ctx = core.TaskContext(session, stop=stop)
         self.slept = []
@@ -265,7 +263,38 @@ class OnlineWelfareTests(unittest.TestCase):
         self.assertGreaterEqual(sum(self.slept), 171)
         self.assertLess(sum(self.slept), 400)  # 只等一轮
 
-    def test_local_countdown_refused_is_reported_not_retried(self):
+    def test_counted_tier_is_claimed_without_reentering_the_role(self):
+        # 2026-11-27 真机：等满后先重进角色再领被拒，重领前也重进，6 次都被拒；客户端只进一次角色，到点直接领
+        from zmxy import state
+        last, total = self.chain[-2], self.chain[-1]
+        row = state.row("OnlineReward", last)
+        received, enters_at_claim = {self.first, *self.chain[:-2]}, []
+
+        def reader():
+            statuses = {qid: quest.DONE for qid in received}
+            if last not in received:
+                statuses[last] = quest.DOING
+                info = self.info(statuses)
+                info["quest"][-1]["progress"] = {str(row["targetId"]): row["targetNum"] - 100}
+                return info
+            statuses[total] = quest.DOING
+            return self.info(statuses)
+
+        def commit(body):
+            enters_at_claim.append(len(conn.bodies(p.ROUTE_ENTER)))
+            if len(enters_at_claim) == 1:
+                return {"code": 500, "error": "任务未完成"}
+            received.add(body["qId"])
+            return {}
+
+        ctx, conn = self.context(reader, commit)
+        result = welfare.run(ctx)
+        self.assertEqual(result.status, core.SUBMITTED, result.detail)
+        self.assertEqual(enters_at_claim[0], enters_at_claim[1])  # 等完、重领之前都没有重进角色
+        self.assertEqual(enters_at_claim[0], 1)  # 只有开始时那一次
+
+    def test_local_countdown_refused_is_retried_a_few_rounds_then_reported(self):
+        # 2026-11-22 真机：等满后领第 5 档被拒“任务未完成”，稍后用户上线能领（服务器约 5 分钟才记一次在线时长）
         from zmxy import state
         last = self.chain[-2]
         row = state.row("OnlineReward", last)
@@ -273,10 +302,49 @@ class OnlineWelfareTests(unittest.TestCase):
         statuses[last] = quest.DOING
         info = self.info(statuses)
         info["quest"][-1]["progress"] = {str(row["targetId"]): row["targetNum"] - 100}
-        ctx, conn = self.context(lambda: info, lambda body: "任务未完成")
+        ctx, conn = self.context(lambda: info, lambda body: {"code": 500, "error": "任务未完成"})
         result = welfare.run(ctx)
-        self.assertEqual(conn.bodies(quest.R_COMMIT), [{"qId": last}])
+        self.assertEqual(conn.bodies(quest.R_COMMIT), [{"qId": last}] * (1 + welfare.CLAIM_RETRIES))
+        self.assertEqual(self.slept.count(welfare.CLAIM_RETRY_WAIT), welfare.CLAIM_RETRIES)
         self.assertIn("领取被拒绝", result.detail)
+        self.assertEqual(result.status, core.BLOCKED)
+
+    def test_local_countdown_refused_once_then_claimed_after_retry_wait(self):
+        from zmxy import state
+        last, total = self.chain[-2], self.chain[-1]
+        row = state.row("OnlineReward", last)
+        received, tries = {self.first, *self.chain[:-2]}, []
+
+        def reader():
+            statuses = {qid: quest.DONE for qid in received}
+            if last not in received:
+                statuses[last] = quest.DOING
+                info = self.info(statuses)
+                info["quest"][-1]["progress"] = {str(row["targetId"]): row["targetNum"] - 100}
+                return info
+            statuses[total] = quest.DOING
+            return self.info(statuses)
+
+        def commit(body):
+            if body["qId"] == last and not tries:
+                tries.append(1)
+                return {"code": 500, "error": "任务未完成"}
+            received.add(body["qId"])
+            return {}
+
+        ctx, conn = self.context(reader, commit)
+        result = welfare.run(ctx)
+        self.assertEqual(result.status, core.SUBMITTED, result.detail)
+        self.assertEqual(conn.bodies(quest.R_COMMIT), [{"qId": last}, {"qId": last}, {"qId": total}])
+        self.assertIn(welfare.CLAIM_RETRY_WAIT, self.slept)
+
+    def test_refused_without_local_countdown_is_not_retried(self):
+        # 服务器本来就说可领（status=2）却被拒：不是时长没记上，不重领
+        statuses = {qid: quest.DONE for qid in (self.first, *self.chain[:-2])}
+        statuses[self.chain[-2]] = quest.READY
+        ctx, conn = self.context(lambda: self.info(statuses), lambda body: {"code": 500, "error": "任务未完成"})
+        result = welfare.run(ctx)
+        self.assertEqual(conn.bodies(quest.R_COMMIT), [{"qId": self.chain[-2]}])
         self.assertEqual(result.status, core.BLOCKED)
 
     def test_cumulative_reward_requires_all_previous_tiers_done(self):

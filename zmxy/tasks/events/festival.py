@@ -10,6 +10,9 @@
   重新登录再做（和在线福利同一次登录）。本体按正常顺序只做炼丹炉、副本兜底，不领取。
   等够后在同一连接直接领取再刷新确认；重新进角会重置客户端计时，所以中间不刷新，也不要求先变 READY。
 * 等级奖励：按盛典积分算等级，免费档总领，``open`` 有档位 2 才领付费档。不自动使用清心符。
+* 在线阶段先领已完成的任务和等级奖励、补炼丹炉，最后才等在线（2026-12-04 用户要求：别一上来就干等 15 分钟）。
+* 盛典等级到 ``levelMax``（70）就不再做每日目标（不借副本、不用道具、不炼丹、不等在线），只把还没领的等级奖励领掉。
+  满级且等级奖励也领完 = 这个存档的盛典做完了：结果带 ``profile[festival_end]``，活动页放进“已结束”并关掉这个存档的开关（同登录有礼）。
 """
 
 from __future__ import annotations
@@ -17,15 +20,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ... import data, dungeon, protocol as p, quest, state
+from ... import api, data, dungeon, protocol as p, quest, state
 from ...core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, task
 from ..rewards import dungeon_history, passed
 
 ID = "festival"
+END = "festival_end"  # 存档 profile 标记：盛典已满级、等级奖励也领完
 HELPER_ID = 1
 MAX_CLAIMS = 96
 MAX_LEVEL_CLAIMS = 160
-R_USE_ITEM = dungeon.R_USE_ITEM
+R_USE_ITEM = api.R_USE_ITEM
 R_COMPOSE = "scene.itemHandler.compose"
 R_SERVER_TIME = "scene.userHandler.getCurDateTime"
 R_LEVEL_CLAIM = "scene.activityHandler.getHolidayWelfare"
@@ -47,8 +51,48 @@ def _running_id(ctx: TaskContext) -> str | None:
     return spec.id if spec else None
 
 
+def _level(info: Mapping[str, Any], helper: Mapping[str, Any]) -> tuple[int, int] | None:
+    """(当前盛典等级, 满级)：和等级奖励同一算法，积分每 oneHolidayMoney 升一级；读不到 = None。"""
+    welfare = state.section(info, "holidayWelfare")
+    money, step, top = (state.num(src.get(key)) if isinstance(src, Mapping) else None for src, key in (
+        (welfare, "holidayMoney"), (helper, "oneHolidayMoney"), (helper, "levelMax")))
+    if money is None or money < 0 or not step or step < 0 or not top or top < 0:
+        return None
+    return min(money // step + 1, top), top
+
+
+def maxed(info: Mapping[str, Any]) -> bool:
+    """盛典已满级：每日目标只给积分，不用再做。读不到按没满（照常做）。"""
+    try:
+        helper = state.row("HolidayWelfareHelper", HELPER_ID)
+    except data.DataError:
+        return False
+    got = _level(info, helper) if helper else None
+    return got is not None and got[0] >= got[1]
+
+
+def festival_end(info: Mapping[str, Any]) -> bool | None:
+    """这个存档的盛典做完了没：满级且没有可领的等级奖励。积分、等级奖励状态读不到 = None（不改标记）。"""
+    try:
+        helper = state.row("HolidayWelfareHelper", HELPER_ID)
+        got = _level(info, helper) if helper else None
+        if got is None:
+            return None
+        if got[0] < got[1]:
+            return False
+        ids, _ = _level_reward_ids(info, helper)
+    except data.DataError:
+        return None
+    return None if ids is None else not ids
+
+
+def _mark(info: Mapping[str, Any]) -> dict[str, bool] | None:
+    end = festival_end(info)
+    return {END: end} if end is not None else None
+
+
 def _selected(ctx: TaskContext) -> bool:
-    return ID in ctx.tasks or _running_id(ctx) == ID
+    return (ID in ctx.tasks or _running_id(ctx) == ID) and not maxed(ctx.info)
 
 
 def dungeon_runner(ctx: TaskContext) -> str | None:
@@ -213,6 +257,7 @@ def battle_item_plan(ctx: TaskContext) -> tuple[list[int], str | None]:
     owned = {ident: state.bag_count(ctx.info, ident) for ident in selected}
     if None in owned.values():
         return [], "服务器未返回背包，无法规划盛典关卡道具"
+    # 被顶号后接着做：只按服务器上的任务进度规划（用户 2026-12-08 定的：道具价值很低，上次用掉了没算上就再用）
     record = records.get(state.num(row.get("id")), {})
     plan: list[int] = []
     for prop_type, goal in targets:
@@ -332,22 +377,52 @@ def _unlocked(row: Mapping[str, Any], info: Mapping[str, Any]) -> bool:
     return dungeon_id == -1 or passed(dungeon_history(info), dungeon_id)
 
 
-def _affordable(row: Mapping[str, Any], info: Mapping[str, Any]) -> bool:
-    """配方只吃背包物品，且每种材料都够；配置读不懂按不够。"""
+def _materials(row: Mapping[str, Any]) -> dict[int, int] | None:
+    """配方要吃的背包物品 {物品: 数量}；不全是背包物品或配置读不懂 → None。"""
     kinds, subs, counts = (str(row.get(key) or "").split(";") for key in ("consume_type", "consume_subType", "consume_count"))
     if not len(kinds) == len(subs) == len(counts) or any(kind.strip() != "item" for kind in kinds):
-        return False
+        return None
     required: dict[int, int] = {}
     for sub_group, count_group in zip(subs, counts):
         item_ids, item_counts = sub_group.split(","), count_group.split(",")
         if len(item_ids) != len(item_counts):
-            return False
+            return None
         for raw_id, raw_count in zip(item_ids, item_counts):
             item_id, count = state.num(raw_id), state.num(raw_count)
             if item_id is None or count is None or count < 0:
-                return False
+                return None
             required[item_id] = required.get(item_id, 0) + count
+    return required
+
+
+def _affordable(row: Mapping[str, Any], info: Mapping[str, Any]) -> bool:
+    """配方只吃背包物品，且每种材料都够；配置读不懂按不够。"""
+    required = _materials(row)
     return bool(required) and all((state.bag_count(info, i) or 0) >= n for i, n in required.items())
+
+
+# 炼丹炉的见证：炼之前记下材料的背包数量（mat{物品}?left）。被顶号后接着做时，材料少了 = 上次已经炼了，这次不再炼
+# （任务进度是不是跟着算上看不出来，再炼一次会多吃一份材料）；没少 = 没炼成，照常；读不到背包 = 不炼。
+_MAT = "mat"
+
+
+def _compose_marks(row: Mapping[str, Any], info: Mapping[str, Any]) -> dict[str, int]:
+    marks = {f"{_MAT}{i}{dungeon.RECHECK}": owned for i, n in (_materials(row) or {}).items()
+             if n > 0 and (owned := state.bag_count(info, i)) is not None and owned > 0}
+    return marks if marks else {}
+
+
+def _composed_before(ctx: TaskContext) -> str | None:
+    """断点里有炼丹炉见证时：上次炼成了（或看不出来）→ 不炼的原因；没炼成 → None。"""
+    for key, before in dungeon.resume_done(ctx).items():
+        if not (key.startswith(_MAT) and key.endswith(dungeon.RECHECK)) or (item := state.num(key[len(_MAT): -len(dungeon.RECHECK)])) is None:
+            continue
+        now = state.bag_count(ctx.info, item)
+        if now is None:
+            return "服务器未返回背包，确认不了上次被顶号时炼丹炉炼没炼，这次不炼"
+        if now < before:
+            return f"上次被顶号时炼丹炉已经炼了（材料 {before} → {now}），这次不再炼"
+    return None
 
 
 def _choose_recipe(info: Mapping[str, Any], wanted: set[str]) -> tuple[Mapping[str, Any] | None, str | None]:
@@ -381,10 +456,18 @@ def _compose_once(ctx: TaskContext, row: Mapping[str, Any], record: Mapping[str,
     if recipe is None:
         return False, issue
     recipe_id = state.num(recipe.get("id"))
+    marks = _compose_marks(recipe, ctx.info)
+    if not marks:  # _affordable 刚看过背包，不会走到这里；万一读不到就不炼（被顶号时没法判断）
+        return False, "读不到炼丹材料的背包数量，未炼制"
+    ctx.progress.update(marks)
     try:
         response = ctx.request(R_COMPOSE, {"composeId": recipe_id})
     except p.AllianceError as exc:
+        for key in marks:
+            ctx.progress.pop(key, None)
         return False, f"炼丹炉炼制被拒：{exc}"
+    for key in marks:
+        ctx.progress.pop(key, None)
     gains.add(response, ctx.session.drain_pushes())
     ctx.log(f"已提交盛典炼丹炉目标（{dict(_COMPOSE_OPTIONS)[_compose_category(recipe)]}，配方 {recipe_id}）")
     return True, None
@@ -495,10 +578,11 @@ class _Run:
             status = self.statuses.get(ident)
             return ident not in self.claimed and (status == quest.READY or (ident in online_ready and status in _UNFINISHED))
 
+        stale = False  # 领过、只按回复改了本地任务状态：盛典经验等别的数据还没读，领完读一次
         while not ctx.stopped and len(self.claimed) < MAX_CLAIMS:
             ready = next((ident for ident, _ in _current_tasks(self.claim_ids, self.statuses) if claimable(ident)), None)
             if ready is None:
-                return
+                break
             try:
                 response = quest.commit(ctx.request, ready)
             except p.AllianceError as exc:
@@ -506,6 +590,15 @@ class _Run:
             self.claimed.append(ready)
             self.gains.add(response, ctx.session.drain_pushes())
             ctx.log(f"已领取盛典任务奖励 {len(self.claimed)} 项")
+            # 回复带了这项的新状态（会话已并进 info.quest，照客户端 commitBack）：接着按本地状态领下一项，不重读
+            done = response.get("quest") if isinstance(response.get("quest"), Mapping) else {}
+            statuses = quest.status(self.info) if state.num(done.get("id")) == ready and state.num(done.get("status")) == quest.DONE else None
+            if statuses is not None and statuses.get(ready) == quest.DONE:
+                self.statuses, self.records, stale = statuses, _quest_records(self.info), True
+            else:
+                self.reload("奖励已领取")
+                stale = False
+        if stale:
             self.reload("奖励已领取")
         if len(self.claimed) >= MAX_CLAIMS:
             raise _Halt(f"达到单次领取上限 {MAX_CLAIMS}，停止继续领取")
@@ -518,6 +611,10 @@ class _Run:
     def compose(self) -> None:
         tasks = self.daily_tasks(_COMPOSE, "do_compose")
         if not tasks:
+            return
+        if not self.composed and (why := _composed_before(self.ctx)):  # 只在本次还没炼过时看：本次自己炼了材料也会少
+            if why not in self.issues:
+                self.issues.append(f"炼丹炉：{why}")
             return
         self.composed, self.issues = _daily_actions(self.ctx, tasks, self.statuses, self.records, self.gains)
         if not self.ctx.stopped:
@@ -534,6 +631,7 @@ class _Run:
         if first_main is None or first_main.kind != dungeon.MAIN:
             self.issues.append("主线第一关配置缺失，盛典目标未完成")
             return
+        # 开打前刚刷新过（_start / compose 后的 reload）：背包数量是新的，关卡道具按任务进度规划（被顶号后道具可能再用一次，价值低，用户定的）
         done, stop = dungeon.run_level(ctx, first_main, 1, self.gains, battle_stats=stats, collect=False,
                                        battle_items=items, win=False)
         if not done:
@@ -589,7 +687,9 @@ class _Run:
             self.level_issue = f"达到等级奖励单次领取上限 {MAX_LEVEL_CLAIMS}，停止继续领取"
 
     def actions(self) -> None:
-        """本体（正常顺序）：炼丹炉、副本兜底；不领取。"""
+        """本体（正常顺序）：炼丹炉、副本兜底；不领取。满级不做。"""
+        if self.maxed:
+            return
         runner = dungeon_runner(self.ctx)
         if runner and (battle_item_plan(self.ctx)[0] or _battle_stats_for(self.info, self.helper, self.ctx.now)):
             self.reused = runner
@@ -598,15 +698,33 @@ class _Run:
             self.main_fallback()
         self.check_items(runner)
 
+    @property
+    def maxed(self) -> bool:
+        got = _level(self.info, self.helper)
+        return got is not None and got[0] >= got[1]
+
     def finish(self) -> None:
-        """在线阶段：等在线目标，然后领任务奖励（领完露出新的炼丹炉目标就补做再领）和等级奖励。"""
-        self.online()
+        """在线阶段：先领已完成的任务奖励（领完露出新的炼丹炉目标就补做再领）和等级奖励，最后等在线再领一遍。
+        满级了就只领奖励，不炼丹、不等在线。"""
         self.claim_ready()
+        self.claim_levels()
+        if self.maxed:
+            return
         self.compose()
+        self.claim_ready()
+        self.claim_levels()
+        if self.maxed:
+            return
+        self.online()
         self.claim_ready()
         self.claim_levels()
 
     def action_result(self) -> TaskResult:
+        if self.maxed:
+            end = festival_end(self.info)
+            text = "，等级奖励也已领完，这个存档的盛典已结束" if end else "，等级奖励在在线阶段领"
+            return TaskResult(ID, SKIPPED, f"盛典已满 {_level(self.info, self.helper)[1]} 级，不再做每日目标" + text,
+                              profile=_mark(self.info))
         parts = ["炼丹炉已炼制"] if self.composed else []
         if self.fallback_used:
             parts.append("主线第一关已失败结算（不增加通关记录、不拾取掉落）")
@@ -614,7 +732,9 @@ class _Run:
             parts.append(f"战斗目标已按{_DUNGEONS[self.reused]}复用副本")
         text = ("盛典每日目标：" + "、".join(parts) if parts else "盛典每日目标暂无要做的") + dungeon.gain_note(self.gains)
         notes = (["用户停止"] if self.ctx.stopped else []) + (["每日目标执行问题：" + "；".join(self.issues)] if self.issues else [])
-        status = BLOCKED if self.issues else SUBMITTED if self.composed or self.fallback_used else SKIPPED
+        did = self.composed or self.fallback_used
+        # 中途停止：做了一部分 = 阻止（写明做了什么），一点没做 = 跳过
+        status = BLOCKED if self.issues or (self.ctx.stopped and did) else SUBMITTED if did else SKIPPED
         return TaskResult(ID, status, "；".join([text, *notes]))
 
     def detail(self, suffix: str = "") -> str:
@@ -625,9 +745,12 @@ class _Run:
 
     def result(self) -> TaskResult:
         stopped = self.ctx.stopped
-        waiting = _pending(self.daily_ids, self.statuses, self.records)
+        full = self.maxed
+        waiting = [] if full else _pending(self.daily_ids, self.statuses, self.records)
         todo = "尚未完成：" + "、".join(waiting[:8]) + (f" 等{len(waiting)}项" if len(waiting) > 8 else "") if waiting else ""
         notes = []
+        if full:
+            notes.append(f"盛典已满 {_level(self.info, self.helper)[1]} 级，不再做每日目标")
         if stopped:
             notes.append("用户停止")
         elif self.fallback_used:
@@ -643,7 +766,7 @@ class _Run:
             status = BLOCKED
         else:
             status = SUBMITTED if done else SKIPPED
-        return TaskResult(ID, status, self.detail("；".join(notes)), todo=todo)
+        return TaskResult(ID, status, self.detail("；".join(notes)), todo=todo, profile=_mark(self.info) if full else None)
 
 
 @task(
@@ -654,6 +777,10 @@ class _Run:
     writes=dungeon.ROUTES[dungeon.MAIN] | {quest.R_COMMIT, R_LEVEL_CLAIM, R_USE_ITEM, R_COMPOSE},
     group="活动",
     last=True,
+    # 被顶号后重跑：每步开始前都重新读了服务器（_start 刷新）——领过的任务是“已领”、领过的等级奖励在 rewardHistory、
+    # 在线进度在任务记录里，不会重领；会吃东西的两步各有见证：炼丹炉看材料数量（_composed_before），
+    # 主线兜底的关卡道具按服务器上的任务进度规划（没完成就再用，道具价值低，用户定的）；兜底那一场本身不花东西（主线第一关失败结算），没算上就重打。
+    recheck=True,
     stage=lambda ctx: _stage(ctx),
     window=is_open,
     choices=Choices(

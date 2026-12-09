@@ -2,6 +2,7 @@
 
 这里在开始时领取 Activity 230 的首档双倍掉宝率，供后续在线奖励解锁；
 在线福利任务会在队列末尾补领仍未领取的首档并领取后续奖励。节日 buff 则按 Activity 表扫描并检查今日领取次数。
+被顶号打断（recheck）：继续时按重新进角读到的任务状态和 resetActivityReward 次数判断，领过的不再领；服务器回“已领取”也按领过算。
 """
 
 from __future__ import annotations
@@ -145,7 +146,7 @@ class _Run:
         return TaskResult(ID, SUBMITTED if self.got else SKIPPED, "；".join(parts) or "今天没有可领取的双倍掉宝奖励")
 
 
-@task(ID, "双倍掉宝", writes={ROUTE_HOLIDAY, quest.R_COMMIT}, group="活动", first=True, window=is_open)
+@task(ID, "双倍掉宝", writes={ROUTE_HOLIDAY, quest.R_COMMIT}, group="活动", first=True, window=is_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
         return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认节日 buff 是否开放，未发送请求")

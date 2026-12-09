@@ -11,14 +11,24 @@ from copy import deepcopy
 import json
 import os
 import re
+import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from . import protocol as p, servertime
-from .core import Account
-from .license_store import dpapi
+from . import servertime
+
+if TYPE_CHECKING:  # 登录、联网模块只有真要执行时才用到：每分钟一次的后台定时检查只读设置，不连带导入它们（见 entry.py）
+    from . import protocol as p
+    from .core import Account
+
+
+def dpapi(data: bytes, *, protect: bool) -> bytes:
+    """Windows DPAPI（license_store.dpapi，要 ctypes）：真要加解密时才导入。不是 Windows（手机上跑 zmxy.run）导入或调用会出错，unseal 当成解不开。"""
+    from .license_store import dpapi as real
+    return real(data, protect=protect)
+
 
 # 游戏服务器按 IP 直连、使用自签名证书：不走证书链校验，用该域名作为 SNI，并固定证书指纹。
 # 只作用于游戏 TLS 连接；4399 平台 HTTPS 仍走系统证书校验（见 auth4399._auth_openers）。
@@ -27,6 +37,7 @@ GAME_TLS_SERVER_NAME = "g2-zm5.4399zmxy.com"
 GAME_TLS_PINS = ("3bb7714dd2bdc2ad55e6548aae8d401cb66e68d6c8e062f2693fc1f293a2d5c9",)
 
 PREFIX = "dpapi:"
+PLAIN = "plain:"  # 手机包（python -m zmxy.run export）：密码只做 base64，谁拿到文件谁就能看到
 WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 WEEKLY_WIDE = frozenset({"alliance"})  # 可以开“多存档”的账号级任务：每周几各用哪个存档（用户指定：联盟贡献）
 
@@ -40,16 +51,25 @@ def parse_clock(text: Any) -> int | None:
 
 
 def seal(text: str) -> str:
-    return PREFIX + base64.b64encode(dpapi(text.encode(), protect=True)).decode() if text else ""
+    if not text:
+        return ""
+    if os.name != "nt":  # 手机等非 Windows（python -m zmxy.run）：没有 DPAPI，只能编码存（手机包本来就是明文导出的）
+        return PLAIN + base64.b64encode(text.encode()).decode()
+    return PREFIX + base64.b64encode(dpapi(text.encode(), protect=True)).decode()
 
 
 def unseal(text: str) -> str:
     """解不开（换了 Windows 用户）或不是密文时返回空串，**不**覆盖原值。"""
+    if text.startswith(PLAIN):
+        try:
+            return base64.b64decode(text[len(PLAIN):]).decode()
+        except ValueError:
+            return ""
     if not text.startswith(PREFIX):
         return ""
     try:
         return dpapi(base64.b64decode(text[len(PREFIX):]), protect=False).decode()
-    except (OSError, ValueError, AttributeError):  # AttributeError：不是 Windows，没有 DPAPI
+    except (OSError, ValueError, ImportError, AttributeError, TypeError):  # 后三个：不是 Windows，没有 DPAPI
         return ""
 
 
@@ -60,30 +80,139 @@ def settings_path() -> Path:
 
 def to_client_config(mapping: dict[str, Any]) -> p.ClientConfig:
     """游戏连接的统一配置：自签名证书 + 域名 SNI + 证书指纹固定。"""
+    from . import protocol as p
     return replace(
         p.ClientConfig.from_mapping({**mapping, "tls_verify": False, "tls_server_name": GAME_TLS_SERVER_NAME}),
         tls_pins=GAME_TLS_PINS,
     )
 
 
+# ---- “登录名 + 存档”：设置里有四种写法（格式不改），拼和拆都走这一对函数
+#   "#"：“登录名#存档”（定时重试、今天已做满、狗卡记录；存档空着 = 账号级部分）；"|"：“登录名|存档”（选的徒弟）；
+#   "pair"：[登录名, 存档]（定时表手动加的行）；"dict"：{"user": 登录名, "slot": 存档, …}（排队的定时项、狗卡名单）。
+def login_key(user: str, slot: int | None, form: str = "#") -> Any:
+    if form == "pair":
+        return [user, slot]
+    if form == "dict":
+        return {"user": user, "slot": slot}
+    return f"{user}{form}{slot or ''}"
+
+
+def split_login(value: Any, form: str = "#") -> tuple[str, int | None]:
+    """login_key 反过来：(登录名, 存档)；不是这种写法 → ("", None)，存档不是 1-8 → 存档 None。"""
+    if form == "pair":
+        user, slot = (value[0], value[1] if len(value) > 1 else None) if isinstance(value, list) and value else ("", None)
+    elif form == "dict":
+        user, slot = (value.get("user"), value.get("slot")) if isinstance(value, dict) else ("", None)
+    elif isinstance(value, str) and form in value:
+        user, _, raw = value.rpartition(form)
+        slot = int(raw) if re.fullmatch(r"[1-8]", raw) else None
+    else:
+        user, slot = "", None
+    good = isinstance(slot, int) and not isinstance(slot, bool) and 1 <= slot <= 8
+    return (user if isinstance(user, str) else ""), (slot if good else None)
+
+
+def _put_login(value: Any, new: str, form: str) -> Any:
+    """把 value 里的登录名换成 new，存档和别的字段不动。"""
+    if form == "user":
+        return new
+    if form == "pair":
+        return [new, *value[1:]]
+    if form == "dict":
+        return {**value, "user": new}
+    return new + form + value.rpartition(form)[2]
+
+
+def _owner(value: Any, form: str) -> str:
+    return (value if isinstance(value, str) else "") if form == "user" else split_login(value, form)[0]
+
+
+# 按登录名记的表：改登录名（rename_login）、删账号（delete_account）都按这张清单走，新加按登录名记的设置要登记在这里。
+# （说明, 位置, 登录名在哪, 写法）。位置里 "*" = 下面的每一项；登录名在 "keys" = 字典的键、"items" = 列表的元素、"value" = 这一格本身；
+# 写法见 login_key（"user" = 只有登录名）。
+LOGIN_TABLES: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
+    ("账号级任务设置", ("wide",), "keys", "user"),
+    ("账号级状态", ("account_profiles",), "keys", "user"),
+    ("定时项参加的账号", ("global", "*", "accounts"), "keys", "user"),
+    ("定时重试", ("global", "*", "retry"), "keys", "#"),
+    ("定时今天已做满", ("global", "*", "done", "full"), "items", "#"),
+    ("定时表手动加的行", ("global", "rows"), "items", "pair"),
+    ("排队没开始的定时项", ("timer_pending",), "items", "dict"),
+    ("狗卡轮转名单", ("dog_pool", "members"), "items", "dict"),
+    ("左栏记住的存档", ("ui", "slots"), "keys", "user"),
+    ("左栏选中的账号", ("ui", "account"), "value", "user"),
+    ("导出手机技能选过的账号", ("phone_export", "accounts"), "items", "user"),
+    ("别的存档选的徒弟", ("accounts", "*", "saves", "*", "options", "*", "student"), "value", "|"),
+    ("账号级任务选项里的徒弟", ("wide", "*", "*", "options", "*", "student"), "value", "|"),
+)
+
+
+def _spots(node: Any, path: tuple[str, ...]) -> Iterable[tuple[dict[str, Any], str]]:
+    """位置 path 上的每一格：(所在的字典, 键)。没有的不建。"""
+    head, rest = path[0], path[1:]
+    if head == "*":
+        kids = list(node.values()) if isinstance(node, dict) else list(node) if isinstance(node, list) else []
+        for kid in kids:
+            yield from _spots(kid, rest)
+    elif isinstance(node, dict) and head in node:
+        if rest:
+            yield from _spots(node[head], rest)
+        else:
+            yield node, head
+
+
+def _retarget(data: dict[str, Any], old: str, new: str | None) -> None:
+    """按 LOGIN_TABLES 改 old 的记录：new = None 删掉；否则换成 new，new 下原来就有的（删掉的账号留下的）先清掉。
+    字典、列表原地改（界面上的 acc_slots 就是 ui.slots 这个字典本身）。"""
+    gone = {old} if new is None else {new}
+    for _what, path, where, form in LOGIN_TABLES:
+        for parent, key in list(_spots(data, path)):
+            rows = parent[key]
+            if where == "value":
+                owner = _owner(rows, form)
+                if owner in gone:
+                    parent.pop(key)
+                elif owner == old:
+                    parent[key] = _put_login(rows, new, form)
+            elif where == "keys" and isinstance(rows, dict):
+                kept = {(_put_login(k, new, form) if _owner(k, form) == old else k): v for k, v in rows.items() if _owner(k, form) not in gone}
+                rows.clear()
+                rows.update(kept)
+            elif where == "items" and isinstance(rows, list):
+                rows[:] = [_put_login(r, new, form) if _owner(r, form) == old else r for r in rows if _owner(r, form) not in gone]
+
+
+class StoreUnreadable(OSError):
+    """设置文件在、但读不了（被杀毒 / 备份软件独占等）。不能当成没有设置接着用：下次保存会用空设置盖掉全部账号。"""
+
+
 class Store:
+    READ_TRIES = 5  # 设置文件被别的程序短暂占用时多读几次（每次隔 0.2 秒），还不行才报错
+
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or settings_path()
         self.data: dict[str, Any] = {"accounts": []}
         self.load()
 
     def load(self) -> None:
-        try:
-            raw = self.path.read_bytes()
-        except OSError:
-            return
+        for attempt in range(self.READ_TRIES):
+            try:
+                raw = self.path.read_bytes()
+                break
+            except FileNotFoundError:
+                return  # 第一次用：没有设置
+            except OSError as exc:
+                if attempt == self.READ_TRIES - 1:
+                    raise StoreUnreadable(f"设置文件读不了（{exc}），可能正被杀毒或备份软件占用。"
+                                          f"为了不把账号设置盖掉，这次没有打开；稍后再试。文件：{self.path}") from exc
+                time.sleep(0.2)
         try:
             loaded = json.loads(raw.decode("utf-8"))
         except ValueError:
             loaded = None
         if isinstance(loaded, dict) and isinstance(loaded.get("accounts"), list):
             self.data = loaded
-            self._clear_pvp_times()
         elif raw.strip():  # 文件在但读不懂：下一次保存会用空设置盖掉它，先留一份，账号和密文还能找回来
             try:
                 self.path.with_suffix(".bad").write_bytes(raw)
@@ -91,26 +220,10 @@ class Store:
                 pass
 
     def save(self) -> None:
-        self._clear_pvp_times()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.path)  # 原子替换，写一半断电不会损坏旧文件
-
-    def _clear_pvp_times(self) -> None:
-        """斗神 / 灵宠乱斗按每日目标自动结束，清理各账号各存档遗留的手动次数。"""
-        for acc in self.accounts:
-            saves = acc.get("saves") if isinstance(acc, dict) else None
-            if not isinstance(saves, dict):
-                continue
-            for cfg in saves.values():
-                options = cfg.get("options") if isinstance(cfg, dict) else None
-                if not isinstance(options, dict):
-                    continue
-                for tid in ("pvp_match", "pet_brawl"):
-                    opt = options.get(tid)
-                    if isinstance(opt, dict):
-                        opt.pop("times", None)
 
     @property
     def accounts(self) -> list[dict[str, Any]]:
@@ -147,6 +260,65 @@ class Store:
         if isinstance(profiles, dict):
             profiles.pop(acc.get("username", ""), None)
 
+    def rename_login(self, old: str, new: str) -> None:
+        """改了账号的 4399 登录名：按登录名记的设置（LOGIN_TABLES 里的每张表）全部挪到新名字上，账号条目自己的 username 也改掉（调用方负责 save）。
+        新名字已经是别的账号的 → ValueError，什么都不改。新名字下原来就有的（删掉的账号留下的）清掉，不挂到这个账号上
+        （别的存档选的徒弟指着它的也清掉，不变成这个账号）。账号条目里旧账号的登录 Cookie 清掉。"""
+        if not old or not new or old == new:
+            return
+        if any(a.get("username") == new for a in self.accounts):
+            raise ValueError(f"账号 {new} 已经添加过了")
+        for acc in self.accounts:
+            if acc.get("username") == old:
+                acc["username"] = new
+                acc.pop("cookie", None)  # 旧账号的登录 Cookie：留着下次登录会带上别人的登录状态
+        _retarget(self.data, old, new)
+
+    def delete_account(self, acc: dict[str, Any]) -> None:
+        """删掉这个账号条目（调用方负责 save）。同一登录名没有别的条目了，就按 LOGIN_TABLES 把这个登录名的记录全部清掉
+        （账号级任务、定时、狗卡名单、记住的存档、别人选它当徒弟……）：之后再加回同一个 4399 账号是新的，旧设置不会“复活”。"""
+        del self.accounts[next(i for i, a in enumerate(self.accounts) if a is acc)]
+        user = acc.get("username")
+        if isinstance(user, str) and user and not any(a.get("username") == user for a in self.accounts):
+            _retarget(self.data, user, None)
+
+    # ---- 账号资料：“添加 / 编辑账号”框和命令行 account add / edit 共用
+    ACCOUNT_FIELDS = ("name", "username", "password", "second_password")
+    SECRET_FIELDS = ("password", "second_password")
+
+    @staticmethod
+    def new_account(default_tasks: Iterable[str]) -> dict[str, Any]:
+        """新账号的默认内容（还没加进列表，write_account 时才加）：存档 1 勾上默认任务（default_tasks：默认勾上的普通任务）。"""
+        return {"saves": {"1": {"tasks": list(default_tasks)}}}
+
+    def write_account(self, acc: dict[str, Any], sets: dict[str, str]) -> str | None:
+        """先全部查完再写：sets 是要改的资料（name 备注名、username 4399 账号、password / second_password 明文，加密存），没写的不动。
+        错了返回提示文字、什么都不改；对了写进 acc（改了登录名：按登录名记的设置跟着走，见 rename_login），
+        acc 还不在账号列表里就加到最后（调用方负责 save）。
+        执行项的结果、断点、读取到的角色信息按 4399 账号 + 存档找回（不看备注名）；账号级任务的设置也按 4399 账号存：重了就会写到别的账号上。
+        备注名不能重：日志的账号列、命令行按备注名找账号都靠它分开。"""
+        username = str(sets.get("username", acc.get("username", "")) or "").strip()
+        if not username:
+            return "请填写 4399 账号"
+        others = [a for a in self.accounts if a is not acc]
+        if any(a.get("username") == username for a in others):
+            return f"账号 {username} 已经添加过了"
+        name = str(sets.get("name", acc.get("name", "")) or "").strip() or username
+        if any(self.label(a) == name for a in others):
+            return f"备注名“{name}”和别的账号重复了，请换一个"
+        if len(str(sets.get("second_password") or "")) > 6:
+            return "二级密码最多 6 位"
+        old = acc.get("username")
+        if old and old != username:
+            self.rename_login(old, username)
+        acc["username"], acc["name"] = username, name
+        for key in self.SECRET_FIELDS:
+            if key in sets:
+                self.set_secret(acc, key, str(sets[key] or ""))
+        if not any(a is acc for a in self.accounts):
+            self.accounts.append(acc)
+        return None
+
     def account_profile(self, username: str) -> dict[str, Any]:
         """登录账号级状态；同一账号的多个存档共用，存档重置不会清掉。"""
         profiles = self.data.setdefault("account_profiles", {})
@@ -170,7 +342,7 @@ class Store:
 
     @staticmethod
     def slot_name(label: str, slot: int) -> str:
-        """普通执行项的名字（日志里的账号列；界面靠它找回是哪个存档）。"""
+        """普通执行项的名字（日志里的账号列）：只用来显示，找回是哪个存档靠 Account.key（见 target）。"""
         return f"{label} · 存档 {slot}"
 
     @staticmethod
@@ -185,8 +357,56 @@ class Store:
         默认所有账号、所有存档；only=(账号, 存档) 只关这一个存档（云梯走到终点是按存档算的）。"""
         off = set(task_ids)
         for sv in self._saves_of(only):
-            if isinstance(sv, dict) and off.intersection(sv.get("tasks", ())):
+            if isinstance(sv, dict) and (closed := off.intersection(sv.get("tasks", ()))):
                 sv["tasks"] = [t for t in sv["tasks"] if t not in off]
+                # 记下是“活动结束”关的：活动页开了“重新开放自动打开”时，只把这些打开回来（用户自己关的不动）
+                sv[self.ENDED_OFF] = sorted(set(self._ended_off(sv)) | closed)
+
+    ENDED_OFF = "ended_off"  # 存档里：因活动结束被关掉开关的任务（switch_off 记，switch_on_reopened 用）
+    REOPEN_ON = "limited_reopen"  # 设置里：活动页“重新开放自动打开”开关（默认关）
+
+    @staticmethod
+    def _ended_off(sv: Any) -> list[str]:
+        got = sv.get(Store.ENDED_OFF) if isinstance(sv, dict) else None
+        return [t for t in got if isinstance(t, str)] if isinstance(got, list) else []
+
+    def reopen_on(self) -> bool:
+        return self.data.get(self.REOPEN_ON) is True
+
+    def switch_on_reopened(self, task_ids: Iterable[str], only: tuple[dict[str, Any], int] | None = None) -> list[str]:
+        """活动重新开放：把当初因结束被关掉的开关打开回来（只限 switch_off 记下的）。返回打开了哪些（去重）。"""
+        back, opened = set(task_ids), set()
+        for sv in self._saves_of(only):
+            closed = set(self._ended_off(sv)) & back
+            if not closed:
+                continue
+            sv["tasks"] = list(dict.fromkeys([*sv.get("tasks", ()), *sorted(closed)]))
+            left = [t for t in self._ended_off(sv) if t not in closed]
+            if left:
+                sv[self.ENDED_OFF] = left
+            else:
+                sv.pop(self.ENDED_OFF, None)
+            opened |= closed
+        return sorted(opened)
+
+    # 存档里断点用的键：没做完的任务、已打完的次数、结果未知要先核对的任务（只有手机执行会标，见 run.py）。
+    # 断点里不另记选项：执行用的选项（命令行 键=值、时光之舟兑换等）都已存进设置，接着做照设置里的。
+    RESUME_UNSURE = "resume_unsure"
+    RESUME_KEYS = ("resume", "resume_done", RESUME_UNSURE)
+
+    def target(self, key: tuple[str, int, bool]) -> tuple[dict[str, Any], int] | None:
+        """执行项的 Account.key（登录名, 存档, 是否账号级）→ (账号条目, 存档)：结果写回、断点都靠它找回是哪个存档
+        （账号级的写回它执行的那个存档，和普通的一样）。按登录名找，不看备注名：执行中改了备注名照样写对。找不到 = None。"""
+        user, slot = key[0], key[1]
+        if not isinstance(slot, int) or not 1 <= slot <= 8:
+            return None
+        acc = next((a for a in self.accounts if a.get("username") == user), None)
+        return None if acc is None else (acc, slot)
+
+    def key_name(self, key: tuple[str, int, bool]) -> str:
+        """Account.key 给人看的名字：现在的备注名 · 存档 n（账号已删 = 登录名）。只用来显示。"""
+        found = self.target(key)
+        return self.slot_name(self.label(found[0]) if found else str(key[0]), key[1])
 
     def add_resume(self, acc: dict[str, Any], slot: int, tasks: list[str]) -> None:
         cfg = self.save_cfg(acc, slot)
@@ -195,11 +415,49 @@ class Store:
     def add_progress(self, acc: dict[str, Any], slot: int, task: str, progress: dict[str, int]) -> None:
         self.save_cfg(acc, slot).setdefault("resume_done", {})[task] = dict(progress)
 
-    def clear_resumes(self) -> None:
+    def drop_resume(self, acc: dict[str, Any], slot: int, task: str) -> bool:
+        """把这一项从断点划掉（连同它的已完成次数、结果未知）；断点空了就整个清掉。返回有没有改。"""
+        sv = self.save_view(acc, slot)
+        if task not in sv.get("resume", ()):
+            return False
+        sv["resume"] = [t for t in sv["resume"] if t != task]
+        (sv.get("resume_done") or {}).pop(task, None)
+        if task in sv.get(self.RESUME_UNSURE, ()):
+            sv[self.RESUME_UNSURE] = [t for t in sv[self.RESUME_UNSURE] if t != task]
+        if not sv["resume"]:
+            for key in self.RESUME_KEYS:
+                sv.pop(key, None)
+        return True
+
+    def mark_unsure(self, acc: dict[str, Any], slot: int, task: str) -> bool:
+        """断点里的这一项标成结果未知：接着做之前要用户在游戏里核对、明确确认（不在断点里的不标：接着做本来就不会重做它）。返回有没有改。"""
+        sv = self.save_view(acc, slot)
+        if task not in sv.get("resume", ()) or task in sv.get(self.RESUME_UNSURE, ()):
+            return False
+        sv.setdefault(self.RESUME_UNSURE, []).append(task)
+        return True
+
+    def unsure_items(self, username: str | None = None) -> list[tuple[dict[str, Any], int, str]]:
+        """断点里标了结果未知的项 [(账号条目, 存档, 任务)]；username：只要这个登录账号的。"""
+        out = []
         for acc in self.accounts:
+            if username is not None and acc.get("username") != username:
+                continue
+            for key, sv in sorted((acc.get("saves") or {}).items(), key=lambda kv: int(kv[0])):
+                left = sv.get("resume") or ()
+                out += [(acc, int(key), t) for t in sv.get(self.RESUME_UNSURE) or () if t in left]
+        return out
+
+    def clear_resumes(self, users: Iterable[str] | None = None) -> None:
+        """清掉断点。users：只清这几个登录账号的（手机执行：别的账号断点里的“结果未知”得留着，清掉了接着做会重发）；
+        None = 全部账号（电脑上每次开始都这样，用户定的）。"""
+        users = None if users is None else set(users)
+        for acc in self.accounts:
+            if users is not None and acc.get("username") not in users:
+                continue
             for sv in (acc.get("saves") or {}).values():
-                sv.pop("resume", None)
-                sv.pop("resume_done", None)
+                for key in self.RESUME_KEYS:
+                    sv.pop(key, None)
 
     def has_resume(self) -> bool:
         return any(sv.get("resume") for acc in self.accounts for sv in (acc.get("saves") or {}).values())
@@ -215,21 +473,23 @@ class Store:
                 if not left:
                     continue
                 base = self.to_account(acc, saver(acc), int(key))
-                done_of = sv.get("resume_done") or {}  # 暂停前已打完的次数：继续时从设置的次数里扣掉
-                for tid, done in done_of.items():
-                    base = replace(base, options={**base.options, tid: {**base.options.get(tid, {}), "resume_done": done}})
                 if plain := [t for t in left if t not in wide]:
-                    normal.append(replace(base, tasks=tuple(plain)))
+                    normal.append(replace(base, tasks=tuple(plain), options=self._resumed(base.options, plain, sv)))
                 if account_wide := [t for t in left if t in wide]:
-                    wide_items.append(self._wide_resume(acc, int(key), base, account_wide, done_of))
+                    options = self._resumed(self.wide_options(acc.get("username", ""), account_wide), account_wide, sv)
+                    wide_items.append(replace(base, name=self.wide_name(self.label(acc), int(key)), tasks=tuple(account_wide),
+                                              options=options, tidy=None, wide=True))
         return wide_items + normal
 
-    def _wide_resume(self, acc: dict[str, Any], record: int, base: Account, tids: list[str], done_of: dict[str, Any]) -> Account:
-        options = self.wide_options(acc.get("username", ""), tids)
+    @staticmethod
+    def _resumed(options: dict[str, Any], tids: list[str], sv: dict[str, Any]) -> dict[str, Any]:
+        """断点里这些任务的选项：设置里存的，带上暂停前已打完的次数（resume_done：继续时从设置的次数里扣掉）。"""
+        done_of = sv.get("resume_done") or {}
+        out = dict(options)
         for tid in tids:
             if done := done_of.get(tid):
-                options[tid] = {**options.get(tid, {}), "resume_done": done}
-        return replace(base, name=self.wide_name(self.label(acc), record), tasks=tuple(tids), options=options, tidy=None)
+                out[tid] = {**out.get(tid, {}), "resume_done": done}
+        return out
 
     def run_accounts(self, acc: dict[str, Any], on_cookie: Callable[[str], None] | None = None,
                      slots: list[int] | None = None) -> list[Account]:
@@ -304,7 +564,7 @@ class Store:
             for record, tids in by_record.items():
                 base = self.to_account(acc, saver(acc), int(record))
                 out.append(replace(base, name=self.wide_name(self.label(acc), int(record)), tasks=tuple(tids), options=self.wide_options(user, tids),
-                                   tidy=None))
+                                   tidy=None, wide=True))
         return out
 
     def peer_resolver(self, saver: Callable[[dict[str, Any]], Callable[[str], None]]) -> Callable[[str, int], Account | None]:
@@ -342,12 +602,13 @@ class Store:
             for m in pool["members"]:
                 acc = next((a for a in self.accounts if isinstance(m, dict) and a.get("username") == m.get("user")), None)
                 if acc is not None and isinstance(m.get("slot"), int):
-                    names[f"{m['user']}#{m['slot']}"] = self.slot_name(self.label(acc), m["slot"])
+                    names[login_key(m["user"], m["slot"])] = self.slot_name(self.label(acc), m["slot"])
             options.setdefault("double11_dog", {}).update(pool=deepcopy(pool), labels=names)
         return options
 
     def to_account(self, acc: dict[str, Any], on_cookie: Callable[[str], None] | None = None, slot: int = 1) -> Account:
         """某个存档的执行项。slot：界面 1-8。"""
+        from .core import Account
         sv = self.save_view(acc, slot)
         mapping = {
             "username": acc.get("username", ""),

@@ -11,6 +11,9 @@
    以响应里的 ``give`` 为准，没有 ``give`` 时用刷新后的 ``haloRewardCnt`` 恰好少 1 来确认，都没有就不算成功。
 
 读不到 ``info.haloRewardCnt`` 就不开房（它是免费奖励剩余次数，付费次数不碰）。任何一步失败都不继续，房间总会尽量退出。
+
+被顶号打断：每开一场前在断点里记见证 ``n?left`` = 开打前的 haloRewardCnt；继续时重新登录读到的次数少了 = 那一场的奖励领到了，
+记成打过不重打；没少 = 没领到，重打（领奖丢了不能补领，本来就要重打一场）；读不到就不开房。
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from __future__ import annotations
 from .. import data, dungeon, online, protocol as p, state
 from . import team_room
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
+from ..taskdef import RECHECK
 from ..online import R_ENTER, R_EXIT_BATTLE, R_EXIT_ROOM, R_LOADING, R_PREPARE, R_ROOM
 
 ID = "ten_jue"
@@ -26,6 +30,7 @@ R_REWARD = "scene.copyHandler.getHaloReward"
 SEAT_SCORE = 1000   # 每个席位的积分上限（HaloDungeon.seat1Integral）
 TIER = 3000  # 固定 3000 分
 MAX_RUNS = 5  # 次数输入框的上限
+WITNESS = "n" + RECHECK  # 断点里的见证：开这一场前的剩余奖励次数 haloRewardCnt
 
 
 @data.cached
@@ -143,12 +148,21 @@ def run(ctx: TaskContext) -> TaskResult:
         return times
     if times == 0:
         return TaskResult(ID, SKIPPED, "次数留空，不执行")
-    prior = dungeon.resume_done(ctx).get("n", 0)  # 暂停前已打完的次数
+    resume = dungeon.resume_done(ctx)
+    prior = resume.get("n", 0)  # 暂停前已打完的次数
+    left = reward_left(ctx.info)
+    if WITNESS in resume:  # 被顶号打断的那一场：按重新登录读到的剩余奖励次数判断领没领到
+        if left is None:
+            return TaskResult(ID, BLOCKED, "被顶号时那一场领没领到奖励确认不了（读不到 haloRewardCnt），未开房")
+        if left < resume[WITNESS]:
+            prior += 1
+            ctx.log(f"被顶号时那一场已经领到奖励（剩余 {resume[WITNESS]} → {left}），记成打过，不重打")
+        else:
+            ctx.log(f"被顶号时那一场没有领到奖励（剩余仍是 {left}），重打")
     ctx.progress["n"] = prior
     if times - prior <= 0:
         return TaskResult(ID, SUBMITTED, "暂停前已经打完设置的次数")
     times -= prior
-    left = reward_left(ctx.info)
     if left is None:
         return TaskResult(ID, BLOCKED, "服务器没有返回 haloRewardCnt（免费奖励剩余次数），未开房")
     if left == 0:
@@ -160,11 +174,14 @@ def run(ctx: TaskContext) -> TaskResult:
             if ctx.stopped:
                 why = "已被用户停止"
                 break
+            ctx.progress[WITNESS] = left  # 见证：开这一场前的剩余奖励次数；被顶号时留在断点里
             try:
                 left = one_run(ctx, left, str(uid), gains)
             except dungeon.Stop as stop:
+                ctx.progress.pop(WITNESS, None)
                 why = str(stop)
                 break
+            ctx.progress.pop(WITNESS, None)
             done += 1
             ctx.progress["n"] = prior + done
             ctx.log(f"十绝阵 {done}/{total}")

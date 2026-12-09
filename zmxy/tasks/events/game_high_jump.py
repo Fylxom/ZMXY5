@@ -2,6 +2,9 @@
 
 ``ClimbHigh[1]`` 给活动和免费次数；每次 ``beginClimbHigh {}`` 后按客户端 ``BMProxy.gameOver`` 发
 ``endClimbHigh {score}``。分数在账号首次执行时从 100–120 随机取定，之后一直复用。
+
+被顶号打断（recheck）：重跑时按重新登录读到的 ``everyDaySetting.climbFreeNum`` 重算剩余免费次数，
+被打断的那一次算了就少做一次；只发免费路由，不会多花东西。
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ def _open(now: int) -> bool:
         return False
 
 
-@task(ID, "登高采菊", writes={R_START, R_END}, group="活动", window=_open)
+@task(ID, "登高采菊", writes={R_START, R_END}, group="活动", window=_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
         return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，未发送请求")

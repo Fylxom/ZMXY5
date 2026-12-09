@@ -359,48 +359,42 @@ class GlobalMixin:
                     timeplan.settle(item, cfg, now)
         self.remember_clocks()
 
+    def _apply_global(self, item: str, changes: dict[str, Any], typed: bool = False) -> None:
+        """改一行的设置：规则和连带动作（清重试 / 重看、改时间）都在 globalcfg.apply，命令行 timer set 也用它。写得不对先不存。
+        typed：输入框改的（时间、场次、开场后几分钟），页面正在搭建时填进去的值不算改。"""
+        if typed and self._loading_global:
+            return
+        try:
+            globalcfg.apply(self.store, item, changes)
+        except ValueError:
+            return
+        self._global_changed()
+
     def _save_global_clock(self, item: str) -> None:
-        if self._loading_global:
+        if self._loading_global or item not in self.global_clocks:  # 页面搭建时填时间也会回调，那时框还没登记
             return
         at = parse_clock(self.global_clocks[item].get())
-        if at is None:
-            return
-        clock = f"{at // 60:02d}:{at % 60:02d}"
-        cfg = globalcfg.section(self.store, item)
-        if cfg.get("at") != clock:
-            globalcfg.retime(self.store, item, clock, servertime.clock())  # 今天做过的从明天起；没做过的新时间今天没到就今天做
-            self._global_changed()
+        if at is not None and globalcfg.section(self.store, item).get("at") != f"{at // 60:02d}:{at % 60:02d}":  # 没改不重存
+            self._apply_global(item, {"at": self.global_clocks[item].get()}, typed=True)
 
     def _save_session(self, item: str, value: str) -> None:
-        if not self._loading_global:
-            globalcfg.section(self.store, item)["session"] = value
-            self._global_changed()
+        self._apply_global(item, {"session": value}, typed=True)
 
     def _save_delay(self, item: str, raw: str) -> None:
         raw = raw.strip()
-        if self._loading_global or not (raw.isascii() and raw.isdigit() and int(raw) <= timeplan.MAX_DELAY):
-            return  # 写得不对（不是 0–120 的整数）先不存
-        globalcfg.section(self.store, item)["delay"] = int(raw)
-        self._global_changed()
+        if raw.isascii() and raw.isdigit():  # 写得不对（不是 0–120 的整数）先不存
+            self._apply_global(item, {"delay": int(raw)}, typed=True)
 
     def _toggle_global(self, item: str) -> None:
-        cfg = globalcfg.section(self.store, item)
-        cfg["on"] = cfg.get("on") is not True
-        cfg.pop("retry", None)
-        cfg.pop("check", None)
-        self._global_changed()
+        self._apply_global(item, {"on": globalcfg.section(self.store, item).get("on") is not True})
 
     def _toggle_growth(self, item: str) -> None:
-        cfg = globalcfg.section(self.store, item)
-        cfg["growth"] = cfg.get("growth") is not True
-        cfg.pop("check", None)
-        self._global_changed()
+        self._apply_global(item, {"growth": globalcfg.section(self.store, item).get("growth") is not True})
 
     def _toggle_global_day(self, item: str, chip: Chip, day: int) -> None:
-        cfg = globalcfg.section(self.store, item)
         chip.set(not chip.on)
-        cfg["weekdays"] = sorted((set(globalcfg.weekdays(cfg)) - {day}) | ({day} if chip.on else set()))
-        self._global_changed()
+        days = (set(globalcfg.weekdays(globalcfg.section(self.store, item))) - {day}) | ({day} if chip.on else set())
+        self._apply_global(item, {"weekdays": sorted(days)})
 
     # ---- 状态和立即执行
     def refresh_global_status(self) -> None:

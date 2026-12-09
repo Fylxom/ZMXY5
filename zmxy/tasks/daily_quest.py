@@ -28,6 +28,11 @@ _LABEL = 2           # TaskType.label：日常任务
 ACCEPTED, ACCEPT_FAILED = f"{ID}:accepted", f"{ID}:accept_failed"  # 前置步骤留给本体的 session.carry 键
 
 
+def _tried_key(mid: int) -> str:
+    """断点进度里“这关今天补强化石打了几次”的键（不是见证，不以 ?left 结尾）。"""
+    return f"t{mid}"
+
+
 def quest_of() -> dict[int, int]:
     """精英关卡 id → 对应的日常任务 id。"""
     out = {}
@@ -144,6 +149,11 @@ class _Run:
         self.accepted = accepted
         self.accept_failed = accept_failed
         self.gains, self.tried, self.started = dungeon.Gains(), dict.fromkeys(opened, 0), 0
+        # 补强化石“每关至多 2 次”是程序自己数的（服务器只记精英次数和今日强化石）：每次开打前先记进断点（t{关卡}，先占用），
+        # 被顶号 / 背包满后接着做时从断点接着数，被打断的那一场也算一次（宁可少打，不让一关超过 2 次）
+        done_before = dungeon.resume_done(ctx)
+        self.prior = {mid: done_before.get(_tried_key(mid), 0) for mid in opened}
+        self.fresh = True  # ctx.info 的背包是不是刚读的（开头刷新过；领了日常奖励后就不是了）
         self.festival_stats, self.festival_items, festival_issue = festival.dungeon_bonuses(ctx, ID)
         self.parts: list[str] = []
         self.notes = [note] if note else []
@@ -168,6 +178,7 @@ class _Run:
             for qid in ready:
                 if ctx.stopped:
                     break
+                self.fresh = False  # 奖励会进背包：之后要记关卡道具见证得先重新读
                 try:
                     rewards.add(quest.commit(ctx.request, qid), ctx.session.drain_pushes())
                 except p.AllianceError as exc:
@@ -185,19 +196,25 @@ class _Run:
             raise UncertainOutcome(f"{progress}；{exc}") from exc
         return False
 
-    def claim(self) -> None:
-        """勾选的关打完就领：重新进入角色，领取已完成（状态 2）的日常任务奖励，顺带刷新今日强化石数量。"""
+    def claim(self, expect: list[int]) -> None:
+        """勾选的关打完就领已完成（状态 2）的日常任务奖励。expect：这次打过、应该已完成的任务。
+        照客户端（TaskManager.updateTask）用服务器推送的任务记录判断，不重读；推送里没看到它们都完成，才读一次状态
+        （顺带刷新今日强化石数量）。"""
         ctx = self.ctx
-        try:
-            info = ctx.refresh()
-        except p.AllianceError as exc:
-            self.notes.append(f"{exc}，未刷新强化石数量，未领取日常任务奖励")
-            self.refused = True
-            return
-        fresh = stones_today(info)
-        if fresh is not None:
-            self.count = max(self.count or 0, fresh)
+        ctx.session.drain_ready_pushes(quest.PUSHES)  # 已到的任务推送并进本地（不等）
+        info = ctx.info
         status = quest.status(info)
+        if status is None or any(status.get(q) not in (quest.READY, quest.DONE) for q in expect):
+            try:
+                info = ctx.refresh()
+            except p.AllianceError as exc:
+                self.notes.append(f"{exc}，未刷新强化石数量，未领取日常任务奖励")
+                self.refused = True
+                return
+            fresh = stones_today(info)
+            if fresh is not None:
+                self.count = max(self.count or 0, fresh)
+            status = quest.status(info)
         if status is None:
             self.claimed = "服务器未返回任务列表，无法确认日常任务状态，未领取奖励"
             self.refused = True
@@ -223,9 +240,19 @@ class _Run:
         if ctx.stopped:
             return 0, "已被用户停止"
         lv = dungeon.level(mid)
+        if self.festival_items and not self.fresh:  # 关卡道具的见证要用刚读的背包数量
+            try:
+                ctx.refresh()
+                self.fresh = True
+            except p.AllianceError as exc:
+                self.festival_items = []
+                self.notes.append(f"盛典关卡道具未执行：刷新背包失败（{exc}）")
         before = gains.items[STONE_ID]
+        played = self.prior[mid] + self.tried[mid]
+        ctx.progress[_tried_key(mid)] = played + 1
         done, stop = dungeon.run_level(ctx, lv, 1, gains, battle_stats=self.festival_stats,
                                        battle_items=self.festival_items)
+        ctx.progress[_tried_key(mid)] = played + done  # 有了结果：改成实际结算的次数（没开打的不算）
         if done:
             self.festival_stats, self.festival_items = {}, []  # 盛典目标只算在第一场
             self.tried[mid] += 1
@@ -255,7 +282,7 @@ class _Run:
     def top_up(self, mids: list[int]) -> TaskResult:
         """不够 4 个：勾选的关照原顺序再打一遍，还不够就从第一关起往后补；每关合计至多 2 次。"""
         for mid in (*mids, *self.opened):
-            while self.count < DAILY_LIMIT and self.tried[mid] < PER_LEVEL:
+            while self.count < DAILY_LIMIT and self.prior[mid] + self.tried[mid] < PER_LEVEL:
                 done, stop = self.attempt(mid)
                 if stop:
                     return self.finish(stop)
@@ -275,7 +302,7 @@ class _Run:
                 break
         # 中途停在某一关：前面打完的照领；用户停止 / 背包满不领
         if (pending or ready) and not (stop and (ctx.stopped or is_bag_full(stop))):
-            self.claim()
+            self.claim([self.quests[m] for m in pending if self.tried[m]])
         if ctx.session.bag_full:
             return self.finish("背包已满，停止后续副本操作")
         if self.refused:
@@ -287,7 +314,12 @@ class _Run:
         return self.finish() if self.count is None else self.top_up(mids)
 
 
+# recheck：被顶号后重跑，每一步都先重新读服务器——接取看任务状态（已接的不是“未接”）和今日已接数 dailyQuestCnt；
+# 打副本看任务状态（已完成的不重打）、今日强化石 eliteSweep、精英免费次数 dailyCount；领奖看任务状态（已领的不重领）。
+# 被打断的那一场精英如果开了房没结算，次数可能已扣、任务和强化石没涨：重跑会再用一次免费次数去完成同一个目标，
+# 不会超出服务器给的免费次数，也不会为已经拿到的东西再打。带盛典关卡道具的那一场照样按次数判断（道具价值低，用户定的）。
 @task(ID, "日常任务", writes=dungeon.ROUTES[dungeon.ELITE] | {dungeon.R_USE_ITEM, quest.R_ACCEPT, quest.R_COMMIT}, prelude=accept, needs=(),  # 没选关也照打精英拿强化石
+      recheck=True,
       choices=Choices(lambda: dungeon.catalog(dungeon.ELITE), "关", toggles=(("stones_only", "只捡强化石"),), limit=MAX_QUESTS))
 def run(ctx: TaskContext) -> TaskResult:
     carry = ctx.session.carry

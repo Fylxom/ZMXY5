@@ -3,17 +3,8 @@
 import unittest
 from unittest import mock
 
-from zmxy import protocol as p
-from zmxy import login
-from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
-from tests.support import Fake, run
-
-TOWER_IDS = [100001, 100002, 100003, 100004, 100005]
-
-
-def tower_state(layer=1, index=-1, count=1, best=3, ids=TOWER_IDS):
-    return {"demonTower": {"cur": {"layer": layer, "index": index, "towerIds": list(ids)}, "count": count, "bestRecord": {"layer": best}}}
-
+from zmxy.core import TaskContext, UncertainOutcome, load_tasks
+from tests.support import TOWER_IDS, Fake, new_session, run, tower_state
 
 class TowerServer:
     """一个最小的镇妖塔服务器：begin 第一层扣 1 次，end 推进 index。"""
@@ -123,10 +114,8 @@ class DemonTowerTests(unittest.TestCase):
             return server(route, body)
         ctx_progress = {}
         def go(options):
-            s = Session(p.ClientConfig(uid=1, username="u"))
             conn = Fake(handler)
-            s._conn, s.info = conn, {}
-            s._link = login.Link(conn, s.config, [{"index": 0}], {})
+            s = new_session(conn, {})
             s.bind(load_tasks()["demon_tower"])
             ctx = TaskContext(s, options)
             r = load_tasks()["demon_tower"].run(ctx)
@@ -180,16 +169,32 @@ class NightmareTreeKingTests(unittest.TestCase):
                     return {"drop": [{"id": 1}]}
                 if name == "getDungeonWingReward":
                     return "背包已满"
-            s = Session(p.ClientConfig(uid=1, username="u"))
             conn = Fake(handler)
-            s._conn, s.info = conn, {}
-            s._link = login.Link(conn, s.config, [{"index": 0}], {})
+            s = new_session(conn, {})
             s.bind(load_tasks()["tree_king_nightmare"])
             ctx = TaskContext(s, {"times": 2})
             r = load_tasks()["tree_king_nightmare"].run(ctx)
             self.assertEqual(r.status, "blocked")
             self.assertEqual(ctx.progress, expected)
             self.assertNotIn("endDungeonWing", conn.routes())
+
+    def test_begin_rejected_stops_and_keeps_settled_result(self):
+        """第二场开打被拒：转成停止，结果保留“已结算 ×1”，不冲出循环。"""
+        left, begins = {"cnt": 2}, []
+
+        def handler(route, body):
+            name = route.rsplit(".", 1)[1]
+            if name == "getDungeonWingId":
+                return {"dungeonId": 700601, "cnt": left["cnt"]}
+            if name == "beginDungeonWing":
+                begins.append(1)
+                return "活动未开启" if len(begins) == 2 else {"drop": [{"id": 1}]}
+            if name == "endDungeonWing":
+                left["cnt"] -= 1
+        r = run("tree_king_nightmare", Fake(handler), {}, {"times": 2})
+        self.assertEqual(r.status, "blocked", r.detail)
+        self.assertIn("已结算 ×1", r.detail)
+        self.assertIn("开打被拒", r.detail)
 
     def test_runs_until_count_used_up(self):
         conn = self.conn()

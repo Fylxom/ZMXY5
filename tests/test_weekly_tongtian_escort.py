@@ -183,14 +183,11 @@ class InterleaveTests(unittest.TestCase):
     """发船后不空等：船到点的领奖、发下一条穿插在其他任务的请求里。"""
 
     def setUp(self):
-        from zmxy import login, protocol as p
-        from zmxy.core import Session, TaskContext, load_tasks
+        from zmxy.core import TaskContext, load_tasks
+        from tests.support import new_session, ts
         self.server = Server()
         self.conn = Fake(self.server)
-        s = self.session = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info = self.conn, info()
-        from tests.support import ts
-        s._link = login.Link(self.conn, s.config, [{"index": 0}], {"time": ts(2026, 10, 1)})  # 开放时段里（测试数据表国庆前后每天 12–15 点）
+        s = self.session = new_session(self.conn, info(), now=ts(2026, 10, 1))  # 开放时段里（测试数据表国庆前后每天 12–15 点）
         self.spec = load_tasks()["tongtian_escort"]
         s.bind(self.spec)
         self.ctx = TaskContext(s, {"refresh1": 0, "refresh2": 0, "refresh3": 0})

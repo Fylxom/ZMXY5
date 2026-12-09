@@ -1,6 +1,7 @@
 """培养断点账本：权威状态、写请求的 pending 记录和逐项核验。
 
-每个写请求都走 ``Ledger.op``：先把 pending 存盘，再发请求，刷新后由 ``resolve_pending`` 核验。
+每个写请求都走 ``Ledger.op``：先把 pending 存盘，再发请求，用回复改本地快照（``local``），再由 ``resolve_pending`` 核验。
+全程不重进角色（重进会把服务器在线计时清零）；回复认不出、刷图推算不成、有穿插任务时，才在下次 ``refresh`` 重进角色核对。
 结果未知时断点停在 pending，续跑只核验、绝不重发。``d`` 里的字段是磁盘格式，暂停中的轮次要能接着跑，勿改名。
 """
 from __future__ import annotations
@@ -11,12 +12,23 @@ from collections.abc import Mapping
 
 from ... import api, protocol as p, state
 from .. import pet_catch
-from . import metrics, policy, task as rules
+from . import local, metrics, policy, task as rules
 
 R_FROM = api.R_WAREHOUSE_TO_BAG
 R_TO = api.R_BAG_TO_WAREHOUSE
 GOURD_PACK = 9999
 TRAINING = ('ready', 'growing')
+
+# 各写请求怎么用回复改本地快照；返回 False = 认不出，改用重进角色核对。
+_ABSORB = {
+    'transfer': lambda info, route, body, reply: local.transfer(info, body, route == R_FROM),
+    'buy': lambda info, route, body, reply: local.buy(info, reply),
+    'equip': lambda info, route, body, reply: local.equip(info, body, reply),
+    'takeoff': lambda info, route, body, reply: local.takeoff(info, body, reply),
+    'free': lambda info, route, body, reply: local.free(info, body, reply),
+    'remove': lambda info, route, body, reply: local.remove_skill(info, body, reply),
+    'capture': lambda info, route, body, reply: local.capture(info, body, reply),
+}
 
 
 class Halt(RuntimeError):
@@ -49,7 +61,8 @@ class Ledger:
         self.live = {}
         self._verified_info = self._pet_info = self._capture_remaining = None
         self._admission_note = self.field_started = None
-        self._predicted = False  # 快照里的培养宠状态是刷图后推算的，还没查询核对
+        self._predicted = False  # 快照里的培养宠状态是刷图后推算的，还没重进角色核对
+        self._stale = False  # 本地快照可能和服务器对不上：下次 refresh 必须重进角色
         self._pet_index = {}
         self.clock_mark = time.monotonic()
         if 'activeSeconds' not in self.d:
@@ -98,7 +111,7 @@ class Ledger:
         return max(levels.values(), default=0) >= self.d['target'] or len(levels) >= pet['capacity']
 
     def can_release_fresh(self):
-        """没有穿插任务时才能跳过放生前刷新：穿插可能动背包，本地快照就不算数了。"""
+        """没有穿插任务时才信本地快照：穿插可能动背包，有穿插就每次重进角色核对。"""
         return self.ctx.session.background is None
 
     def training(self):
@@ -137,11 +150,17 @@ class Ledger:
     # ---- 权威状态 ----
 
     def refresh(self):
+        """核对点。平时只核验本地快照（回复已经改进去了）；本地认不准或有穿插任务时才重进角色。
+        两种都记在 costs['refresh']（收益模型按它给“查询”定价），重进角色另记 reentries。"""
         self.invalidate_snapshot()
         started = time.monotonic()
-        result = self.ctx.refresh()
+        if self._stale or not self.can_release_fresh():
+            result = self.ctx.refresh()
+            self._stale = self._predicted = False
+            self.bump('reentries')
+        else:
+            result = self.ctx.info
         self._capture_remaining = None
-        self._predicted = False
         self.verify_fresh_releases()
         self.verify_formation_checks()
         self._verified_info = self.ctx.info
@@ -160,6 +179,12 @@ class Ledger:
         """还有短批欠账（放了没查、抓了没查）时先刷新结清。"""
         if self.owed():
             self.refresh()
+
+    def mark_stale(self, why):
+        """本地快照认不准了：下次 refresh 重进角色。why 记进 stats['reentryReasons']。"""
+        self._stale = True
+        reasons = self.stats().setdefault('reentryReasons', {})
+        reasons[why] = reasons.get(why, 0) + 1
 
     def flush_formation_checks(self):
         if self.d.get('formationChecks'):
@@ -228,11 +253,20 @@ class Ledger:
             response = action() if action else self.ctx.request(route, body)
         except p.AllianceError:
             # 明确拒绝或发出前被拦，才能清除待确认；结果未知是 UncertainOutcome，不走这里。
+            self.mark_stale(f'{kind}被拒')
             self.commit()
             raise
+        self._absorb(kind, route, body, response)
         # 收到回执不单独存盘：续跑一律按最新状态核验 pending，用不到“收到过回执”这一笔。
         metrics.cost(self.stats(), kind, time.monotonic() - started)
         return response
+
+    def _absorb(self, kind, route, body, response):
+        if kind == 'field_step' or self._stale:
+            return  # 刷图步骤不动背包；已经要重进角色了就不用再改本地
+        absorb = _ABSORB.get(kind)
+        if absorb is None or not isinstance(response, Mapping) or not absorb(self.ctx.info, route, body, response):
+            self.mark_stale(f'{kind}回复认不出')
 
     def commit(self):
         self.tick()

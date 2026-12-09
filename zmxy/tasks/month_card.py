@@ -3,6 +3,7 @@
 月卡数据在进角响应 ``info.monthCard``（卡 id → ``expiredTime``/``history``）。没有未过期的月卡就不发请求；
 每张有效卡的 ``history`` 里已有今天（客户端的键格式 ``年/月/日``，不补零）就不再发请求。
 服务器时间、月卡有效期或领取记录格式无法确认时停止；省略 history 按客户端视为尚无记录。
+被顶号打断（recheck）：重跑按重新登录的 ``history`` 判断今天领没领，服务器回“已领取”也按已领处理；领取不花东西。
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ def all_claimed(cards: list[Mapping[str, Any]], now: int) -> bool:
     return all(isinstance(c.get("history"), Mapping) and key in c["history"] for c in cards)
 
 
-@task(ID, "超值月卡", writes={ROUTE}, account_wide=True)
+@task(ID, "超值月卡", writes={ROUTE}, account_wide=True, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     now = ctx.now
     if now is None:

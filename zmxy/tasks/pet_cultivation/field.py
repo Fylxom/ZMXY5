@@ -223,7 +223,6 @@ class FieldRun(Admission):
         if field.get('predictedBefore') and not predicted and reliable and not verified:
             self.bump('predictionMismatches')  # 推算接着的这一场查出来对不上：推算有误（或经验核对本就不过）
             self.ctx.log('刷图后推算的宠物状态与查询不一致，已按查询结果继续')
-        verified = verified and not predicted  # 推算出的状态不拿来校准收益模型
         if verified:
             self._adopt_experience_plan(stats, field)
         if field.get('settled'):
@@ -256,6 +255,7 @@ class FieldRun(Admission):
             self.save()
             self.ctx.engage(False)
         if not self._predict_after_field():
+            self.mark_stale('刷图推算不成')
             self.refresh()
         if self.d['field']['pickupCount'] == 0:
             raise Halt('本场没有可确认的宠物经验拾取，停止以免空刷')
@@ -264,9 +264,9 @@ class FieldRun(Admission):
             self._slot_note(slot, entity) for slot, entity in self.d['selected'].items()))
 
     def _predict_after_field(self):
-        """刷完一场先不查询：本场经验回执 + 升级推送推算出每只宠物的新状态。
-        等级对得上最后一条升级推送、潜能只在升级时变、宠物明显还要接着练，才用推算结果；
-        否则照常查询（没用推算的原因记在 stats['predictMisses']）。推算出的快照不算“刚查过”，放生、回收前一律重新查询。"""
+        """刷完一场不重进角色：本场经验回执 + 升级推送推算出每只宠物的新状态（客户端也是这样更新本地宠物的）。
+        等级对得上最后一条升级推送、潜能只在升级时变，才用推算结果；达标、满槽的也一样，潜能取自升级推送里的整只宠物。
+        推算不成就重进角色核对（原因记在 stats['predictMisses']）。"""
         reason = self._predict_miss()
         if reason:
             misses = self.stats().setdefault('predictMisses', {})
@@ -300,10 +300,7 @@ class FieldRun(Admission):
             source = live if level > before['level'] else before
             if level == before['level'] and policy.perks(live) != policy.perks(before):
                 return '未升级却变了潜能'
-            pet = {**copy.deepcopy(before), 'level': level, 'petEXP': exp, 'skill': copy.deepcopy(source['skill'])}
-            if self.finished(pet):
-                return '达标或满槽'
-            predicted[entity] = pet
+            predicted[entity] = {**copy.deepcopy(before), 'level': level, 'petEXP': exp, 'skill': copy.deepcopy(source['skill'])}
         if any(_overwrite(self.ctx.info, entity, pet) == 0 for entity, pet in predicted.items()):
             raise Halt('推算状态写不进快照，停止')  # 上面刚从快照里读到过它，不会发生
         self.invalidate_snapshot()

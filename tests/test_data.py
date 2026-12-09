@@ -55,6 +55,19 @@ class DataTests(unittest.TestCase):
         self.assertNotIn((data.TABLE_ROOT, "Skill"), data._tables)  # 40MB 的整表没有留在内存里
         self.assertIs(data.slim("Skill", "name"), names)  # 第二次不再读盘
 
+    def test_slim_reuses_the_whole_table_when_it_is_already_loaded(self):
+        import json, tempfile
+        from pathlib import Path
+
+        keep = (data.TABLE_ROOT, data.BASELINE_ROOT)
+        self.addCleanup(lambda: data.use(*keep))
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "0001_Demo.json").write_text(json.dumps({"1": {"name": "甲", "cd": 3}}), encoding="utf-8")
+            data.use(Path(tmp))
+            data.table("Demo")
+            (Path(tmp) / "0001_Demo.json").unlink()  # 整表已经常驻：换几组列都直接用它，不再读盘解析
+            self.assertEqual((data.slim("Demo", "name"), data.slim("Demo", "cd")), ({"1": {"name": "甲"}}, {"1": {"cd": 3}}))
+
 
 if __name__ == "__main__":
     unittest.main()

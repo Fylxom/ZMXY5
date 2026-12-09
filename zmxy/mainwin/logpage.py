@@ -8,9 +8,13 @@ from typing import Any, Mapping
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QPlainTextEdit, QSizePolicy, QWidget
 
+from .. import timerlog
 from ..logtable import LogTable
-from ..widgets import STATUS_LABEL, Card, Dialog, RButton, Segmented, font, hbox, label, vbox
+from ..widgets import STATUS_LABEL, SUB, Card, Dialog, RButton, Select, font, hbox, label, vbox
 from .parts import DetailText, bring_front, copy_all_button, text_view
+
+
+ALL = "全部账号"  # 日志筛选下拉框里“不筛选”那一项
 
 
 class LogPageMixin:
@@ -19,9 +23,11 @@ class LogPageMixin:
         col = vbox(self.pages["log"], margins=(0, 2, 0, 0))
         head = hbox()
         self.table = LogTable(self._show_detail)
-        self.log_filter = Segmented([("全部账号", "")], "", lambda: self.table.set_filter(self.log_filter.get() or None), height=24, size=9)  # "" = 全部账号
+        # 账号多了一排按钮放不下（2026-11-21 用户反馈）：改成下拉框
+        self.log_filter = Select([ALL], ALL, width=150, height=24, size=9, command=self._log_filter_changed)
         head.addWidget(self.log_filter)
         head.addStretch(1)
+        head.addWidget(RButton("历史", self.open_log_history, "ghost", height=24, size=9))
         head.addWidget(RButton("复制全部", lambda: self.table.copy_all(), "ghost", height=24, size=9))
         head.addWidget(RButton("清空", lambda: self.table.clear(), "ghost", height=24, size=9))
         col.addLayout(head)
@@ -31,13 +37,17 @@ class LogPageMixin:
         self.table.on_accounts = self._log_accounts_changed
         self._build_detail_card(col)
 
+    def _log_filter_changed(self) -> None:
+        value = self.log_filter.get()
+        self.table.set_filter(None if value == ALL else value)
+
     def _log_accounts_changed(self, names: list[str]) -> None:  # 并行执行时按账号分开看日志
         listed = [self.store.label(a) for a in self.store.accounts]  # 按账号列表的顺序排，不按谁先出日志（并行时先后不定）
         names = sorted(names, key=lambda n: listed.index(n) if n in listed else len(listed))
-        if self.log_filter.get() and self.log_filter.get() not in names:
-            self.log_filter.set("")
+        if self.log_filter.get() != ALL and self.log_filter.get() not in names:
+            self.log_filter.set(ALL)
             self.table.set_filter(None)
-        self.log_filter.set_options([("全部账号", ""), *((n, n) for n in names)])
+        self.log_filter.names = [ALL, *names]
 
     def _build_detail_card(self, col: Any) -> None:
         self.detail = Card(padx=16, pady=12)
@@ -61,7 +71,36 @@ class LogPageMixin:
         self.detail_gap.hide()
 
     def _add_log(self, acc: str, task: str, status: str, detail: str, everywhere: bool = False) -> None:
-        self.table.add((time.strftime("%H:%M:%S"), acc, task, status, detail), everywhere)
+        row = (time.strftime("%H:%M:%S"), acc, task, status, detail)
+        self.table.add(row, everywhere)
+        self._ctl_push(row)  # 推给 python -m zmxy.cli watch
+        # 关了程序日志页就空了：每行另存一份（留最近几天），“历史”里看；“清空”只清界面不删文件
+        timerlog.write(acc, task, STATUS_LABEL.get(status, status), detail or "", file=self.log_page_path())
+
+    def log_page_path(self) -> Any:
+        return timerlog.page_path(getattr(self.store, "path", None))
+
+    def open_log_history(self) -> None:
+        """“历史”：最近几天日志页的全部记录（含之前开的几次程序）。已经开着就提到最前并刷新。"""
+        win = getattr(self, "log_history_win", None)
+        if win is None:
+            win = self.log_history_win = QWidget(self, Qt.Window)
+            win.setWindowTitle(f"日志历史 · 最近 {timerlog.KEEP_DAYS} 天")
+            win.resize(860, 520)
+            col = vbox(win)
+            win.text = text_view()
+            col.addWidget(win.text, 1)
+            foot = hbox(margins=(10, 6, 10, 6))
+            where = label(str(self.log_page_path()), 9, SUB)
+            where.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            where.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            foot.addWidget(where, 1)
+            foot.addWidget(RButton("刷新", self.open_log_history, "ghost", height=24, size=9))
+            foot.addWidget(copy_all_button(win.text))
+            col.addLayout(foot)
+        win.text.setPlainText(timerlog.read(file=self.log_page_path()) or "还没有日志记录")
+        bring_front(win)
+        win.text.verticalScrollBar().setValue(win.text.verticalScrollBar().maximum())
 
     def _show_detail(self, row: tuple | None) -> None:
         self.detail.setVisible(row is not None)

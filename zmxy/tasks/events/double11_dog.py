@@ -1,6 +1,10 @@
 """抽取狗卡（活动页）：按双十一活动表开放，只用免费次数，每抽一次刷新核对，对不上就停不重发。
 “选择”里选了参加的号（options["pool"]，全局设置，由 store.to_account 带进来）就改做狗卡轮转（dog_pool）：
-一整轮同时登录全部参加的号，互送狗卡、集卡；领奖期里领瓜分的元宝。"""
+一整轮同时登录全部参加的号，互送狗卡、集卡；领奖期里领瓜分的元宝。
+
+被顶号（recheck）：重跑时每一步都先重读服务器——抽卡按 everyDaySetting 的已抽次数重算还剩几次（被打断那次算了就少抽一次，
+抽卡只用免费次数）；激活按 dogPos 激活记录；领元宝按 getPoolRewardTime；送卡 / 兑换的码按 dog_pool.json 账本逐条认定
+（赠送比对送卡号卡数和“我的兑换码”，兑换比对收卡号卡数），认不出的转 unknown 提示核对，绝不重送重兑。"""
 
 from collections import namedtuple
 from collections.abc import Mapping
@@ -91,7 +95,7 @@ from . import dog_pool  # noqa: E402
 
 
 @task(ID, "抽取狗卡", reads={R_DATA}, writes={R_DRAW, dog_pool.R_ACTIVE, dog_pool.R_TO_CODE, dog_pool.R_TO_DOG, dog_pool.R_MONEY},
-      spends={R_DRAW}, group="活动", window=season)
+      spends={R_DRAW}, group="活动", window=season, recheck=True)
 def run(ctx):
     pool = ctx.options.get("pool")
     index = ctx.config.record_index

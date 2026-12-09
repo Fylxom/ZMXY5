@@ -2,6 +2,8 @@
 
 选择：界面“选幻兽”里 1P / 2P 各一个下拉框。幻兽列表来自**上一次运行**时读到的角色数据
 （存在账号设置的 profile 里）：界面“选幻兽”里的“读取”按钮会登录并立即读取；任务运行时也会顺便更新。
+
+被顶号打断（recheck）：重跑先刷新，按服务器的 ``feedDayNum_N``、幻兽当前等级和灵魂余额重算，喂过的那一次算了就少喂一次。
 """
 
 from __future__ import annotations
@@ -105,7 +107,7 @@ def _feed(ctx: TaskContext, fairy: dict, owner: int, left: int, spirit: int, rol
     return count, level, left, spirit, False
 
 
-@task(ID, "幻兽喂养", writes={ROUTE}, needs=(("fairy_p1", "fairy_p2"),),
+@task(ID, "幻兽喂养", writes={ROUTE}, needs=(("fairy_p1", "fairy_p2"),), recheck=True,
       choices=Choices(None, "幻兽", load=lambda info: _profile(info), picks=(Pick("fairy_p1", "1P", _items_for(0)), Pick("fairy_p2", "2P", _items_for(1)))))
 def run(ctx: TaskContext) -> TaskResult:
     info = ctx.info

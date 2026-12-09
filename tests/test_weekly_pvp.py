@@ -1,16 +1,18 @@
 """斗神大会、灵宠乱斗（周常页）。全部离线：推送用脚本化的假连接。"""
 
 import contextlib
+import json
 import threading
 import unittest
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from zmxy import state, protocol as p
 from zmxy.core import Session, UncertainOutcome, load_tasks, stop_after
 from zmxy.tasks import arena_apply, pet_brawl, pvp_match
-from tests.support import Fake, run
+from tests.support import Fake, amf, fz_blob, run
 
 OPEN = int(datetime(2026, 10, 3, 12, 30, tzinfo=state._CN).timestamp())   # 周六中午：两个玩法都开放
 CLOSED = int(datetime(2026, 10, 3, 16, 0, tzinfo=state._CN).timestamp())
@@ -85,39 +87,6 @@ def setUpModule():  # 不联网：线上版本固定成和本地表一样（灵�
     no_download = mock.patch("zmxy.online._fetch_bytes", lambda url: None)  # 线上数据表包下载不到 → 走推算
     no_download.start()
     unittest.addModuleCleanup(no_download.stop)
-
-
-def amf(value) -> bytes:
-    """测试用的最小 AMF3 编码（不用引用表）。"""
-    def u29(n):
-        out = [n & 0x7F]
-        while n := n >> 7:
-            out.append(0x80 | (n & 0x7F))
-        return bytes(reversed(out))
-
-    def text(t):
-        raw = t.encode()
-        return u29(len(raw) << 1 | 1) + raw
-    if value is None:
-        return bytes([1])
-    if isinstance(value, int):
-        return bytes([4]) + u29(value)
-    if isinstance(value, str):
-        return bytes([6]) + text(value)
-    if isinstance(value, bytes):
-        return bytes([12]) + u29(len(value) << 1 | 1) + value
-    return bytes([10, 11, 1]) + b"".join(text(k) + amf(v) for k, v in value.items()) + bytes([1])
-
-
-def fz_blob(tables: dict) -> bytes:
-    import lzma
-    import zlib
-    out = amf({"fn": len(tables)})
-    for name, rows in tables.items():
-        data = lzma.compress(amf(rows), lzma.FORMAT_ALONE)
-        raw = zlib.compressobj(wbits=-15)
-        out += amf(raw.compress(amf({"prefixName": name, "ver": 2, "data": data})) + raw.flush())
-    return out
 
 
 def tick():
@@ -314,6 +283,20 @@ class PvpMatchTests(unittest.TestCase):
             self.assertEqual(online.growth_week(self.at(10, 9), fetch_bytes=lambda url: b"garbage"), 4)  # 解不开 → 退回推算
         with self.online_cg("20260928"), mock.patch.dict(online._weeks, clear=True):
             self.assertEqual(online.growth_week(self.at(10, 4), fetch_bytes=lambda url: 1 / 0), 3)       # 和本地表同版：不下载
+
+    def test_reserve_uses_the_online_table_when_local_one_is_stale(self):
+        """2026-11-27：主程序开着没重开，本地表还是上一周的；线上那一版自己的表写着这一周哪天结束，按它留次数。"""
+        from zmxy import online
+        # 本地快照第 3 周（10/8 结束）；线上 10-14 构建的版本：翅膀光环到 10/15 → 第 4 周，下一周装备宝石 10/16 开始
+        blob = fz_blob({"Activity": self.activity(["2026/9/21-23:59:59", "2026/9/28-23:59:59", "2026/10/8-23:59:59", "2026/10/15-23:59:59"])})
+        with self.online_cg("20261014"), mock.patch.dict(online._weeks, clear=True):
+            now = self.at(10, 13)
+            live = online.growth_week(now, fetch_bytes=lambda url: blob)
+            self.assertEqual(live, 4)
+            self.assertEqual(state.growth_reserve(now, live=live), (1, 2))   # 原来：线上 4 ≠ 本地 3 → 当成更新过了，不留
+            self.assertEqual(state.growth_keep(now, live, 1), 2)
+        with self.online_cg("20261014"), mock.patch.dict(online._weeks, clear=True):
+            self.assertIsNone(state.growth_reserve(self.at(10, 13), live=4))   # 线上那一版的表没解过：照旧当成更新过了
 
     def test_growth_week_without_the_online_version(self):
         from zmxy import online
@@ -561,6 +544,16 @@ class PvpMatchTests(unittest.TestCase):
 
 class PetBrawlTests(unittest.TestCase):
     CAP = pet_brawl.cap_of()
+    # 测试快照（0928 版）里没有宝符表：用 v4831 表里这几行的 effect_type（换汤不换药 4、我菜你也菜 3、克制 6、天赋 1）
+    FULU = {"270000032": {"name": "换汤不换药", "effect_type": 4}, "270000031": {"name": "我菜你也菜", "effect_type": 3},
+            "270000034": {"name": "克制", "effect_type": 6}, "260000003": {"name": "天赋", "effect_type": 1}}
+
+    def setUp(self):
+        real = pet_brawl.data.row
+        patch = mock.patch.object(pet_brawl.data, "row", side_effect=lambda name, key: (
+            self.FULU.get(str(key)) if name == "PetBattleFuLu" else real(name, key)))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def info(self, got=0):
         return {"uid": 7, "everyDaySetting": {"addPetPvpM": got}}
@@ -572,6 +565,16 @@ class PetBrawlTests(unittest.TestCase):
         conn = Scripted()
         r = run("pet_brawl", conn, self.info(self.CAP), now=OPEN)
         self.assertEqual(r.status, "skipped")
+        self.assertEqual(conn.sent, [])
+
+    def test_coins_filled_earlier_in_same_login_are_reread_before_matching(self):
+        """同一次登录前面的任务把乱斗币拿满了：开打前重读最新数据，不再多匹配一场。"""
+        conn = Scripted()
+        with mock.patch.object(Session, "live", new_callable=mock.PropertyMock, return_value=True), \
+                mock.patch.object(Session, "refresh", return_value=self.info(self.CAP)) as refresh:
+            r = run("pet_brawl", conn, self.info(0), now=OPEN)
+        refresh.assert_called_once()
+        self.assertEqual(r.status, "skipped", r.detail)
         self.assertEqual(conn.sent, [])
 
     def test_outside_open_hours_does_nothing(self):
@@ -593,7 +596,7 @@ class PetBrawlTests(unittest.TestCase):
         self.assertEqual(conn.bodies("matchStart"), [{}])
         self.assertEqual(conn.bodies("loadingEnd")[0], {"roomId": "0$1"})
         self.assertEqual(conn.bodies("changePlayerStatus"), [{"roomId": "0$1", "status": 4}])  # 准备好只报一次
-        self.assertEqual(conn.bodies("setBtlResult"), [{"roomId": "0$1", "btlResult": 4, "hps": [1.0, 0.0]}])  # 每局按输上报，hps 按玩家顺序
+        self.assertEqual(conn.bodies("setBtlResult"), [])  # 不是远强于对手：不上报，等服务器判（一方不报不会判平）
         order = [r.rsplit(".", 1)[-1] for r in conn.routes()]
         self.assertLess(order.index("changePlayerStatus"), order.index("loadingEnd"))
         self.assertEqual(conn.routes().count("matchStart"), 1)  # 到上限就不再开
@@ -689,7 +692,7 @@ class PetBrawlTests(unittest.TestCase):
     def kicked_run(self, polls, relogins):
         conn = Scripted()
         with (mock.patch.object(conn, "poll_push", side_effect=polls),
-              mock.patch.object(pet_brawl, "LOAD_DELAY", 3600.0), mock.patch.object(pet_brawl, "KICK_WAIT", 0.0),
+              mock.patch.object(pet_brawl, "LOAD_DELAY", 3600.0), mock.patch.object(pet_brawl, "KICK_WAIT", 0.0), mock.patch.object(pet_brawl, "LEAVE_WAIT", 0.0),
               mock.patch.object(Session, "refresh") as refresh,
               mock.patch.object(Session, "relogin", side_effect=relogins) as relogin):
             lines = []
@@ -705,7 +708,7 @@ class PetBrawlTests(unittest.TestCase):
         self.assertEqual(result.status, "submitted", result.detail)
         self.assertIn(f"{self.CAP}/{self.CAP}", result.detail)
         self.assertTrue(any("匹配中断" in line and "重新登录" in line for line in lines))
-        self.assertEqual(conn.sent, [(pet_brawl.R_INFO, {}), (pet_brawl.R_START, {})])  # 断线后不发取消
+        self.assertEqual(conn.sent, [(pet_brawl.R_INFO, {}), (pet_brawl.R_START, {}), (pet_brawl.R_INFO, {})])  # 断线后不发取消；重登后先点开灵宠乱斗
 
     def test_kick_after_room_retries_at_most_twice(self):
         prepare = SimpleNamespace(route=pet_brawl.PREPARE, body={"roomId": "room1", "dungeonId": 2000101})
@@ -722,6 +725,94 @@ class PetBrawlTests(unittest.TestCase):
         conn, result, relogin, _lines = self.kicked_run([error], p.AllianceError("连接游戏服务器失败"))
         self.assertEqual(result.status, "blocked", result.detail)
         self.assertIn("重新登录失败", result.detail)
+
+    def escape_run(self, script, relogins, options=None):
+        conn = Scripted(script=script)
+        with (mock.patch.object(pet_brawl, "LOAD_DELAY", 3600.0), mock.patch.object(pet_brawl, "KICK_WAIT", 0.0), mock.patch.object(pet_brawl, "LEAVE_WAIT", 0.0),
+              mock.patch.object(Session, "drop") as drop,
+              mock.patch.object(Session, "relogin", side_effect=relogins) as relogin):
+            lines = []
+            result = run("pet_brawl", conn, self.info(), options, now=OPEN, log=lines.append)
+        return conn, result, drop, relogin, lines
+
+    def stage(self, n, btl_win, opponent="9"):
+        players = self.duel(100, 120)
+        players[1]["uid"], players[1]["name"] = opponent, "送分的"
+        return ("onPetPvpBtlChangeState", {"btlStage": 0, "session": n, "btlWin": btl_win, "players": players})
+
+    def test_open_panel_logs_escape_fields(self):
+        conn = Scripted()
+        lines = []
+        with mock.patch.object(conn, "request", return_value={"petPvpSeason": {"escape": 3, "escapeMax": 3, "escapeTime": 1764567890123, "score": 5},
+                                                              "pet": {"btlPet": [1]}}):
+            ctx = SimpleNamespace(request=conn.request, log=lines.append)
+            self.assertEqual(pet_brawl.open_panel(ctx), {"btlPet": [1]})
+        self.assertEqual(len(lines), 1)
+        self.assertIn("'escapeTime': 1764567890123", lines[0])
+        self.assertNotIn("score", lines[0])
+
+    def test_idle_option_sends_no_pet_or_result(self):
+        conn = Scripted(script=[("onPrepareCreateOnlineCopy", {"dungeonId": 2000101, "roomId": "0$1"}),
+                                ("onPetPvpBtlChangeState", {"btlStage": 0, "session": 1, "btlWin": [], "players": self.duel(100, 120)}),
+                                ("onPetPvpBtlChangeState", {"btlStage": 2, "session": 1, "btlWin": [], "players": self.duel(100, 120)}),
+                                ("onPetPVPFinish", {"addPetBtlM": 20, "everyDaySetting": {"addPetPvpM": self.CAP}})])
+        with mock.patch.object(pet_brawl, "FIGHT_DELAY", 0.0), mock.patch.object(pet_brawl, "LOAD_DELAY", 0.0):
+            result = run("pet_brawl", conn, self.info(), now=OPEN, options={"idle": True})
+        self.assertEqual(result.status, "submitted", result.detail)
+        self.assertEqual(conn.bodies("setPetPvpWaitPet"), [])
+        self.assertEqual(conn.bodies("setBtlResult"), [])
+
+    def test_one_draw_does_not_escape(self):
+        conn, result, drop, _relogin, _lines = self.escape_run(
+            [("onPrepareCreateOnlineCopy", {"dungeonId": 2000101, "roomId": "0$1"}), self.stage(3, ["9_r1", ""]),
+             ("onPetPVPFinish", {"addPetBtlM": 20, "everyDaySetting": {"addPetPvpM": self.CAP}})], [])
+        self.assertEqual(result.status, "submitted", result.detail)
+        drop.assert_not_called()
+
+    def test_unlisted_opponent_at_match_result_plays_on(self):
+        conn, result, drop, _relogin, _lines = self.escape_run(
+            [("onPVPMatchResult", {"code": 200, "targetUid": 8, "battleType": 8}),
+             ("onPrepareCreateOnlineCopy", {"dungeonId": 2000101, "roomId": "0$1"}), self.stage(3, ["9_r1", ""]),
+             ("onPetPVPFinish", {"addPetBtlM": 20, "everyDaySetting": {"addPetPvpM": self.CAP}})], [])
+        self.assertEqual(result.status, "submitted", result.detail)
+        drop.assert_not_called()
+
+    def test_escape_limit_per_run(self):
+        room = {"room": {"players": [self.team("7", [1258083] * 5 + [3000] * 5), self.team("9", [1258083] * 7 + [1501, 2263, 3033])]}}
+        conn = Scripted(script=[("onPlayerJoinWaitingRoom", room)] * (pet_brawl.ESCAPE_MAX + 1))
+        with (mock.patch.object(pet_brawl, "KICK_WAIT", 0.0), mock.patch.object(pet_brawl, "LEAVE_WAIT", 0.0), mock.patch.object(Session, "drop") as drop,
+              mock.patch.object(Session, "relogin", return_value=self.info(5))):
+            result = run("pet_brawl", conn, self.info(), now=OPEN)
+        self.assertEqual(drop.call_count, pet_brawl.ESCAPE_MAX)
+        self.assertEqual(result.status, "blocked", result.detail)
+        self.assertIn("不再离开", result.detail)
+
+    @staticmethod
+    def team(uid, powers):
+        return {"uid": uid, "name": f"玩家{uid}", "btlPets": [{"fightPower": v} for v in powers]}
+
+    def test_gifter_seen_in_waiting_room(self):
+        """匹配时的 onPlayerJoinWaitingRoom 带双方 10 只出战宠物（自配 0～5 只 + 系统默认补齐）：双方都 ≥3 只弱宠才躲。"""
+        D = pet_brawl.DEFAULT_PET
+        mine = [D] * 5 + [3000, 2000, 4000, 1500, 2500]
+        gift = [D] * 7 + [1501, 2263, 3033]
+        self.assertIn("双方都在送分", pet_brawl.gifter([self.team("7", mine), self.team("9", gift)], "7"))
+        self.assertIsNone(pet_brawl.gifter([self.team("7", mine), self.team("9", [D] * 8 + [1501, 2263])], "7"))  # 只 2 只弱宠：可能是配宝符博弈，不算
+        self.assertIsNone(pet_brawl.gifter([self.team("7", [D] * 10), self.team("9", gift)], "7"))  # 我们没在送分：不管对手
+        self.assertIsNone(pet_brawl.gifter([self.team("7", mine), self.team("9", [D] * 10)], "7"))  # 对手没自配
+        self.assertIn("双方都在送分", pet_brawl.gifter([self.team("7", mine), self.team("9", [D] * 4 + [5e6, 4e6, 3e6, 1501, 2263, 900])], "7"))  # 3 只弱宠就算，带强宠也一样
+        self.assertIsNone(pet_brawl.gifter([self.team("7", mine), self.team("9", [])], "7"))  # 读不到：不躲
+
+    def test_gifter_in_waiting_room_leaves_before_room(self):
+        room = {"room": {"players": [self.team("7", [1258083] * 5 + [3000] * 5), self.team("9", [1258083] * 7 + [1501, 2263, 3033])]}}
+        conn, result, drop, _relogin, lines = self.escape_run(
+            [("onPlayerJoinWaitingRoom", room), ("onPVPMatchResult", {"code": 200, "targetUid": 8, "battleType": 8}),
+             ("onPrepareCreateOnlineCopy", {"dungeonId": 2000101, "roomId": "0$1"}), self.stage(3, ["8_r1", ""], opponent="8"),
+             ("onPetPVPFinish", {"addPetBtlM": 20, "everyDaySetting": {"addPetPvpM": self.CAP}})], [self.info(0)])
+        self.assertEqual(result.status, "submitted", result.detail)
+        self.assertEqual(drop.call_count, 1)
+        self.assertEqual(conn.bodies("matchStart"), [{}, {"blacklist": "9"}])
+        self.assertTrue(any("双方都在送分" in line for line in lines))
 
     def test_disconnect_after_second_round_swap_logs_confirmed_step_without_retry(self):
         script = [("onPrepareCreateOnlineCopy", {"roomId": "room1", "dungeonId": 2000101}),
@@ -745,24 +836,25 @@ class PetBrawlTests(unittest.TestCase):
         self.assertEqual(conn.bodies("setPetPvpWaitPet"), [{"roomId": "room1", "index": 0}])
         self.assertEqual(len(conn.bodies("matchStart")), 1)
 
-    def test_players_reordering_in_second_round_does_not_reverse_loss_hps(self):
+    def test_players_reordering_in_second_round_does_not_reverse_win_hps(self):
+        me, other = self.duel(300, 10)
         conn = Scripted(script=[
             ("onPrepareCreateOnlineCopy", {"roomId": "r", "dungeonId": 2000101}),
-            ("onPetPvpBtlChangeState", {"btlStage": 2, "session": 1, "players": [{"uid": "7"}, {"uid": "9"}]}),
-            ("onPetPvpBtlChangeState", {"btlStage": 0, "session": 2, "players": [{"uid": "9"}, {"uid": "7"}]}),
-            ("onPetPvpBtlChangeState", {"btlStage": 2, "session": 2, "players": [{"uid": "9"}, {"uid": "7"}]}),
+            ("onPetPvpBtlChangeState", {"btlStage": 2, "session": 1, "players": [me, other]}),
+            ("onPetPvpBtlChangeState", {"btlStage": 0, "session": 2, "players": [other, me]}),
+            ("onPetPvpBtlChangeState", {"btlStage": 2, "session": 2, "players": [other, me]}),
             ("onPetPVPFinish", {"addPetBtlM": 20, "everyDaySetting": {"addPetPvpM": 20}})])
         with mock.patch.object(pet_brawl, "FIGHT_DELAY", 0):
             result = run("pet_brawl", conn, self.info(), now=OPEN)
         self.assertEqual(result.status, "submitted", result.detail)
-        self.assertEqual([b["hps"] for b in conn.bodies("setBtlResult")], [[0.0, 1.0], [1.0, 0.0]])
+        self.assertEqual([b["hps"] for b in conn.bodies("setBtlResult")], [[1.0, 0.0], [0.0, 1.0]])
 
     def test_auto_respects_stop_after_current_match(self):
         for finish_current in (False, True):
             with self.subTest(finish_current=finish_current):
                 stop = threading.Event()
 
-                def match(ctx, uid):
+                def match(ctx, uid, *_):
                     stop_after(stop) if finish_current else stop.set()
                     return "本场 +5", 5
 
@@ -788,6 +880,61 @@ class PetBrawlTests(unittest.TestCase):
     def players(powers, on, cards):
         return [{"uid": "9", "btlPets": [{"fightPower": 1}] * 3},
                 {"uid": "7", "btlPets": [{"fightPower": w} for w in powers], "onBtl": on, "btlCards": cards}]
+
+    @staticmethod
+    def duel(mine, theirs, me_first=True, their_fulu=None):
+        me = {"uid": "7", "btlPets": [{"fightPower": 1}, {"fightPower": mine}], "onBtl": [1],
+              "useFuLu": None, "btlTianFu": [260000003]}
+        other = {"uid": "9", "btlPets": [{"fightPower": theirs}], "onBtl": [0], "useFuLu": their_fulu, "petFuLu": []}
+        return [me, other] if me_first else [other, me]
+
+    def test_opponent_attribute_fulu(self):
+        """只看对手的宝符：换汤不换药（双方属性互换）按互换后的战力比；我菜你也菜（属性变成一样）按输。"""
+        for fulu in (270000032, "270000032", [270000032]):
+            with self.subTest(fulu=fulu):
+                result, hps, why = pet_brawl.round_result(self.duel(100, 900, their_fulu=fulu), "7")  # 对手拿强的换我们弱的
+                self.assertEqual((result, hps), (5, [1.0, 0.0]))
+                self.assertIn("换汤不换药", why)
+                self.assertEqual(pet_brawl.round_result(self.duel(900, 100, their_fulu=fulu), "7")[0], 4)  # 换完我们弱得多：报输
+        self.assertEqual(pet_brawl.round_result(self.duel(100, 299, their_fulu=270000032), "7")[0], pet_brawl.WAIT)  # 换完差不到 3 倍：等服务器判
+        self.assertEqual(pet_brawl.round_result(self.duel(900, 100, their_fulu=270000031), "7")[0], pet_brawl.WAIT)  # 我菜你也菜：等服务器判
+        self.assertEqual(pet_brawl.round_result(self.duel(900, 100, their_fulu=270000034), "7")[0], 5)  # 克制：不改属性，照样报赢
+        players = self.duel(100, 900)
+        players[0]["useFuLu"] = 270000032  # 我方的宝符不看（程序不用宝符）
+        self.assertEqual(pet_brawl.round_result(players, "7")[0], 4)  # 对手强得多：报输
+        players = self.duel(900, 100)
+        for f in ("useFuLu", "petFuLu"):
+            del players[1][f]
+        self.assertEqual(pet_brawl.round_result(players, "7")[0], pet_brawl.WAIT)  # 认不出对手带了什么宝符：不报，等服务器判
+
+    def test_report_win_only_when_far_stronger(self):
+        """差 3 倍以上：我们强报赢、对手强报输；差得不够多不报，等服务器判。"""
+        self.assertEqual(pet_brawl.round_result(self.duel(300, 100), "7")[:2], (5, [1.0, 0.0]))
+        self.assertEqual(pet_brawl.round_result(self.duel(300, 100, me_first=False), "7")[:2], (5, [0.0, 1.0]))
+        self.assertEqual(pet_brawl.round_result(self.duel(299, 100), "7")[0], pet_brawl.WAIT)
+        self.assertEqual(pet_brawl.round_result(self.duel(100, 299), "7")[0], pet_brawl.WAIT)
+        self.assertEqual(pet_brawl.round_result(self.duel(100, 300), "7")[:2], (4, [0.0, 1.0]))
+        self.assertEqual(pet_brawl.round_result(self.duel(100, 300, me_first=False), "7")[:2], (4, [1.0, 0.0]))
+
+    def test_unreadable_power_waits_for_server(self):
+        players = self.duel(300, 100)
+        del players[1]["btlPets"][0]["fightPower"]
+        self.assertEqual(pet_brawl.round_result(players, "7")[0], pet_brawl.WAIT)
+        players = self.duel(300, 100)
+        players[1]["onBtl"] = []
+        self.assertEqual(pet_brawl.round_result(players, "7")[0], pet_brawl.WAIT)
+        self.assertEqual(pet_brawl.round_result(self.duel(300, 0), "7")[0], pet_brawl.WAIT)  # 对手战力 0：认不准，等服务器判
+        self.assertIsNone(pet_brawl.round_result([{"uid": "9"}, {"uid": "8"}], "7"))
+
+    def test_far_stronger_round_is_reported_as_win_in_match(self):
+        conn = Scripted(script=[
+            ("onPrepareCreateOnlineCopy", {"dungeonId": 2000101, "roomId": "0$1"}),
+            ("onPetPvpBtlChangeState", {"btlStage": 2, "session": 1, "players": self.duel(900, 100, me_first=False)}),
+            ("onPetPVPFinish", {"addPetBtlM": 20, "everyDaySetting": {"addPetPvpM": self.CAP}})])
+        with mock.patch("zmxy.tasks.pet_brawl.LOAD_DELAY", 0.0), mock.patch("zmxy.tasks.pet_brawl.FIGHT_DELAY", 0.0):
+            r = run("pet_brawl", conn, self.info(), now=OPEN)
+        self.assertEqual(r.status, "submitted", r.detail)
+        self.assertEqual(conn.bodies("setBtlResult"), [{"roomId": "0$1", "btlResult": 5, "hps": [0.0, 1.0]}])
 
     def test_choose_lowest_power_pet(self):
         pick, _ = pet_brawl.choose_pet(self.players([300, 100, 200], [0], [1, 2]), "7")

@@ -3,9 +3,9 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from zmxy import core, login, protocol as p, state
-from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
-from tests.support import FakeConn, day, run_daily as run
+from zmxy import core, login, state
+from zmxy.core import TaskContext, UncertainOutcome, load_tasks
+from tests.support import FakeConn, day, new_session, run_daily as run
 
 
 _UNLOCK_PATCH = None
@@ -159,9 +159,7 @@ class CloudLadderTests(unittest.TestCase):
 
     def test_same_session_does_not_use_the_attempt_twice(self):
         conn = FakeConn({CLOUD: {"operate": []}})
-        s = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info = conn, day()
-        s._link = login.Link(conn, s.config, [], {"time": 1})
+        s = new_session(conn, day(), now=1, records=[])
         s.bind(load_tasks()["cloud_ladder"])
         spec = load_tasks()["cloud_ladder"]
         self.assertEqual(spec.run(TaskContext(s, {})).status, "submitted")
@@ -275,9 +273,7 @@ class GoldenAutumnTests(unittest.TestCase):
         stop = threading.Event()
         conn = FakeConn({RED: lambda body: stop.set() or {}})  # 点券箱响应里没有 redPacket，用户同时点了停止
         info = {**self.info(redPacketFreeGiftDayNum=1), "redPacket": {"id": 2051, "consumeTicket": 10 ** 7, "consumeCnt": 0}}
-        s = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info = conn, info
-        s._link = login.Link(conn, s.config, [], {"time": NOW})
+        s = new_session(conn, info, now=NOW, records=[])
         s.bind(load_tasks()["golden_autumn"])
         r = load_tasks()["golden_autumn"].run(TaskContext(s, {}, stop=stop))
         self.assertNotEqual(r.status, "error", r.detail)
@@ -288,6 +284,26 @@ class GoldenAutumnTests(unittest.TestCase):
         conn = FakeConn()
         self.assertEqual(run("golden_autumn", conn, {}, now=NOW).status, "blocked")
         self.assertEqual(conn.sent, [])
+
+    def test_refused_chest_reported_as_refused_and_not_retried(self):
+        conn = FakeConn({RED: "今日已领取"})
+        r = run("golden_autumn", conn, self.info(redPacketFreeGiftDayNum=0), now=NOW)
+        self.assertIn("每日免费箱领取被拒绝", r.detail)
+        self.assertNotIn("未知", r.detail)
+        self.assertEqual(len(conn.sent), 1)
+
+    def test_uncertain_or_bug_is_not_reported_as_refused(self):
+        from unittest import mock
+        from zmxy import dungeon
+        from zmxy.tasks import limited
+        with mock.patch.object(limited, "attempt", side_effect=UncertainOutcome("等待响应超时")):
+            with self.assertRaises(UncertainOutcome):  # 结果未知：整个任务停下，交给上层
+                run("golden_autumn", FakeConn(), self.info(redPacketFreeGiftDayNum=0), now=NOW)
+        conn = FakeConn({RED: {}})
+        with mock.patch.object(dungeon.Gains, "add", side_effect=KeyError("bug")):
+            with self.assertRaises(KeyError):  # 程序出错照常抛出（任务算出错），不写成“被拒绝 / 结果未知”
+                run("golden_autumn", conn, self.info(redPacketFreeGiftDayNum=0), now=NOW)
+        self.assertEqual(len(conn.sent), 1)  # 也没有重发
 
     def test_closed_activity_or_unknown_time(self):
         later = int(datetime(2026, 10, 20, tzinfo=timezone(timedelta(hours=8))).timestamp())
@@ -313,7 +329,7 @@ class PairTests(unittest.TestCase):
 
     def test_registered_on_limited_page_in_order(self):
         limited = [i for i, spec in load_tasks().items() if spec.group == "活动"]
-        self.assertEqual(limited, ["double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "cloud_ladder", "mid_autumn_bobing", "golden_autumn", "bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian", "cyclic_trial", "game_high_jump", "chapter_role", "login_gift", "limited_quest", "dragon_treasure"])
+        self.assertEqual(limited, ["double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "cloud_ladder", "mid_autumn_bobing", "golden_autumn", "bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian", "cyclic_trial", "game_high_jump", "teacher_day", "three_hit", "chapter_role", "login_gift", "limited_quest", "dragon_treasure", "relic_treasure"])
         for tid in ("bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian"):
             spec = load_tasks()[tid]
             self.assertEqual((spec.modes, spec.default_mode, spec.choices), ((("普通", "普通"), ("噩梦", "噩梦")), "噩梦", None))

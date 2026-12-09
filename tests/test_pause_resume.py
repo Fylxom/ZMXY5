@@ -14,37 +14,69 @@ class PendingTests(unittest.TestCase):
         a = Account("a · 存档 1", p.ClientConfig(username="a"), ("dungeon_main", "dungeon_hidden", "dungeon_elite"))
         b = Account("b · 存档 1", p.ClientConfig(username="b"), ("dungeon_main",))
         c = Account("c · 存档 1", p.ClientConfig(username="c"), ("dungeon_main",))
-        results = {a.name: [TaskResult("dungeon_main", "submitted"), TaskResult("dungeon_hidden", core.PAUSED)],
+        results = {a.key: [TaskResult("dungeon_main", "submitted"), TaskResult("dungeon_hidden", core.PAUSED)],
                    }
         got = core.pending([a, b, c], results)
-        self.assertEqual(got, {a.name: ["dungeon_hidden", "dungeon_elite"], b.name: ["dungeon_main"], c.name: ["dungeon_main"]})
+        self.assertEqual(got, {a.key: ["dungeon_hidden", "dungeon_elite"], b.key: ["dungeon_main"], c.key: ["dungeon_main"]})
 
     def test_saves_halted_for_other_reasons_are_not_resumed(self):
         a = Account("a · 存档 1", p.ClientConfig(username="a"), ("dungeon_main", "dungeon_hidden"))
         b = Account("b · 存档 1", p.ClientConfig(username="b"), ("dungeon_main", "dungeon_hidden"))   # 结果未知：后面的任务没跑
         c = Account("c · 存档 1", p.ClientConfig(username="c"), ("dungeon_main",))                    # 登录失败：一个都没跑
-        results = {a.name: [TaskResult("dungeon_main", core.PAUSED)],
-                   b.name: [TaskResult("dungeon_main", core.UNCERTAIN)],
-                   c.name: [TaskResult("login", core.ERROR)]}
-        self.assertEqual(core.pending([a, b, c], results), {a.name: ["dungeon_main", "dungeon_hidden"]})
+        results = {a.key: [TaskResult("dungeon_main", core.PAUSED)],
+                   b.key: [TaskResult("dungeon_main", core.UNCERTAIN)],
+                   c.key: [TaskResult("login", core.ERROR)]}
+        self.assertEqual(core.pending([a, b, c], results), {a.key: ["dungeon_main", "dungeon_hidden"]})
+
+    def test_kicked_unsure_stays_in_breakpoint_and_does_not_block_account(self):
+        """被顶号时写请求没等到结果：那一项和后面没做的都进断点（界面标结果未知，继续前问），同账号别的存档也照暂停接着做；
+        一般的结果未知照旧整个账号不进断点。"""
+        hint = core.TaskResult("dungeon_main", core.UNCERTAIN, "请求结果未知（服务器踢出了当前会话）；" + runner_module.KICK_UNSURE_HINT)
+        a = Account("a · 存档 1", p.ClientConfig(username="a"), ("dungeon_main", "dungeon_hidden"))
+        a2 = Account("a · 存档 2", p.ClientConfig(username="a", record_index=1), ("dungeon_main",))
+        got = core.pending([a, a2], {a.key: [hint]})
+        self.assertEqual(got, {a.key: ["dungeon_main", "dungeon_hidden"], a2.key: ["dungeon_main"]})
+        plain = core.TaskResult("dungeon_main", core.UNCERTAIN, "请求结果未知（等待响应超时）")
+        self.assertEqual(core.pending([a, a2], {a.key: [plain]}), {})
+        self.assertEqual(core.pending([a, a2], {a.key: [hint, plain]}), {})  # 同时有一般的结果未知：照旧要用户先核对
+
+    def test_kicked_unsure_holds_later_saves_as_paused(self):
+        """run_batch：被顶号的结果未知让同账号后面的存档按暂停顺延（不是“结果未知、核对后手动运行”）。"""
+        calls = []
+
+        def kicked(ctx):
+            calls.append(ctx.session)
+            raise core.UncertainOutcome("scene.x.buy 请求结果未知（服务器踢出了当前会话）")
+
+        specs = {"a": core.TaskSpec("a", "a", kicked)}
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+        a = Account("a · 存档 1", p.ClientConfig(username="a"), ("a",))
+        a2 = Account("a · 存档 2", p.ClientConfig(username="a", record_index=1), ("a",))
+        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
+            out = core.run_batch([a, a2])
+            left = core.pending([a, a2], out)
+        self.assertEqual(len(calls), 1)  # 存档 2 没登录
+        self.assertTrue(core.kicked_unsure(out[a.key][0]))
+        self.assertEqual(left, {a.key: ["a"], a2.key: ["a"]})
 
     def test_finished_save_has_no_breakpoint(self):
         a = Account("a · 存档 1", p.ClientConfig(username="a"), ("dungeon_main",))
-        self.assertEqual(core.pending([a], {a.name: [TaskResult("dungeon_main", "submitted")]}), {})
+        self.assertEqual(core.pending([a], {a.key: [TaskResult("dungeon_main", "submitted")]}), {})
 
     def test_completed_arena_tasks_are_not_requeued_on_later_pause(self):
         a = Account("a", p.ClientConfig(username="a"), ("arena", "pet_arena", "dungeon_main"))
-        results = {a.name: [TaskResult("arena", core.SUBMITTED, "已挑战5/5次"),
+        results = {a.key: [TaskResult("arena", core.SUBMITTED, "已挑战5/5次"),
                             TaskResult("pet_arena", core.SUBMITTED, "已挑战5/5次"),
                             TaskResult("dungeon_main", core.PAUSED)]}
-        self.assertEqual(core.pending([a], results), {a.name: ["dungeon_main"]})
+        self.assertEqual(core.pending([a], results), {a.key: ["dungeon_main"]})
 
     def test_skipped_or_blocked_arena_final_results_are_not_retried(self):
         a = Account("a", p.ClientConfig(username="a"), ("arena", "pet_arena", "dungeon_main"))
-        results = {a.name: [TaskResult("arena", core.SKIPPED, "免费次数已用完"),
+        results = {a.key: [TaskResult("arena", core.SKIPPED, "免费次数已用完"),
                             TaskResult("pet_arena", core.BLOCKED, "没有可挑战目标"),
                             TaskResult("dungeon_main", core.PAUSED)]}
-        self.assertEqual(core.pending([a], results), {a.name: ["dungeon_main"]})
+        self.assertEqual(core.pending([a], results), {a.key: ["dungeon_main"]})
 
     def test_unfinished_interleaved_job_survives_settle_and_resumes(self):
         for tid in ("arena", "pet_arena", "tongtian_escort"):
@@ -57,7 +89,7 @@ class PendingTests(unittest.TestCase):
                 runner.settle()
                 self.assertTrue(runner.results[0].pending)
                 self.assertEqual(runner.results[0].progress, {"1": 2})
-                self.assertEqual(set(core.pending([a], {a.name: runner.results})[a.name]), set(a.tasks))
+                self.assertEqual(set(core.pending([a], {a.key: runner.results})[a.key]), set(a.tasks))
 
     def test_reported_arena_completion_replaces_placeholder_before_breakpoint(self):
         a = Account("a", p.ClientConfig(username="a"), ("arena", "pet_arena", "dungeon_main"))
@@ -66,9 +98,9 @@ class PendingTests(unittest.TestCase):
         runner.results = [TaskResult("arena", core.SKIPPED, pending=True),
                           TaskResult("dungeon_main", core.PAUSED)]
         for tid in ("arena", "pet_arena"):
-            runner.show(a.name, TaskResult(tid, core.SUBMITTED, "已挑战5/5次"), True)
+            runner.show(a, TaskResult(tid, core.SUBMITTED, "已挑战5/5次"), True)
         runner.settle()
-        self.assertEqual(core.pending([a], {a.name: runner.results}), {a.name: ["dungeon_main"]})
+        self.assertEqual(core.pending([a], {a.key: runner.results}), {a.key: ["dungeon_main"]})
 
     def test_saved_resume_round_does_not_execute_completed_arena_jobs(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -81,7 +113,7 @@ class PendingTests(unittest.TestCase):
             runner.results = [TaskResult(t, core.SUBMITTED) for t in ("arena", "pet_arena")]
             runner.results.append(TaskResult("dungeon_main", core.PAUSED))
             runner.settle()
-            store.add_resume(acc, 1, core.pending([a], {a.name: runner.results})[a.name])
+            store.add_resume(acc, 1, core.pending([a], {a.key: runner.results})[a.key])
             store.save()
             restored = Store(store.path)
             with mock.patch.object(restored, "to_account", return_value=a):
@@ -90,8 +122,8 @@ class PendingTests(unittest.TestCase):
 
     def test_completed_escort_is_not_requeued_either(self):
         a = Account("a", p.ClientConfig(username="a"), ("tongtian_escort", "dungeon_main"))
-        results = {a.name: [TaskResult("tongtian_escort", core.SUBMITTED), TaskResult("dungeon_main", core.PAUSED)]}
-        self.assertEqual(core.pending([a], results), {a.name: ["dungeon_main"]})
+        results = {a.key: [TaskResult("tongtian_escort", core.SUBMITTED), TaskResult("dungeon_main", core.PAUSED)]}
+        self.assertEqual(core.pending([a], results), {a.key: ["dungeon_main"]})
 
 
 if __name__ == "__main__":

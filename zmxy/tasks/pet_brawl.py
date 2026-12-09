@@ -6,16 +6,19 @@
   ``waitingRoomHandler.changePlayerStatus {roomId, status:4}``（准备好）；
 * 之后服务器按回合推 ``onPetPvpBtlChangeState``：``btlStage`` 0 = 摆阵（选择最低战力宠物），
   1 = 加载（每 2 秒发 ``petPvpRoomHandler.loadingEnd {roomId}`` 直到进战斗），2 = 战斗。
-  战斗是双方客户端各自本地演算再报 ``setBtlResult {roomId, btlResult, hps}``；**这里不演算，每一局按输上报**
-  （自己 0 血、对手满血；不能没打就报赢）。一方输 3 局或打满 5 局才结算。
-  **这是试验做法**：若对手赢了而我们报输这类结果被服务器当异常，就得改成真的演算战斗；
+  战斗是双方客户端各自本地演算再报 ``setBtlResult {roomId, btlResult, hps}``；**这里不演算**：我方上阵宠物战力
+  ≥ 对手 ``WIN_RATIO`` 倍就报赢（只看对手宝符：带了换汤不换药就按互换后的战力比；带了我菜你也菜不报赢）（对手客户端也会算出自己输），对手 ≥ 我方 WIN_RATIO 倍就报输，其余不上报、等服务器判（真机 12-01：一方不报服务器照样判胜负、不判平，但一局约 110 秒）。一方输 3 局或打满 5 局才结算。
+  （2026-12-01 前一律报输：对手宠物弱得多时它的客户端报输、我们也报输，这局判平，白打。）
 * ``onPetPVPFinish`` = 一场结束，里面有 ``addPetBtlM``（本场乱斗币）和刷新后的 ``everyDaySetting``，据此判断是否到上限。
 
 出战宠物、宝符可以事先在游戏里配好；没配时服务器随机。匹配超时最多重试 ``MATCH_RETRY_MAX`` 次（不算场次）；其他服务器拒绝、整场超时仍停止。排队中停下会先取消匹配。
 例外（真机 2026-10-09）：对手中途退出时，上报会被拒绝“战斗已完成”、没有结算推送、也不给乱斗币——这一场不算次数，重新开一局（一次执行最多补 ``REPLAY_MAX`` 局）。
 结算 ``winType`` 2 = 战斗异常（游戏里显示“战斗异常”；真机 11-17：第 1 局双方都报输判平、后来对方逃跑，乱斗币+0）同样处理：重读币数，没涨就重开。
-某一局双方都报输，服务器判这局平（``btlWin`` 里是 ``''``），一直如此。
+某一局双方都报输，服务器判这局平（``btlWin`` 里是 ``''``），一直如此；双方都报赢斗神大会证实会成战斗异常，所以报赢要差距够大。
+每场都打完、中途不逃跑（用户 2026-12-01 定）。匹配时看对手整队像送分的、会拖满时间（``gifter``），
+就在报“准备好”之前离开，下次发起匹配带上他（``blacklist``，服务器只认一个 UID）（真机 12-01：匹配结果后离开不禁赛、不记逃跑、对战记录里没有）。
 v4811 起斗神大会每场也给乱斗币（真机 +3），和灵宠乱斗共用 ``addPetPvpM`` 与每日上限，所以开打时币数可能不是 5 的倍数。
+被顶号打断（recheck）：匹配和对局不花东西，重跑开头重新读今日乱斗币，拿满就不再打。
 """
 
 from __future__ import annotations
@@ -43,7 +46,8 @@ PREPARE, STAGE, FINISH = "onPrepareCreateOnlineCopy", "onPetPvpBtlChangeState", 
 MATCH_RESULT, EXIT, ABNORMAL = "onPVPMatchResult", "onPetPvpBtlExit", "onCopyAbnormal"
 ROUTES = (PREPARE, STAGE, FINISH, MATCH_RESULT, EXIT, ABNORMAL)
 # 排查“对手中途逃跑”有没有信号：客户端监听、可能跟房间进出有关的推送，收到只整条写日志、不处理（2026-11-17 加）
-WATCH = ("onPlayerChangeStatus", "onPlayerLeaveWaitingRoom", "onPlayerJoinWaitingRoom", "onKickOutWaitingRoom", "onExitMap")
+JOIN = "onPlayerJoinWaitingRoom"  # 和匹配结果同时到：room.players 带双方全部出战宠物 btlPets（含战力），这时还没进房
+WATCH = ("onPlayerChangeStatus", "onPlayerLeaveWaitingRoom", JOIN, "onKickOutWaitingRoom", "onExitMap")
 PET_BRAWL_DUNGEONS = {2000101, 2000201}  # v4760 LevelConfigVO.isPetBrawl()
 KEY = "addPetPvpM"      # everyDaySetting：今日已得乱斗币
 MATCH_WAIT = 300.0      # 匹配最长等待（用户指定）
@@ -51,11 +55,19 @@ MATCH_RETRY_MAX = 2     # 每场匹配超时后最多重试次数（加上首次
 MATCH_TOTAL = 1200.0    # 一场（含 5 回合）最长时间
 LOAD_DELAY = 4.0        # 模拟加载耗时：收到推送后这么久才上报
 FIGHT_DELAY = 6.0       # 进入每一局后这么久上报结果（客户端打完还要等 2.6 秒）
-LOSE = 4                # setBtlResult.btlResult：5 赢 / 4 输 / 2 平
+WIN, LOSE = 5, 4
+WAIT = 0  # round_result：这局不上报，等服务器判（不是服务器的 btlResult）        # setBtlResult.btlResult：5 赢 / 4 输 / 2 平
+# 我方上阵宠物战力 ≥ 对手的这么多倍才报赢：差这么多，对手（真人客户端本地演算）也会算出自己输，两边一致；
+# 双方都报输这一局判平（真机一直如此），白白多打一局。差得不够多不上报（12-01 起，原来报输），避免双方都报赢（斗神大会证实会变成战斗异常）
+WIN_RATIO = 3.0
 ACK_GAP = 2.0           # loadingEnd 间隔（客户端 setInterval 2000）
 REPLAY_MAX = 3          # 对手中途退出、没给币的场不算次数，重新开一局；一次执行最多补这么多局
 KICK_RETRY_MAX = 2      # 对局中被服务器踢下线：重新登录接着打，一次执行最多这么多次
 KICK_WAIT = 30.0        # 被踢后等这么久再登录（立刻登录容易撞上服务器还在清理这一场）
+ESCAPE_MAX = 20         # 一次执行最多开局前离开这么多次（真机 12-01：报准备好之前离开不禁赛；这个只防死循环）
+LEAVE_WAIT = 3.0        # 开局前离开后等这么久重新登录（真机 12-01：3 秒重登 1.5 秒、马上能匹配）
+GIFT_PETS = 3           # 出战宠物里至少这么多只弱宠（< DEFAULT_PET / WIN_RATIO）才算送分的；我们和对手都是才躲
+DEFAULT_PET = 1258083   # 系统默认宠物的战力（没自己配的格子就是它，用户确认）
 
 
 class MatchTimeout(dungeon.Stop):
@@ -64,6 +76,30 @@ class MatchTimeout(dungeon.Stop):
     def __init__(self, message: str, *, server_timeout: bool = False) -> None:
         super().__init__(message)
         self.server_timeout = server_timeout
+
+
+class Escape(dungeon.Stop):
+    """主动逃跑：断线、重新登录、接着匹配（_Day.escape）。uid：逃开的对手。"""
+
+    def __init__(self, message: str, uid: str = "") -> None:
+        super().__init__(message)
+        self.uid = uid
+
+
+def open_panel(ctx: TaskContext) -> dict:
+    """像客户端点开灵宠乱斗界面：getPetPVPInfo（服务器据此初始化；用户观察到客户端要点开灵宠乱斗，逃跑的 5 分钟冷却才开始算）。
+    返回响应里的 pet；顺带把赛季里的逃跑字段写进日志（escape / escapeMax / escapeTime，查冷却从哪一刻算起）。失败抛 AllianceError。"""
+    got = ctx.request(R_INFO, {})
+    season = state.find(got, "petPvpSeason", depth=4)
+    if isinstance(season, dict):
+        fields = {k: v for k, v in season.items() if "escape" in k.lower() or k in ("total", "win", "failMax")}
+        log = season.get("log")
+        if isinstance(log, list):  # 对战记录（时间 胜负 对手名 … reportId 回放码）：看离开的那场有没有留下
+            fields["log"] = f"{len(log)} 条，最后 {log[-3:]}"
+        if fields:
+            ctx.log(f"灵宠乱斗：赛季记录 {fields}")
+    pet = state.find(got, "pet", depth=3)
+    return pet if isinstance(pet, dict) else {}
 
 
 class Fled(Exception):
@@ -91,9 +127,10 @@ def open_now(now: int | None) -> bool | None:
 
 def cancel(ctx: TaskContext) -> None:
     try:
-        ctx.request(R_CANCEL, {})
-    except (p.AllianceError, UncertainOutcome):
-        pass  # 取消失败不追究
+        reply = ctx.request(R_CANCEL, {})
+        ctx.log(f"灵宠乱斗：取消匹配，响应 {str(reply)[:120]}")
+    except (p.AllianceError, UncertainOutcome) as exc:
+        ctx.log(f"灵宠乱斗：取消匹配失败（{exc}），不追究")
 
 
 def watchdog(ctx: TaskContext, ident: int, beat: list[float], done: threading.Event) -> None:
@@ -158,11 +195,90 @@ def choose_pet(players, uid: str) -> tuple[int | None, str]:
     return pick, f"换上战力最低的宠物 {pick}（战力 {low}，可选 {sorted(power.values())}）"
 
 
-def loss_hps(players, uid: str) -> list[float]:
-    """剩余血量比例，顺序同推送里的 players（客户端 fightEnd 的 hps 就是这个顺序）：自己 0，对手 1。认不出返回空。"""
+def _gift_team(player) -> tuple[list[float], list[float]] | None:
+    """看一方是不是在送分：（自配的宠物战力，其中的弱宠）；是送分的才返回，否则 None。
+    出战 10 只 = 玩家自配的（0～5 只）+ 系统补的默认宠物（战力 DEFAULT_PET）；弱宠 = 不到默认宠物的 1/WIN_RATIO。
+    至少 GIFT_PETS 只弱宠才算送分（用户定：带一两只弱宠可能是配宝符博弈，不算）。"""
+    pets = player.get("btlPets") if isinstance(player, dict) and isinstance(player.get("btlPets"), list) else []
+    team = [v for v in (state.num(x.get("fightPower")) for x in pets if isinstance(x, dict)) if v is not None and v > 0]
+    own = [v for v in team if v != DEFAULT_PET]
+    weak = [v for v in own if v * WIN_RATIO <= DEFAULT_PET]
+    return (own, weak) if len(weak) >= GIFT_PETS else None
+
+
+def gifter(players, uid: str) -> str | None:
+    """开局前（匹配时 onPlayerJoinWaitingRoom 带双方全部出战宠物 btlPets 和战力）要不要躲开对手（用户 2026-12-01 定）：
+    我们和对手都是送分的（_gift_team）才躲——双方都摆弱宠、谁都够不上 3 倍差，每局拖满约 110 秒。
+    我们不是送分的就不管对手。是就返回说明，否则 None。"""
     rows = players if isinstance(players, list) else []
-    hps = [0.0 if _is_me(pl, uid) else 1.0 for pl in rows]
-    return hps if len(hps) == 2 and hps.count(0.0) == 1 else []
+    me = next((pl for pl in rows if _is_me(pl, uid)), None)
+    other = next((pl for pl in rows if isinstance(pl, dict) and not _is_me(pl, uid)), None)
+    if me is None or other is None:
+        return None
+    ours, theirs = _gift_team(me), _gift_team(other)
+    if ours is None or theirs is None:
+        return None
+    (own, low) = theirs
+    return (f"我方自配 {len(ours[0])} 只里 {len(ours[1])} 只弱宠、对手自配 {len(own)} 只里 {len(low)} 只弱宠（最高 {max(low):g}，不到默认宠物 {DEFAULT_PET} 的 1/{WIN_RATIO:g}），"
+            f"双方都在送分、每局会拖满时间")
+
+
+def _on_power(player) -> float | None:
+    """上阵宠物（btlPets[onBtl[0]]）的战力；读不到为 None。"""
+    pets, on = player.get("btlPets"), player.get("onBtl")
+    if not (isinstance(pets, list) and isinstance(on, list) and on and isinstance(on[0], int) and 0 <= on[0] < len(pets)):
+        return None
+    pet = pets[on[0]]
+    return state.num(pet.get("fightPower")) if isinstance(pet, dict) else None
+
+
+FULU_FIELDS = ("useFuLu", "petFuLu", "btlTianFu")  # 客户端开局按这三项给双方上宝符 / 天赋（PetBrawlManager.onPetPvpBtlChangeState）
+COPY, SWAP = 3, 4  # PetBattleFuLu.effect_type：我菜你也菜（敌方属性变成和自己一样）/ 换汤不换药（双方属性互换）
+
+
+def _fulus(player) -> list[tuple[int, str]] | None:
+    """这位玩家开局带的宝符 / 天赋：[(effect_type, 名字)]。推送里一个宝符字段都没有（认不出带了什么）为 None。"""
+    if not any(f in player for f in FULU_FIELDS):
+        return None
+    out = []
+    for field in FULU_FIELDS:
+        got = player.get(field)
+        for fid in got if isinstance(got, list) else [got]:
+            row = data.row("PetBattleFuLu", int(state.num(fid))) if state.num(fid) else None
+            if isinstance(row, dict):
+                out.append((state.num(row.get("effect_type")), str(row.get("name") or fid)))
+    return out
+
+
+def round_result(players, uid: str) -> tuple[int, list[float], str] | None:
+    """这一局报什么：（btlResult，剩余血量比例，说明）。认不出自己和对手返回 None。
+    血量顺序同推送里的 players（客户端 fightEnd 的 hps 就是这个顺序），输家 0、赢家 1。
+    只看对手的宝符（程序不用宝符，用户定）：带了换汤不换药 → 开局双方属性互换，按互换后的战力比；
+    带了我菜你也菜 → 双方属性一样，不报。我方战力 ≥ 对手 WIN_RATIO 倍报赢，对手 ≥ 我方 WIN_RATIO 倍报输，
+    其余（含读不到战力、宝符）WAIT：不上报，等服务器判（用户 2026-12-01 定）。"""
+    rows = players if isinstance(players, list) else []
+    mine = [_is_me(pl, uid) for pl in rows]
+    if len(rows) != 2 or mine.count(True) != 1:
+        return None
+    lose, win = [0.0 if m else 1.0 for m in mine], [1.0 if m else 0.0 for m in mine]
+    me, other = (rows[0], rows[1]) if mine[0] else (rows[1], rows[0])
+    ours, theirs = _on_power(me), _on_power(other)
+    if ours is None or theirs is None:
+        return WAIT, lose, f"读不到上阵宠物战力（我 {ours}，对手 {theirs}）"
+    fulu = _fulus(other)
+    if fulu is None:
+        return WAIT, lose, f"我方战力 {ours:g}，对手 {theirs:g}，推送里看不出对手带了什么宝符"
+    if any(e == COPY for e, _n in fulu):
+        return WAIT, lose, f"我方战力 {ours:g}，对手 {theirs:g}，对手带了我菜你也菜（双方属性一样）"
+    note = ""
+    if any(e == SWAP for e, _n in fulu):  # 开局双方属性互换：对手原来的强宠属性到了我们这边
+        ours, theirs = theirs, ours
+        note = "对手带了换汤不换药，互换后"
+    if theirs > 0 and ours >= theirs * WIN_RATIO:
+        return WIN, win, f"{note}我方战力 {ours:g} ≥ 对手 {theirs:g} 的 {WIN_RATIO:g} 倍，按赢"
+    if ours > 0 and theirs >= ours * WIN_RATIO:
+        return LOSE, lose, f"{note}对手战力 {theirs:g} ≥ 我方 {ours:g} 的 {WIN_RATIO:g} 倍，按输"
+    return WAIT, lose, f"{note}我方战力 {ours:g}，对手 {theirs:g}，差距不到 {WIN_RATIO:g} 倍"
 
 
 class _Match:
@@ -175,6 +291,7 @@ class _Match:
         self.ready_at = self.ack_at = self.report_at = None  # 到点要做的事：报准备好 / 报加载完成 / 报本局结果
         self.players, self.session = None, None
         self.stage, self.last_step = None, "匹配请求已响应，等待进房推送"
+        self.idle = bool(ctx.options.get("idle"))  # 实测用：挂机，只报准备好/加载完成，不摆阵、不报每局结果，看服务器怎么判
 
     def report(self, now: float) -> None:
         """到点的上报，一次最多做一件。服务器拒绝时抛 AllianceError，由 one_match 处理。"""
@@ -194,11 +311,20 @@ class _Match:
             ctx.log(f"灵宠乱斗：上报加载完成，响应 {str(reply)[:120]}")
         elif self.report_at is not None and now >= self.report_at:
             self.report_at = None
-            hps = loss_hps(self.players, self.uid)
-            if not hps:
+            if self.idle:
+                ctx.log(f"灵宠乱斗：第 {self.session or self.rounds} 局，挂机模式不上报结果，等服务器判")
+                self.last_step = f"第{self.session or self.rounds}局挂机未上报，等待推送"
+                return
+            decided = round_result(self.players, self.uid)
+            if decided is None:
                 raise dungeon.Stop("战斗推送里认不出自己和对手，未上报本局结果")
-            body = {"roomId": room, "btlResult": LOSE, "hps": hps}
-            ctx.log(f"灵宠乱斗：第 {self.session or self.rounds} 局，按输上报 {body}")
+            result, hps, why = decided
+            if result == WAIT:  # 用户 2026-12-01：差距大才报赢 / 报输；其他不报，等服务器判（真机：一方不报不会判平，约 110 秒一局）
+                ctx.log(f"灵宠乱斗：第 {self.session or self.rounds} 局，{why}，不上报，等服务器判")
+                self.last_step = f"第{self.session or self.rounds}局未上报，等待推送"
+                return
+            body = {"roomId": room, "btlResult": result, "hps": hps}
+            ctx.log(f"灵宠乱斗：第 {self.session or self.rounds} 局，{why}，上报 {body}")
             self.last_step = f"第{self.session or self.rounds}局结果请求待响应"
             reply = ctx.request(R_RESULT, body)
             self.last_step = f"第{self.session or self.rounds}局结果已响应（code={reply.get('code')}），等待推送"
@@ -210,6 +336,17 @@ class _Match:
             if not self.matched and "匹配超时" in str(b.get("error", "")):
                 raise MatchTimeout(f"匹配失败：{b['error']}", server_timeout=True)
             raise dungeon.Stop(f"匹配失败：{b.get('error', '服务器拒绝')}")
+        if route == JOIN and not self.matched:  # 和匹配结果同时到，带双方全部出战宠物；还没进房
+            room = b.get("room") if isinstance(b.get("room"), dict) else {}
+            players = room.get("players") if isinstance(room.get("players"), list) else []
+            why = gifter(players, self.uid)
+            other = next((pl for pl in players if isinstance(pl, dict) and not _is_me(pl, self.uid)), None)
+            if why and other is not None:
+                uid = str(other.get("uid") or other.get("playerId") or "")
+                raise Escape(f"匹配到 {other.get('name') or ''}（UID {uid}）：{why}，开局前离开", uid)
+            return None
+        if route == MATCH_RESULT:  # 匹配成功（对手 UID 在 targetUid；整队在同时到的 JOIN 推送里，上面已经看过）
+            return None
         if route == PREPARE:
             dungeon_id = state.num(state.find(b, "dungeonId", depth=3))
             if dungeon_id not in PET_BRAWL_DUNGEONS:
@@ -258,7 +395,7 @@ class _Match:
         return f"打了 {self.rounds} 回合，乱斗币+{add if add is not None else '?'}", total
 
     def _on_stage(self, b: dict, now: float) -> None:
-        """阶段推送：0 摆阵（选战力最低的宠物）/ 1 加载（开始定时报加载完成）/ 2 进入战斗（定时按输上报）。"""
+        """阶段推送：0 摆阵（选战力最低的宠物）/ 1 加载（开始定时报加载完成）/ 2 进入战斗（定时上报本局结果）。"""
         ctx = self.ctx
         self.matched = True
         stage = state.num(b.get("btlStage"))
@@ -268,7 +405,7 @@ class _Match:
         self.ack_at = now + LOAD_DELAY if stage == 1 else None
         ctx.log(f"灵宠乱斗：阶段 {stage}，第 {self.session} 局，{seats(self.players, self.uid)}，倒计时 {b.get('time')}，已赢 {b.get('btlWin')}")
         ctx.log(f"灵宠乱斗：阶段推送其他字段 {({k: v for k, v in b.items() if k != 'players'})}；座位字段 {player_flags(self.players, self.uid)}")
-        if stage == 0:  # 送分玩法：每局摆阵都选战力最低的宠物
+        if stage == 0 and not self.idle:  # 送分玩法：每局摆阵都选战力最低的宠物
             pick, why_pick = choose_pet(self.players, self.uid)
             ctx.log(f"灵宠乱斗：第 {self.session or self.rounds + 1} 局摆阵：{why_pick}")
             if pick is not None:
@@ -317,6 +454,13 @@ class _Match:
             route, body = got
             b = online.inner(body)
             self.last_push = now
+            if route == JOIN:  # 匹配时双方全部出战宠物：看对手是不是送分的（on_push）；整条太长，只记各自战力
+                rows = (b.get("room") or {}).get("players") if isinstance(b.get("room"), dict) else None
+                ctx.log(f"灵宠乱斗：收到 {route}（开始后 {now - start:.0f} 秒）出战宠物战力 " + "；".join(
+                    f"{'我' if _is_me(pl, self.uid) else pl.get('uid')} {[x.get('fightPower') for x in pl.get('btlPets') or [] if isinstance(x, dict)]}"
+                    for pl in rows or [] if isinstance(pl, dict)))
+                self.on_push(route, b, now)
+                continue
             if route in WATCH:  # 只记录
                 ctx.log(f"灵宠乱斗：收到 {route}（开始后 {now - start:.0f} 秒，第 {self.session or 0} 局，阶段 {self.stage}）{b}")
                 continue
@@ -327,9 +471,10 @@ class _Match:
                 return result
 
 
-def one_match(ctx: TaskContext, uid: str) -> tuple[str, int | None]:
-    """打一场（挂机：每一局都按输上报，输满 3 局服务器就结算）。返回（说明，今日已得乱斗币；响应里没有为 None）。"""
-    reply = match_start.start(ctx, R_START, {})  # 逃跑禁赛抛 Banned：交给执行器过几分钟再重跑
+def one_match(ctx: TaskContext, uid: str, blacklist: str = "") -> tuple[str, int | None]:
+    """打一场（挂机：远强于对手报赢、否则不报等服务器判，一方输满 3 局服务器就结算）。返回（说明，今日已得乱斗币；响应里没有为 None）。"""
+    body = {"blacklist": blacklist} if blacklist else {}  # 斗神客户端带上一个对手（PvpMatchProxy.blacklist）；乱斗真机 12-01 带了服务器照收、不报错，避不避开没法确认
+    reply = match_start.start(ctx, R_START, body)  # 逃跑禁赛抛 Banned：交给执行器过几分钟再重跑
     ctx.log(f"灵宠乱斗：已发起匹配，响应 {str(reply)[:160]}，等待服务器推送…")
     start = time.monotonic()
     beat, done = [start], threading.Event()
@@ -372,14 +517,30 @@ class _Day:
         self.replays = 0  # 对手中途退出、没给币而重开的局数
         self.match_retries = 0  # 当前这一场的匹配超时重试次数，匹配成功后重置
         self.kicks = 0  # 被服务器踢下线后重新登录的次数
+        self.escapes = 0  # 主动逃跑的场数
+        self.fled_uid = ""  # 上一个开局前离开的送分号：发起匹配带上它（blacklist），免得马上又配到
 
     def rejoin(self, why: str) -> bool:
-        """对局中被踢下线（真机 10-30、11-08 都在后面一场第 2 局摆阵后，原因见 LESSONS.md）：这一场作废，
+        """对局中被踢下线（真机 10-30、11-08 都在后面一场第 2 局摆阵后，原因见 `git show e29b500:docs/LESSONS.md`）：这一场作废，
         等 KICK_WAIT 秒重新登录，按新的进角信息重读乱斗币，接着匹配。服务器多半记一次逃跑，攒到 3 次的禁赛由 match_start 处理。"""
-        ctx = self.ctx
         self.kicks += 1
-        ctx.log(f"灵宠乱斗：{why}；这一场作废，{KICK_WAIT:.0f} 秒后重新登录接着打（第 {self.kicks}/{KICK_RETRY_MAX} 次）")
-        if not ctx._rest(KICK_WAIT) or ctx.stopped:  # 连接已断，不能用 ctx.sleep（它看到断线就立刻返回）：干等
+        self.ctx.log(f"灵宠乱斗：{why}；这一场作废，{KICK_WAIT:.0f} 秒后重新登录接着打（第 {self.kicks}/{KICK_RETRY_MAX} 次）")
+        return self._back(why)
+
+    def escape(self, why: str) -> bool:
+        """开局前（报准备好之前）离开：断开连接，等 LEAVE_WAIT 秒重新登录，接着匹配。真机 12-01：不禁赛、不记逃跑、对战记录里没有。
+        万一被禁赛，match_start 抛 Banned，执行器过会儿再跑。"""
+        if self.escapes >= ESCAPE_MAX:
+            return self.stop(f"{why}；这次已经离开 {self.escapes} 次，不再离开，停下")
+        self.escapes += 1
+        self.ctx.session.drop()
+        self.ctx.log(f"灵宠乱斗：{why}；已断线，{LEAVE_WAIT:.0f} 秒后重新登录接着匹配（这次第 {self.escapes}/{ESCAPE_MAX} 次离开）")
+        return self._back(why, LEAVE_WAIT)
+
+    def _back(self, why: str, wait: float | None = None) -> bool:
+        """连接已断：等 KICK_WAIT 秒重新登录，按新的进角信息重读乱斗币。"""
+        ctx = self.ctx
+        if not ctx._rest(KICK_WAIT if wait is None else wait) or ctx.stopped:  # 连接已断，不能用 ctx.sleep（它看到断线就立刻返回）：干等
             return self.stop("已被用户停止", incomplete=False)
         if ctx.stopped:
             return self.stop("已被用户停止", incomplete=False)
@@ -393,6 +554,10 @@ class _Day:
         self.got = total
         self.coins[0] = total
         ctx.log(f"灵宠乱斗：已重新登录，今日乱斗币 {total}/{self.cap}")
+        try:  # 重新点开灵宠乱斗再匹配（逃跑冷却可能要点开才开始算）
+            open_panel(ctx)
+        except p.AllianceError as exc:
+            ctx.log(f"灵宠乱斗：重新登录后打开灵宠乱斗失败（{exc}），照样去匹配")
         return True
 
     def stop(self, why: str, incomplete: bool = True) -> bool:
@@ -406,7 +571,7 @@ class _Day:
             return self.stop("已被用户停止" if ctx.stopped else "已按要求打完这一场后停止", incomplete=False)
         fled = None
         try:
-            note, total = one_match(ctx, self.uid)
+            note, total = one_match(ctx, self.uid, self.fled_uid)
         except MatchTimeout as exc:
             if ctx.stopped or ctx.winding:
                 return True  # 回到开头处理停止，不再发起匹配
@@ -417,6 +582,11 @@ class _Day:
             return True
         except Fled as exc:
             fled, note, total = exc, exc.args[1], None
+        except Escape as exc:
+            if ctx.stopped or ctx.winding:  # 要停了：不再登录回来，任务结束时连接自然断开（同样算逃跑）
+                return self.stop(f"{exc}；" + ("已被用户停止" if ctx.stopped else "已按要求停止"), incomplete=False)
+            self.fled_uid = exc.uid or self.fled_uid
+            return self.escape(str(exc))
         except dungeon.Stop as stop:
             if is_kicked(str(stop)) and self.kicks < KICK_RETRY_MAX and not (ctx.stopped or ctx.winding):
                 return self.rejoin(str(stop))
@@ -449,8 +619,12 @@ class _Day:
 def _gate(ctx: TaskContext) -> tuple[int, int, int] | TaskResult:
     """开打前必须读准的状态：(上限, 今日已得, uid)；读不到或不用打返回 TaskResult。"""
     cap = cap_of()
-    got = state.used(ctx.info, KEY)
-    uid = state.num(ctx.info.get("uid"))
+    try:  # 同一次登录前面的任务（如斗神大会）可能已把乱斗币拿满：开打前重读最新数据，不用登录快照
+        info = ctx.refresh() if ctx.session.live else ctx.info
+    except p.AllianceError as exc:
+        return TaskResult(ID, BLOCKED, f"读取最新乱斗币失败：{exc}，未匹配")
+    got = state.used(info, KEY)
+    uid = state.num(info.get("uid"))
     if uid is None or uid <= 0:
         return TaskResult(ID, BLOCKED, "进角响应缺少角色 uid，未匹配")
     if cap is None:
@@ -467,7 +641,7 @@ def _gate(ctx: TaskContext) -> tuple[int, int, int] | TaskResult:
     return cap, got, uid
 
 
-@task(ID, "灵宠乱斗", reads={R_INFO}, writes={R_START, R_CANCEL, R_READY, R_LOADED, R_RESULT, R_SET_PET}, group="周常", long_running=True,
+@task(ID, "灵宠乱斗", keys={"idle"}, reads={R_INFO}, writes={R_START, R_CANCEL, R_READY, R_LOADED, R_RESULT, R_SET_PET}, group="周常", long_running=True, recheck=True,
       force_warning="正在进行的这一场不会结算，服务器可能把它当成中途退出。")
 def run(ctx: TaskContext) -> TaskResult:
     gate = _gate(ctx)
@@ -477,7 +651,7 @@ def run(ctx: TaskContext) -> TaskResult:
     coins = [got]  # 每条日志前面都带上今日乱斗币，打完一场就更新
     ctx = replace(ctx, log=lambda message, log=ctx.log: log(f"乱斗币 {coins[0]}/{cap}｜{message}"))
     try:  # 先像客户端打开界面那样取一次信息（上阵宠物没选时服务器随机，不拦）
-        pet = state.find(ctx.request(R_INFO, {}), "pet", depth=3) or {}
+        pet = open_panel(ctx)
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"读取灵宠乱斗信息失败：{exc}，未匹配")
     team = pet.get("btlPet") if isinstance(pet, dict) else None

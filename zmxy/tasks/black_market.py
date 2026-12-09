@@ -1,4 +1,7 @@
-"""黑市商店：只买货架第一件灵魂标价的商品，并用 VIP 免费刷新次数逐次刷新再买。"""
+"""黑市商店：只买货架第一件灵魂标价的商品，并用 VIP 免费刷新次数逐次刷新再买。
+
+被顶号打断（recheck）：继续时重新读货架和今日已用的免费刷新次数——被打断的那笔买成了，货架上这件就是“已售出”，不再买；
+被打断的那次刷新算了，剩余免费刷新次数就少一次。只用免费刷新（付费刷新不登记），不会多花。"""
 
 from __future__ import annotations
 
@@ -43,7 +46,7 @@ def free_refreshes(info, resp, activity: bool) -> int | None:
 
 @task(ID, "黑市商店", reads={ROUTE_GET, ROUTE_GET_ACTIVITY},
       writes={ROUTE_BUY, ROUTE_BUY_ACTIVITY, ROUTE_REFRESH, ROUTE_REFRESH_ACTIVITY},
-      spends={ROUTE_BUY, ROUTE_BUY_ACTIVITY, ROUTE_REFRESH, ROUTE_REFRESH_ACTIVITY})
+      spends={ROUTE_BUY, ROUTE_BUY_ACTIVITY, ROUTE_REFRESH, ROUTE_REFRESH_ACTIVITY}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已停止，未购买黑市商品")

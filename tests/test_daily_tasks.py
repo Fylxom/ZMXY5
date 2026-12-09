@@ -1,11 +1,12 @@
 """日常类任务（灵宠采集、幻兽试炼、神秘商店、黑市、聚灵池、善法堂、妖王帖、许愿池、幻兽喂养、联盟仓库）。全部离线。"""
 
+import threading
 import unittest
 from unittest import mock
 
-from zmxy import core, login, protocol as p
+from zmxy import core, protocol as p
 from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
-from tests.support import FakeConn, day, run_daily as run
+from tests.support import FakeConn, day, new_session, run_daily as run
 
 
 class PetCollectionTests(unittest.TestCase):
@@ -52,8 +53,7 @@ class PetCollectionTests(unittest.TestCase):
     def test_missing_data_or_time_blocks(self):
         self.assertEqual(run("pet_collection", FakeConn(), {}).status, "blocked")
         s_conn = FakeConn()
-        s = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info, s._link = s_conn, {"collectData": {"0": self.slot(0, 1)}}, login.Link(s_conn, s.config, [], {})
+        s = new_session(s_conn, {"collectData": {"0": self.slot(0, 1)}}, records=[])
         s.bind(load_tasks()["pet_collection"])
         self.assertEqual(load_tasks()["pet_collection"].run(TaskContext(s)).status, "blocked")
         self.assertEqual(s_conn.sent, [])
@@ -195,6 +195,32 @@ class MysteryShopTests(unittest.TestCase):
         r = run("mystery_shop", conn, {"vip": {"level": 0}, "spirit": 10 ** 7})  # VIP0 共 5 次，已用 4
         self.assertEqual(r.status, "submitted")
         self.assertEqual(conn.bodies("scene.shopHandler.buyMysteryShop"), [{"stallNum": 5}])
+
+    def test_stop_after_partial_buys_is_blocked_and_says_what_was_done(self):
+        """中途停止（CLAUDE.md 规则 3）：买了一部分 = 受阻并写明买了几次；一次没买 = 跳过。"""
+        shelf = {"mysteryShop": {"stall": {"5": 105001}, "count": 3}}
+        stop = threading.Event()
+
+        def buy(body):
+            stop.set()  # 第一次买完用户点了停止
+            return {"spirit": 10 ** 7, "mysteryShop": {"stall": {"5": 105001}, "count": 4}}
+
+        conn = FakeConn({"scene.shopHandler.getMysteryShop": shelf, "scene.shopHandler.buyMysteryShop": buy})
+        s = new_session(conn, {"vip": {"level": 0}, "spirit": 10 ** 7}, now=1_000_000, records=[])
+        s.bind(load_tasks()["mystery_shop"])
+        r = load_tasks()["mystery_shop"].run(TaskContext(s, {}, stop=stop))
+        self.assertEqual((r.status, len(conn.bodies("scene.shopHandler.buyMysteryShop"))), ("blocked", 1))
+        self.assertIn("购买 1 次", r.detail)
+        self.assertIn("用户停止", r.detail)
+
+    def test_kicked_mid_buy_resumes_by_server_count(self):
+        """被顶号（recheck）：继续时按服务器的 count 重算——被打断那一笔算了就少买一次，没算就补上，不会多买。"""
+        self.assertTrue(load_tasks()["mystery_shop"].recheck)
+        for count, buys in ((4, 1), (5, 0)):  # VIP0 共 5 次
+            conn = FakeConn({"scene.shopHandler.getMysteryShop": {"mysteryShop": {"stall": {"5": 105001}, "count": count}},
+                             "scene.shopHandler.buyMysteryShop": {"spirit": 10 ** 7, "mysteryShop": {"stall": {"5": 105001}, "count": 5}}})
+            run("mystery_shop", conn, {"vip": {"level": 0}, "spirit": 10 ** 7})
+            self.assertEqual(len(conn.bodies("scene.shopHandler.buyMysteryShop")), buys)
 
     def test_unknown_count_blocks(self):
         conn = FakeConn({"scene.shopHandler.getMysteryShop": {"mysteryShop": {"stall": {"5": 105001}}}})
@@ -398,28 +424,29 @@ class AccountWideTests(unittest.TestCase):
 
     def test_other_save_of_same_login_skips_account_wide_tasks(self):
         ran = []
-        acc = lambda name, user, tasks: core.Account(name, p.ClientConfig(uid=1, username=user), tasks)
+        acc = lambda name, user, tasks: core.Account(name, p.ClientConfig(uid=1, username=user, record_index=int(name[1:] or 1) - 1), tasks)
+        a2 = acc("a2", "u", ("alliance", "pet_elf"))
         with mock.patch("zmxy.runner.run_account", side_effect=lambda a, **k: ran.append((a.name, a.tasks)) or []):
-            out = core.run_batch([acc("a1", "u", ("alliance", "pet_elf")), acc("a2", "u", ("alliance", "pet_elf")),
-                                  acc("b", "v", ("alliance",))])
+            out = core.run_batch([acc("a1", "u", ("alliance", "pet_elf")), a2, acc("b", "v", ("alliance",))])
         self.assertEqual([x for x in ran if x[0] != "b"], [("a1", ("alliance", "pet_elf")), ("a2", ("pet_elf",))])
         self.assertIn(("b", ("alliance",)), ran)
-        self.assertEqual([r.status for r in out["a2"]], ["skipped"])
+        self.assertEqual([r.status for r in out[a2.key]], ["skipped"])  # 结果按执行项的 key
 
     def test_different_logins_run_in_parallel_same_login_in_order(self):
         import threading
         barrier = threading.Barrier(2, timeout=5)  # 两个不同账号必须同时在跑才能通过
         order = []
-        acc = lambda name, user: core.Account(name, p.ClientConfig(uid=1, username=user), ("pet_elf",))
+        acc = lambda name, user: core.Account(name, p.ClientConfig(uid=1, username=user, record_index=int(name[1:]) - 1), ("pet_elf",))
+        accounts = [acc("a1", "u"), acc("a2", "u"), acc("b1", "v")]
         def fake(a, **k):
             if a.name in ("a1", "b1"):
                 barrier.wait()
             order.append(a.name)
             return []
         with mock.patch("zmxy.runner.run_account", side_effect=fake):
-            out = core.run_batch([acc("a1", "u"), acc("a2", "u"), acc("b1", "v")])
+            out = core.run_batch(accounts)
         self.assertLess(order.index("a1"), order.index("a2"))
-        self.assertEqual(list(out), ["a1", "a2", "b1"])
+        self.assertEqual(list(out), [a.key for a in accounts])
 
     def test_pause_only_stops_same_login(self):
         acc = lambda name, user: core.Account(name, p.ClientConfig(uid=1, username=user), ("pet_elf",))

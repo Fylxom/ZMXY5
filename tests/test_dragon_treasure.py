@@ -84,6 +84,24 @@ class DragonTreasureTests(unittest.TestCase):
         self.assertEqual(r.status, "submitted", r.detail)
         self.assertIn("寻宝走15个格子", r.detail)
 
+    def test_claim_reply_in_real_format_skips_the_next_read(self):
+        """领取回复带任务新状态和 give（真机格式）：下一轮直接用本地的骰子数和任务状态，不读状态。"""
+        reads = []
+        w = World(quests={DAILY: 2})
+        w.info = lambda: reads.append(1) or {
+            "bag": {"item": {str(DICE): {"id": DICE, "count": w.dice}} if w.dice else {}},
+            "quest": {str(q): {"id": q, "status": s} for q, s in w.quests.items()}}
+
+        def on_commit(w, qid):
+            w.dice += 2
+            return {"give": [{"type": "item", "subType": str(DICE), "count": 2}],
+                    "quest": {"id": qid, "status": 3}, "newQuest": []}
+        w.on_commit = on_commit
+        r = w.go()
+        self.assertEqual(w.conn.routes(), ["commitQuest", "goNext", "goNext"])
+        self.assertEqual(r.status, "submitted", r.detail)
+        self.assertEqual(len(reads), 2)  # 开头一次 + 掷完一次；领完任务那一轮不读
+
     def test_leaves_the_claim_before_hunting_to_limited_quest_when_it_is_selected(self):
         # 限时任务排在前面、已经领过；这里万一还有可领的也不在寻宝前领，寻宝后才领
         w = World(quests={DAILY: 2})

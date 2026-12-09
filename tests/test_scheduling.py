@@ -5,17 +5,21 @@ import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from xml.etree import ElementTree as ET
 
+from tests.support import close_window
 from zmxy import core, entry, scheduling, store, timeplan, timerlog
 
 try:
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
     from zmxy import gui
     from zmxy.dialogs import ChoiceDialog
@@ -137,7 +141,7 @@ class BackgroundTests(unittest.TestCase):
             self.win = gui.App(background=True)
         self.win._timer.stop()
         self.win._net_ok_until = float("inf")  # 网络当作已通；等联网的测试自己改回来
-        self.addCleanup(self.win.close)
+        self.addCleanup(close_window, self.win)
         self.addCleanup(lambda: self.app.setQuitOnLastWindowClosed(True))
 
     def drain(self):
@@ -152,14 +156,33 @@ class BackgroundTests(unittest.TestCase):
                 getattr(self.win, f"_on_{kind}")(data)
         self.fail("后台线程未按时结束")
 
+    def test_one_stop_also_holds_queued_timers_until_resume(self):
+        """同一时刻到点好几个定时：点一次停止，同账号排着队的也先放着，不再一个个点（用户 2026-12-08）；点“继续”接回队列。"""
+        acc = self.store.accounts[0]
+        job = SimpleNamespace(users=frozenset({"u"}), stop=threading.Event(), timed=frozenset())
+        self.win.jobs.append(job)
+        self.win.timer_queue = [(acc, 2, "pvp_match"), (acc, 3, "pvp_match")]
+        with mock.patch.object(self.win, "_user", return_value="u"):
+            self.win._stop_or_resume()
+            self.assertTrue(job.stop.is_set())
+            self.assertEqual(self.win.timer_queue, [])
+            self.assertEqual(len(self.store.data[self.win.HELD]), 2)
+            self.win.jobs.remove(job)
+            self.assertTrue(self.win._has_held())
+            with mock.patch.object(self.win, "_run_timed", return_value=False):
+                self.win._stop_or_resume()  # 空闲时这个按钮是“继续”
+        self.assertIn((acc, 2, "pvp_match"), self.win.timer_queue)
+        self.assertIn((acc, 3, "pvp_match"), self.win.timer_queue)
+        self.assertNotIn(self.win.HELD, self.store.data)
+
     def test_background_round_uses_saved_slot_and_options_logs_and_never_shows_window(self):
         accounts = []
 
         def execute(items, *, emit, stop):
             accounts.extend(items)
-            emit(items[0].name, core.TaskResult("pvp_match", core.PROGRESS, "正在执行"))
-            emit(items[0].name, core.TaskResult("pvp_match", core.SUBMITTED, "离线完成"))
-            return {items[0].name: [core.TaskResult("pvp_match", core.SUBMITTED)]}
+            emit(items[0], core.TaskResult("pvp_match", core.PROGRESS, "正在执行"))
+            emit(items[0], core.TaskResult("pvp_match", core.SUBMITTED, "离线完成"))
+            return {items[0].key: [core.TaskResult("pvp_match", core.SUBMITTED)]}
 
         with mock.patch.object(core, "run_batch", side_effect=execute):
             self.win._tick_timers()
@@ -187,6 +210,47 @@ class BackgroundTests(unittest.TestCase):
             self.win._on_limited({"at": 2, "ended": []})  # 重新开放：移回上面，开关不开
         self.assertNotIn("cloud_ladder", self.win._ended_ids())
         self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf"])
+
+    def test_reopen_switch_on_turns_back_only_switches_closed_by_ending(self):
+        acc = self.store.accounts[0]
+        self.store.save_cfg(acc, 2)["tasks"] = ["pet_elf", "cloud_ladder"]
+        self.store.save_cfg(acc, 3)["tasks"] = ["pet_elf"]  # 用户自己没开
+        self.store.data["limited"] = {"at": 0, "ended": []}
+        self.store.data[self.store.REOPEN_ON] = True
+        with mock.patch.object(self.win, "_build_limited"), mock.patch.object(self.win, "on_select"):
+            self.win._on_limited({"at": 1, "ended": ["cloud_ladder"]})
+            self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf"])
+            self.win._on_limited({"at": 2, "ended": []})  # 重新开放：开关开着 → 打开回来
+        self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf", "cloud_ladder"])
+        self.assertEqual(self.store.save_view(acc, 3)["tasks"], ["pet_elf"])
+
+    def test_manually_reopened_switch_is_not_auto_reopened_later(self):
+        tid = "double11_dog"
+        self.store.data[self.store.REOPEN_ON] = True
+        self.win.current = 0
+        self.win.acc_slots[self.win._acc_key(self.store.accounts[0])] = 2
+        self.win.on_select()
+        self.win.task_vars[tid].set(True)
+        self.win.save_tasks()
+        self.win._on_limited({"at": 1, "ended": [tid]})
+        self.win.task_vars[tid].set(True)  # 用户手动打开又关掉：归用户管
+        self.win.save_tasks()
+        self.win.task_vars[tid].set(False)
+        self.win.save_tasks()
+        self.win._on_limited({"at": 2, "ended": [tid]})
+        self.win._on_limited({"at": 3, "ended": []})
+        self.assertFalse(self.win.task_vars[tid].get())
+
+    def test_save_end_reset_reopens_that_save_when_switch_on(self):
+        acc = self.store.accounts[0]
+        key = chapter_role.END
+        task_id = rules.SAVE_END[key]
+        self.store.data[self.store.REOPEN_ON] = True
+        self.store.save_cfg(acc, 2).update(tasks=[task_id], profile={})
+        self.win._on_save_end((acc, 2, {key: True}))
+        self.assertEqual(self.store.save_view(acc, 2)["tasks"], [])
+        self.win._on_save_end((acc, 2, {key: False}))
+        self.assertEqual(self.store.save_view(acc, 2)["tasks"], [task_id])
 
     def test_first_login_after_table_update_recognizes_once(self):
         from zmxy import data, runner
@@ -325,9 +389,9 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.store.save_view(self.store.accounts[0], self.win.slot)["weekly"], ["ten_jue"])
         for tid, field in self.win.count_vars.items():
             field.set("3" if tid in ("ten_jue", "star_maze") else "0")
-        with mock.patch.object(self.win, "start") as start:
+        with mock.patch.object(self.win, "_begin") as begin:
             self.win._run_weekly_all()
-        self.assertEqual(start.call_args.kwargs["tasks"], ["ten_jue"])  # 星斗幻境有次数但没打开
+        self.assertEqual([a.tasks for a in begin.call_args.args[0]], [("ten_jue",)])  # 星斗幻境有次数但没打开
 
     def test_world_boss_growth_plan(self):
         """世界Boss定时开着“按养成周”：执行项选项里带 plan=growth、去掉次数框的次数；关着就照次数框。"""
@@ -374,17 +438,18 @@ class BackgroundTests(unittest.TestCase):
     def test_network_failure_schedules_retry(self):
         from zmxy import globalcfg
         self._at(12, 0)  # 固定时间：23:55 以后跑，重试会跨天、按规则不约
-        with mock.patch.object(self.win, "_launch"):
+        with mock.patch.object(self.win, "_launch") as launch:
             self.win._tick_timers()
-        [name] = self.win.timed_items
-        self.win.timed_names.add(name)
+        [item] = launch.call_args.args[0]
+        self.assertEqual(list(self.win.timed_items), [item.key])
+        self.win.timed_names.add(item.key)
         result = core.TaskResult("login", core.ERROR, "登录/进入角色失败：连接游戏服务器失败（网络）：timed out")
-        self.win._on_result((name, result))
+        self.win._on_result((item, result))
         retry = globalcfg.section(self.store, "pvp_match")["retry"]
         self.assertEqual(retry[globalcfg.retry_key("u", 2)]["n"], 1)
         self.assertIn("第 1 次重试", self.log.read_text(encoding="utf-8"))
         wrong = core.TaskResult("login", core.ERROR, "登录/进入角色失败：账号或密码有误：密码错误")
-        self.win._on_result((name, wrong))
+        self.win._on_result((item, wrong))
         self.assertEqual(retry[globalcfg.retry_key("u", 2)]["n"], 1)  # 密码错不重试
 
     def test_world_boss_is_weekly_task_with_auto_count(self):
@@ -444,18 +509,55 @@ class BackgroundTests(unittest.TestCase):
         acc = self.store.accounts[0]
         cfg = self.store.wide_cfg("u", "world_boss", self.win.wide["world_boss"])
         cfg.update(record=2, options={"world_boss": {"levels": [960101], "skip_gold": True, "mode": "mid"}})
-        self.win._index_targets()
-        name = self.store.wide_name(self.store.label(acc), 2)
+        [item] = self.store.wide_accounts([acc], self.win.wide, self.win._cookie_saver, "world_boss")
 
-        self.win._on_result((name, core.TaskResult("world_boss", core.PROGRESS, "检查中")))
+        self.win._on_result((item, core.TaskResult("world_boss", core.PROGRESS, "检查中")))
         self.assertTrue(cfg["options"]["world_boss"]["skip_gold"])
-        self.win._on_result((name, core.TaskResult("world_boss", core.SUBMITTED, "完成")))
+        self.win._on_result((item, core.TaskResult("world_boss", core.SUBMITTED, "完成")))
 
         self.assertEqual(cfg["options"]["world_boss"], {
             "levels": [960101], "skip_gold": False, "mode": "mid",
         })
         persisted = store.Store(self.store.path)
         self.assertFalse(persisted.wide_options("u", ["world_boss"])["world_boss"]["skip_gold"])
+
+    def test_results_and_pause_find_save_by_login_even_if_label_changes(self):
+        """结果写回、断点按执行项的登录名 + 存档找：执行中改了备注名、备注名带“ · 账号级”都写对；日志显示名只去掉账号级那一段。"""
+        acc = self.store.accounts[0]
+        cfg = self.store.wide_cfg("u", "world_boss", self.win.wide["world_boss"])
+        cfg.update(record=3, options={"world_boss": {"levels": [960101], "skip_gold": True, "mode": "mid"}})
+        self.store.write_account(acc, {"name": "甲 · 账号级"})
+        [wide] = self.store.wide_accounts([acc], self.win.wide, self.win._cookie_saver, "world_boss")
+        plain = self.store.to_account(acc, None, 2)
+        self.assertEqual((wide.key, plain.key), (("u", 3, True), ("u", 2, False)))
+        self.assertEqual((rules.shown_name(wide), rules.shown_name(plain)), ("甲 · 账号级 · 存档 3", "甲 · 账号级 · 存档 2"))
+        self.store.write_account(acc, {"name": "改过的名字"})  # 执行中改备注名
+        with mock.patch.object(self.win.table, "put") as put:
+            self.win._on_result((wide, core.TaskResult("world_boss", core.SUBMITTED, "完成")))
+            self.win._on_result((plain, core.TaskResult("garden", core.SUBMITTED, "读到了", profile={"seen": 1})))
+        self.assertFalse(cfg["options"]["world_boss"]["skip_gold"])  # 账号级的一次性开关照样关上
+        self.assertEqual(self.store.save_view(acc, 2)["profile"]["seen"], 1)
+        self.assertEqual([c.args[0] for c in put.call_args_list], ["甲 · 账号级 · 存档 3", "甲 · 账号级 · 存档 2"])  # 显示的是开始时的名字
+        with mock.patch.object(events, "notice"):
+            self.win._on_paused(({plain.key: ["garden"]}, []))
+        self.assertEqual(self.store.save_view(acc, 2)["resume"], ["garden"])
+
+    def test_kicked_unsure_is_marked_and_asked_before_resume(self):
+        """被顶号时没等到结果的那一项：断点里标结果未知；点“继续”先问，选“跳过它们”就划掉它（连同进度），其余照常接着做。"""
+        acc = self.store.accounts[0]
+        plain = self.store.to_account(acc, None, 2)
+        with mock.patch.object(events, "notice"):
+            self.win._on_paused(({plain.key: ["garden", "dungeon_main"]}, [(plain.key, "garden")]))
+        self.store.add_progress(acc, 2, "garden", {"n": 1})
+        self.assertEqual(self.store.unsure_items(), [(acc, 2, "garden")])
+        for redo, left in ((False, ("dungeon_main",)), (True, ("garden", "dungeon_main"))):
+            with mock.patch("zmxy.mainwin.running.ask_confirm", return_value=redo) as ask,                     mock.patch.object(self.win, "_launch") as launch:
+                self.win.resume()
+            self.assertIn("存档 2", ask.call_args.args[2])
+            [account] = launch.call_args.args[0]
+            self.assertEqual(account.tasks, left)
+            self.assertFalse(self.store.has_resume())
+            self.win._on_paused(({plain.key: ["garden", "dungeon_main"]}, [(plain.key, "garden")]))
 
     def _arm_global(self, item):
         from zmxy import globalcfg, servertime
@@ -499,10 +601,10 @@ class BackgroundTests(unittest.TestCase):
         globalcfg.entry(self.store, "alliance", "u")["on"] = True
         with mock.patch.object(self.win, "_launch") as launch:
             self.win._tick_timers()
-            [name] = [a.name for a in launch.call_args.args[0]]
-            self.win.timed_names.add(name)
-            self.win._on_result((name, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
-            self.win.timed_names.discard(name)
+            [item] = launch.call_args.args[0]
+            self.win.timed_names.add(item.key)
+            self.win._on_result((item, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
+            self.win.timed_names.discard(item.key)
             self.assertIn("00:20 第 1 次重试", self.log.read_text(encoding="utf-8"))
             self.now += timedelta(minutes=5)
             with mock.patch.object(self.win, "_net_ready", return_value=False):  # 网络还没恢复：到点了也先不登录
@@ -521,8 +623,8 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(launch.call_count, 2)
             [again] = launch.call_args.args[0]
             self.assertEqual((again.tasks, again.config.record_index), (("alliance",), 6))
-            self.win.timed_names.add(again.name)
-            self.win._on_result((again.name, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
+            self.win.timed_names.add(again.key)
+            self.win._on_result((again, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
             self.assertIn("00:35 第 2 次重试", self.log.read_text(encoding="utf-8"))
             self.net_back()
             self.now += timedelta(minutes=30)
@@ -544,8 +646,8 @@ class BackgroundTests(unittest.TestCase):
             self.win._tick_timers()
             first = launch.call_args.args[0]
             self.assertEqual([a.config.record_index + 1 for a in first], [2, 1, 3])
-            failed = next(a.name for a in first if a.config.record_index == 2)
-            self.win.timed_names.update(a.name for a in first)
+            failed = next(a for a in first if a.config.record_index == 2)
+            self.win.timed_names.update(a.key for a in first)
             self.win._on_result((failed, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
             self.win.timed_names.clear()
             self.assertIn("存档 3", self.log.read_text(encoding="utf-8").splitlines()[-1])
@@ -564,8 +666,8 @@ class BackgroundTests(unittest.TestCase):
         globalcfg.entry(self.store, globalcfg.DAILY, "u")["slots"] = [1]
         with mock.patch.object(self.win, "_launch") as launch:
             self.win._tick_timers()
-            wide = next(a.name for a in launch.call_args.args[0] if a.tasks == ("vip_gift",))
-            self.win.timed_names.add(wide)
+            wide = next(a for a in launch.call_args.args[0] if a.tasks == ("vip_gift",))
+            self.win.timed_names.add(wide.key)
             self.win._on_result((wide, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
             self.win.timed_names.clear()
             self.net_back()
@@ -579,8 +681,9 @@ class BackgroundTests(unittest.TestCase):
         self.store.data["global"] = {}
         self.assertEqual(globalcfg.schedule_retry(self.store, "alliance", "u#", datetime(2026, 11, 10, 23, 50)), "23:55")
         self.assertEqual(globalcfg.schedule_retry(self.store, "alliance", "u#", datetime(2026, 11, 10, 23, 55)), None)  # 第 2 次要 15 分钟，跨天
-        self.assertNotIn("u#", globalcfg.section(self.store, "alliance")["retry"])
-        times = [globalcfg.schedule_retry(self.store, "alliance", "u#", datetime(2026, 11, 10, 1, 0)) for _ in range(6)]
+        self.assertIsNone(globalcfg.section(self.store, "alliance")["retry"]["u#"]["at"])  # 留着“今天不再约”的记录
+        self.assertIsNone(globalcfg.schedule_retry(self.store, "alliance", "u#", datetime(2026, 11, 10, 23, 56)))
+        times = [globalcfg.schedule_retry(self.store, "alliance", "u#", datetime(2026, 11, 11, 1, 0)) for _ in range(6)]
         self.assertEqual(times, ["01:05", "01:15", "01:30", "02:00", "03:00", None])  # 5 次用完
 
     def test_weekly_auto_config_network_failure_retries_that_save(self):
@@ -727,6 +830,19 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.win.timer_queue, [])
         self.assertIn("网络一直没连上", self.log.read_text(encoding="utf-8"))
 
+    def test_sleep_does_not_count_as_waiting_for_network(self):
+        """电脑睡了 3 小时醒来：等网络从醒来重新算，不当场放弃（2026-12-05 世界Boss就这样没做）。"""
+        self.win._net_ok_until = 0.0
+        self.win.timer_queue = [(self.store.accounts[0], 2, "garden")]
+        self.win._net_wait_since = time.monotonic() - 3 * 3600
+        self.win._net_seen = time.monotonic() - 3 * 3600 + 30  # 睡前最后一次看网络
+        self.win._net_checked = time.monotonic()  # 不真去查
+        with mock.patch.object(self.win, "_launch") as launch:
+            self.win._tick_timers()
+        launch.assert_not_called()
+        self.assertIn((self.store.accounts[0], 2, "garden"), self.win.timer_queue)  # 还在等
+        self.assertNotIn("网络一直没连上", self.log.read_text(encoding="utf-8") if self.log.exists() else "")
+
     def test_clock_item_retries_later_after_long_offline(self):
         globalcfg = self._arm_global("alliance")
         globalcfg.entry(self.store, "alliance", "u")["on"] = True
@@ -763,11 +879,48 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[0][0].config.username, "u")
         self.assertEqual(self.win.timer_queue, [])
 
+    def reopen(self):
+        """模拟程序闪退后重开：从设置文件读一份新的。"""
+        fresh = store.Store(self.store.path)
+        with mock.patch.object(gui, "Store", return_value=fresh):
+            win = gui.App(background=True)
+        win._timer.stop()
+        win._net_ok_until = float("inf")
+        self.addCleanup(close_window, win)
+        return fresh, win
+
+    def test_queued_timer_survives_crash_and_runs_after_restart(self):
+        """2026-11-20：报名排在同账号的日常后面，程序闪退，队列丢了、这一届再也没报。现在排队的存进设置，重开后接着做。"""
+        with mock.patch.object(self.win, "_busy", return_value=True), mock.patch.object(self.win, "_launch") as launch:
+            self.win._tick_timers()
+        launch.assert_not_called()
+        self.assertEqual(len(self.win.timer_queue), 1)
+        fresh, win = self.reopen()  # 闪退：内存里的队列没了，设置里“已到点”还记着
+        self.assertEqual(globalcfg_mod().due(fresh), [])
+        with mock.patch.object(win, "_launch") as launch:
+            win._tick_timers()
+        self.assertEqual(launch.call_args.args[0][0].tasks, ("pvp_match",))
+        self.assertEqual(win.timer_queue, [])
+        self.assertEqual(store.Store(self.store.path).data["timer_pending"], [])  # 开始了就从设置里去掉
+        self.assertIn("接着做", self.log.read_text(encoding="utf-8"))
+
+    def test_pending_from_a_finished_period_is_dropped(self):
+        with mock.patch.object(self.win, "_busy", return_value=True), mock.patch.object(self.win, "_launch"):
+            self.win._tick_timers()
+        saved = store.Store(self.store.path)
+        saved.data["timer_pending"][0]["period"] = "2000-01-01#0"  # 那一场早过了
+        saved.save()
+        _fresh, win = self.reopen()
+        with mock.patch.object(win, "_launch") as launch:
+            win._tick_timers()
+        launch.assert_not_called()
+        self.assertEqual(win.timer_queue, [])
+
     def test_background_captcha_returns_immediately_and_pause_does_not_open_dialog(self):
         self.assertIsNone(self.win._ask_captcha(b"image"))
         self.assertTrue(self.win.events.empty())
         with mock.patch.object(events, "notice") as notice:
-            self.win._on_paused({})
+            self.win._on_paused(({}, []))
         notice.assert_not_called()
 
     def test_closing_window_keeps_queued_timer_alive(self):
@@ -784,6 +937,34 @@ class BackgroundTests(unittest.TestCase):
         with mock.patch.object(self.win, "_tick_timers"), mock.patch.object(self.app, "quit") as quit_:
             self.win._pump()
         quit_.assert_called_once_with()
+
+    def test_modal_dialog_in_event_handler_does_not_block_later_events(self):
+        """事件处理里弹模态框（如 UID 资料弹窗）时，后面的事件（执行结束等）照常处理；之前弹窗不关，命令行的 run 一直等不到结束。"""
+        from PySide6.QtWidgets import QDialog
+        seen, timeout = [], []
+        dlg = QDialog(self.win)
+
+        def first(_data):
+            seen.append("first")
+            QTimer.singleShot(3000, lambda: (timeout.append(True), dlg.reject()))  # 兜底：卡住了也别让测试挂死
+            dlg.exec()
+
+        def second(_data):
+            seen.append("second")
+            dlg.accept()  # 第二个事件在弹窗开着时处理到了：关掉弹窗
+
+        self.win._on_probe1, self.win._on_probe2 = first, second
+        self.win.events.put(("probe1", None))
+        self.win.events.put(("probe2", None))
+        self.win._timer_checked = time.monotonic()
+        with mock.patch.object(self.win, "_tick_timers"), mock.patch.object(self.app, "quit"):
+            self.win._timer.start(20)
+            end = time.monotonic() + 5
+            while "first" not in seen and time.monotonic() < end:
+                self.app.processEvents()
+            self.win._timer.stop()
+        self.assertEqual(seen, ["first", "second"])
+        self.assertEqual(timeout, [])
 
     def test_registration_failure_is_visible_and_is_not_claimed_as_enabled(self):
         self.win._system_timers = True

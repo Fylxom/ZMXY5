@@ -5,6 +5,7 @@
 * 可领 = ``days >= day`` 且 ``totalReward[id]`` 为空，高级行还要 ``zhizun``；没有可领的不发请求。
 * 这个存档的登录有礼结束 = 已到配置的最后签到天数，并领完当前可用档位的所有奖励；状态写入 profile。
 * 领取：``getSummerLoginRewards {}``（客户端“领取”按钮，一次领完所有可领）。激活高级（``openSummerHighLvLogin``，花点券）不碰。
+* 被顶号打断（recheck）：重跑按重新登录的 ``totalReward`` 重算可领的，领过的不会再领；领取不花东西。
 """
 
 from __future__ import annotations
@@ -139,7 +140,7 @@ def _end_after_claim(ctx: TaskContext, response: Any, aid: int) -> tuple[bool | 
     return end, "；领取请求已返回，但没有读到可确认的存档进度，结束状态待再次识别" if end is None else ""
 
 
-@task(ID, "登录有礼", writes={R_CLAIM}, group="活动")
+@task(ID, "登录有礼", writes={R_CLAIM}, group="活动", recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已停止，未领取登录有礼")

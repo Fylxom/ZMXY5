@@ -10,7 +10,10 @@
 
 代码分四处：本文件是注册入口和换房间的流程，``boss_fight`` 是进房后的出手节奏，``boss_room`` 是局面判断，``boss_rules`` 是参数和小算法。
 
-进场后任何路径结束都会尝试退出副本；上报失败 → ``UncertainOutcome``，不重发。买次数的路由不在声明里。各参数怎么量的见 docs/CHANGELOG.md、docs/LESSONS.md。
+进场后任何路径结束都会尝试退出副本；上报失败 → ``UncertainOutcome``，不重发。买次数的路由不在声明里。各参数怎么量的见 `git show e29b500:docs/LESSONS.md`。
+
+被顶号打断（见证）：进第一个房间前在 ctx.progress 记 ``world_boss?left`` = 这一串执行开始时的挑战次数、``want`` = 当时要打的场数。
+继续时按服务器现在的次数算已经打掉几场（不管被打断的那一场算没算），从 ``want`` 里扣掉，不会按行上的次数重新打一遍。
 """
 
 from __future__ import annotations
@@ -19,8 +22,9 @@ import random
 import time
 from typing import Any, Callable, Iterable, Mapping
 
-from .. import bosslog, data, api, online, protocol as p, servertime, state, timeplan
+from .. import bosslog, data, api, dungeon, online, protocol as p, servertime, state, timeplan
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, TaskContext, TaskResult, task
+from ..taskdef import RECHECK
 from . import boss_rules as r
 from .boss_fight import recount, world_fight
 from .boss_room import Room
@@ -37,6 +41,7 @@ BETWEEN = (6.0, 12.0)        # 打完一场到进下一场隔几秒
 GOLD = 4                     # FormationFlag.quality：4 = 传说
 RESERVE_WEEK = 4  # 次数留给翅膀光环养成周（state.GROWTH_WEEKS 的序号）；定时开着“按养成周”时选项里带 plan="growth"
 MAX_FIGHTS = 9               # 行上“次数”的上限，也是没填过时的初始值（= 有几次打几次）
+W_LEFT, W_WANT = f"{WORLD_ID}{RECHECK}", "want"  # 断点见证：开始时的挑战次数、当时要打的场数
 
 
 def world_bosses() -> list[tuple[int, str]]:
@@ -385,8 +390,20 @@ def world_boss(ctx: TaskContext) -> TaskResult:
             ctx.log(f"现有 {chances} 次，留 {keep} 次给翅膀光环养成周，打 {wanted} 场")
     else:
         wanted = state.num(ctx.options.get("times", MAX_FIGHTS)) or 0
+    prior = dungeon.resume_done(ctx)
+    start, want0 = prior.get(W_LEFT), prior.get(W_WANT)
+    if start is not None and want0 is not None and ctx.options.get("plan") != "growth":  # 按养成周的场数本来就按现有次数现算
+        if chances > start:
+            return TaskResult(WORLD_ID, BLOCKED, f"暂停前开始时剩 {start} 次，现在 {chances} 次，比原来还多，打了几场确认不了，未进场", profile)
+        wanted = want0 - (start - chances)
+        ctx.log(f"世界Boss：暂停前开始时剩 {start} 次，现在 {chances} 次，已打 {start - chances} 场，还要打 {max(wanted, 0)} 场")
+        if wanted <= 0:
+            return TaskResult(WORLD_ID, SUBMITTED, f"暂停前已打完设置的 {want0} 场", profile)
     if wanted <= 0:
         return TaskResult(WORLD_ID, SKIPPED, "次数填的 0，不打")
+    if isinstance(getattr(ctx, "progress", None), dict):  # 见证：被顶号打断时留在断点里，继续时按服务器次数扣掉打过的场数
+        ctx.progress[W_LEFT] = start if start is not None and want0 is not None else chances
+        ctx.progress[W_WANT] = want0 if start is not None and want0 is not None else wanted
     run = WorldRun(ctx, info, names, queue, gear, min(chances, wanted), level, profile)
     run.all_in = wanted >= chances or ctx.options.get("plan") == "growth"  # 这次打完就是今天该打的全部（按养成周时留下的晚上也不打）
     return run.run()  # 行上填的次数：这次最多打这么多场

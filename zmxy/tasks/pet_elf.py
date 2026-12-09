@@ -1,4 +1,6 @@
-"""聚灵池聚灵：只用普通聚灵池（id=1）的 VIP 免费次数。"""
+"""聚灵池聚灵：只用普通聚灵池（id=1）的 VIP 免费次数。
+
+被顶号打断（recheck）：重跑按重新登录的 ``petElfLottery`` 已用次数判断，被打断的那次算了就不再聚灵。"""
 
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ def free_remaining(info) -> int | None:
     return None if used is None or used < 0 else max(0, limit - used)
 
 
-@task(ID, "聚灵池", writes={ROUTE}, spends={ROUTE})
+@task(ID, "聚灵池", writes={ROUTE}, spends={ROUTE}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已停止，未聚灵")

@@ -8,11 +8,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from zmxy import core, dungeon, login, online, protocol as p, quota
-from zmxy.core import Account, Session, TaskContext, load_tasks
+from zmxy import core, dungeon, online, protocol as p, quota
+from zmxy.core import Account, TaskContext, load_tasks
 from zmxy.store import Store
 from zmxy.tasks import boss_raid, special, tongtian
-from tests.support import Fake, elite_info
+from tests.support import Fake, elite_info, new_session
 
 
 _UNLOCK_PATCH = None
@@ -31,10 +31,7 @@ def tearDownModule():
 
 
 def session_with(conn, info=None, entry=None):
-    s = Session(p.ClientConfig(uid=1, username="u"))
-    s._conn, s.info = conn, info or {}
-    s._link = login.Link(conn, s.config, [{"index": 0}], entry or {})
-    return s
+    return new_session(conn, info or {}, entry=entry or {})
 
 
 class SpentAfterRefreshTests(unittest.TestCase):

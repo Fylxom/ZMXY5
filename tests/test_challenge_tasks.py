@@ -8,7 +8,7 @@ from zmxy import activity
 import time
 from zmxy import core, dungeon, login, protocol as p, quota, state
 from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
-from tests.support import CN, Fake, run, ts
+from tests.support import CN, Fake, new_session, run, ts
 
 
 _UNLOCK_PATCH = None
@@ -159,16 +159,13 @@ class DailyQuestTests(unittest.TestCase):
                 return {"everyDaySetting": {"eliteSweep": self.stones}}
 
     def session(self, conn, info):
-        s = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info = conn, info
+        s = new_session(conn, info, link=False)
         s.bind(load_tasks()["daily_quest"])
         return s
 
     def run_live(self, conn, info, options):
         """带着能重新进入角色的连接跑 run（打完勾选的关要 refresh 后领取）。"""
-        s = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info = conn, info
-        s._link = login.Link(conn, s.config, [{"index": 0}], {"time": ts(2026, 10, 1)})
+        s = new_session(conn, info, now=ts(2026, 10, 1))
         spec = load_tasks()["daily_quest"]
         s.bind(spec)
         return spec.run(TaskContext(s, options))
@@ -254,6 +251,24 @@ class DailyQuestTests(unittest.TestCase):
         self.assertIn("已达今日强化石目标", r.detail)
         self.assertIn("已领取日常任务 2 个", r.detail)
         self.assertEqual(server.status, {3001: 3, 3002: 3})
+
+    def test_pushed_quest_finish_claims_without_rereading(self):
+        """打完关服务器推 onQuestFinish（客户端 TaskManager.updateTask）：直接领，不再读状态；没推送才读。"""
+        from types import SimpleNamespace
+        for pushed, enters in ((True, 1), (False, 2)):
+            with self.subTest(pushed=pushed):
+                server = self.Server(stones=4, status={3001: 1})
+                conn = Fake()
+
+                def handler(route, body, server=server, conn=conn, pushed=pushed):
+                    out = server.handler(route, body)
+                    if route == dungeon.R_FINISH and pushed:
+                        conn.pushes.append(SimpleNamespace(route="onQuestFinish", body={"id": 3001, "status": 2}))
+                    return out
+                conn.handler = handler
+                r = self.run_live(conn, server.info(), {"levels": [30040]})
+                self.assertEqual([b["qId"] for b in conn.bodies("commitQuest")], [3001], r.detail)
+                self.assertEqual(conn.routes().count(p.ROUTE_ENTER.rsplit(".", 1)[1]), enters)
 
     def test_claims_before_filling_stones(self):
         server = self.Server(per_attempt=0, status={3001: 1})
@@ -601,6 +616,40 @@ class TreasureCaveTests(unittest.TestCase):
         self.assertIn("指定洞府打不了（对方没有发布洞府），剩下的改打推荐", r.detail)
         self.assertIn("藏宝洞挑战 2 次", r.detail)
 
+    def target_refusing(self, step):
+        """指定洞府已发布，但 step（beginBattle / endBattle）打对方的洞时被拒。"""
+        published = {"data": [{"entityId": "1000000001_r3_1", "userdata": {"defensiveLevel": 6}}]}
+
+        def handler(route, body):
+            if route.endswith("getRecommend"):
+                return self.RECS
+            if route.endswith("getPublishLandform"):
+                return published
+            if route.endswith(step) and body["entityId"] == "1000000001_r3_1":
+                return "该洞府不能挑战"
+        return Fake(handler)
+
+    def test_target_begin_rejected_falls_back_without_opening_extra_battles(self):
+        """剩 3 次：打指定洞府开打被拒 → 改打推荐，但推荐只打剩下的 2 次（被拒的那次照样占着），总共开打 3 次，不是 4 次。"""
+        conn = self.target_refusing("beginBattle")
+        r = run("treasure_cave", conn, {"everyDaySetting": {"landformChallengeCnt": 2}}, self.TARGET)
+        self.assertEqual(r.status, "blocked", r.detail)
+        self.assertEqual(conn.bodies("beginBattle"), [{"entityId": "1000000001_r3_1"}] + [{"entityId": "b"}] * 2)
+        self.assertEqual(conn.bodies("endBattle"), [{"entityId": "b", "win": 1}] * 2)
+        self.assertIn("藏宝洞挑战 2 次", r.detail)
+        self.assertIn("剩下的改打推荐", r.detail)
+
+    def test_target_end_rejected_stops_instead_of_falling_back(self):
+        """指定洞府已开打、结算被拒：这一场可能已扣次数，停下，不再改打推荐开新战斗。"""
+        conn = self.target_refusing("endBattle")
+        r = run("treasure_cave", conn, {"everyDaySetting": {"landformChallengeCnt": 2}}, self.TARGET)
+        self.assertEqual(r.status, "blocked", r.detail)
+        self.assertEqual(len(conn.bodies("beginBattle")), 1)
+        self.assertEqual(len(conn.bodies("endBattle")), 1)
+        self.assertNotIn("getRecommend", conn.routes())
+        self.assertIn("第 1 场已开始但结算被拒", r.detail)
+        self.assertNotIn("改打推荐", r.detail)
+
     def test_target_mode_without_target_blocks(self):
         conn = self.conn()
         r = run("treasure_cave", conn, {"everyDaySetting": {}}, {"mode": "target", "target_uid": "5"})
@@ -892,6 +941,58 @@ class ArenaTests(unittest.TestCase):
         self.assertIn("功勋共 +?：", r.detail)  # 服务器没给功勋：不写成 +0
         self.assertNotIn("指定对手 x", r.detail)
 
+    def target_info(self, used=None):
+        """2 次免费；5 号战力最高（榜首）。used：可调用，返回服务器今天（星期 1）已用几次。"""
+        def info():
+            out = arena_info(jjcChallengeNum="2;2;2;2;2;2;2", arenaSetting={"week": {"1": used() if used else 0}})
+            for row in out["recommend"]:
+                row["p1"] = {"fightPower": 100 * row["rid"] if row["rid"] != 5 else 9999}
+            return out
+        return info
+
+    TARGET_OPTS = {"mode": "target", "target_uid": "1000000003", "target_role": "0"}
+
+    def test_target_end_rejected_stops_without_falling_back(self):
+        """指定对手已开打、结算被拒：这一场可能已扣次数，停下，不改打榜首。"""
+        base = self.conn(self.target_info())
+
+        def handler(route, body):
+            if route.endswith("endArenaBattle") and body["targetId"] == "1000000003_r0":
+                return "结算失败"
+            return base.handler(route, body)
+        conn = Fake(handler)
+        with mock.patch("zmxy.state.week_index", lambda now: 1):
+            r = run("arena", conn, {}, self.TARGET_OPTS)
+        self.assertEqual(r.status, "blocked", r.detail)
+        self.assertEqual(len(conn.bodies("beginArenaBattle")), 1)
+        self.assertEqual(conn.bodies("endArenaBattle"), [{"targetId": "1000000003_r0", "win": 1}])
+        self.assertIn("第 1 场已开始但结算被拒", r.detail)
+        self.assertNotIn("改打榜首", r.detail)
+
+    def test_target_begin_rejected_falls_back_after_the_gap_and_by_server_count(self):
+        """指定对手开打被拒：改打榜首，但下一步（隔 10 秒）才打；重读的服务器次数显示被拒那次也扣了，就只打剩下的。"""
+        for charged, tops in ((False, 2), (True, 1)):
+            with self.subTest(charged=charged):
+                begins = []
+                base = self.conn(self.target_info(lambda: int(charged and len(begins) > 0)))
+
+                def handler(route, body):
+                    if route.endswith("beginArenaBattle"):
+                        begins.append(body)
+                        if len(begins) == 1:
+                            return "不能挑战该对手"
+                    return base.handler(route, body)
+                conn, waits = Fake(handler), []
+                with mock.patch("zmxy.state.week_index", lambda now: 1), \
+                        mock.patch("time.sleep", lambda s: waits.append((len(begins), s))):
+                    r = run("arena", conn, {}, self.TARGET_OPTS)
+                self.assertEqual(r.status, "blocked", r.detail)
+                self.assertEqual(len(begins), 1 + tops)
+                self.assertEqual(conn.bodies("endArenaBattle"), [{"targetId": 5, "win": 1}] * tops)
+                self.assertTrue(any(n == 1 and s > 9 for n, s in waits), waits)  # 被拒之后、打榜首之前隔了 10 秒
+                self.assertIn(f"已挑战 {tops}/{tops} 次", r.detail)
+                self.assertIn("剩下的改打榜首", r.detail)
+
     def test_target_mode_without_target_or_self_blocks(self):
         for opts, info in (({"mode": "target"}, arena_info()),
                            ({"mode": "target", "target_uid": "12", "target_role": "x"}, arena_info()),
@@ -1074,9 +1175,7 @@ class ArenaTests(unittest.TestCase):
     def test_energy_running_out_switches_to_manual_cooldown(self):
         from zmxy.tasks import arena as ar
         conn = self.conn(arena_info(sweepEnergy=4, jjcChallengeNum="3;3;3;3;3;3;3"), sweep=lambda b: {})
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn = conn
-        session._link = login.Link(conn, session.config, [{"index": 0}], {"time": ts(2026, 10, 1)})
+        session = new_session(conn, {}, now=ts(2026, 10, 1))
         session.bind(load_tasks()["arena"])
         shown = []
         job = ar.Job(TaskContext(session, SW, report=shown.append), ar.ARENA, {"mode": "sweep"})
@@ -1266,6 +1365,51 @@ class SpecialGroupTests(unittest.TestCase):
         self.assertEqual([b["mid"] for b in conn.bodies("createSinglePlayerCopy")],
                          [100021, 100022, 100023, 100024, 100025, 100029])
         self.assertEqual(conn.routes().count("finishSingleCopy"), 1)
+
+    def test_nine_tower_merge_elite_when_unlocked(self):
+        """合并精英和普通：选普通或精英的某一层，精英解锁了打精英，没解锁打普通；开关关着照选的打。"""
+        from zmxy.tasks import special as sp
+        locked = {100102}  # 2 层精英没通关前置，3 层通关了
+        # 法宝：照妖镜（3 层精英要）二阶 Lv7 = 27 够；清境拂尘（6 层要 17）一阶 Lv6 = 16 不够，装备着的也算
+        info = {"dungeon": {}, "bag": {"amulet": [{"entityId": "m1", "id": 130040002, "level": 7}]},
+                "p1": {"amulet": {"entityId": "m2", "id": 130080001, "level": 6}}}
+        cases = [(100021, True, 100021), (100102, True, 100021), (100031, True, 100103), (100103, True, 100103),
+                 (100031, False, 100031), (100201, True, 100201), (100061, True, 100061), (100106, True, 100061),
+                 (100041, True, 100041)]  # 4 层：没有那件法宝，打普通
+        with mock.patch("zmxy.quota.locked", lambda info, mid: "未通关" if mid in locked else None), \
+                mock.patch.object(login, "enter", lambda link: info):
+            for picked, merge, want in cases:
+                conn = Fake()
+                r = run("nine_tower", conn, info, {"levels": [picked], "times": 1, sp.MERGE: merge})
+                self.assertEqual(r.status, "submitted", (picked, merge, r.detail))
+                self.assertEqual(conn.bodies("createSinglePlayerCopy")[0]["mid"], want, (picked, merge))
+        self.assertEqual(len(sp.tower_pairs()), 18)
+        self.assertIn("等级不够（16 < 17）", sp.weapon_short(info, 100106))
+        self.assertIn("没有法宝", sp.weapon_short(info, 100104))
+        self.assertIsNone(sp.weapon_short(info, 100103))
+        self.assertIsNone(sp.weapon_short(info, 100011))  # 普通层没有法宝要求
+        merged = sp.merged_catalog()  # 开关开着时选择框里不分普通 / 精英：“1层”…“9层”，值是普通层
+        self.assertEqual(len(merged), 16)
+        self.assertEqual(merged[:2], [(100011, "1层"), (100021, "2层")])
+        self.assertEqual((sp.merged_alias(100103), sp.merged_alias(100031), sp.merged_alias(100201)), (100031, 100031, 100201))
+
+    def test_nine_tower_merge_resume_counts_by_floor(self):
+        """合并精英和普通：暂停前这一层打的是普通 1 次，续跑时精英解锁了改打精英，已打的 1 次照样扣掉，不会一层多打。"""
+        from zmxy.tasks import special as sp
+        info = {"dungeon": {}, "bag": {"amulet": [{"entityId": "m1", "id": 130040002, "level": 7}]}}  # 3 层精英要的照妖镜够
+        with mock.patch.object(login, "enter", lambda link: info):
+            for resume, fights, progress in (({"100031": 1}, 2, {"100103": 3}), ({"100031": 1, "100103": 1}, 1, {"100103": 3}),
+                                             ({"100031": 2, "100103": 1}, 0, None)):
+                with self.subTest(resume=resume):
+                    conn = Fake()
+                    r = run("nine_tower", conn, info, {"levels": [100031], "times": 3, sp.MERGE: True, "resume_done": resume})
+                    self.assertEqual(r.status, "submitted", r.detail)
+                    self.assertEqual(conn.routes().count("finishSingleCopy"), fights)
+                    self.assertTrue(all(b["mid"] == 100103 for b in conn.bodies("createSinglePlayerCopy")))
+                    self.assertEqual(r.progress, progress)
+        self.assertEqual(sp.merged_resume({"100031": 1, "100103": "1", "999": 2, "5": 0}, (100031, 100103), 100103),
+                         {"999": 2, "100103": 2})
+        self.assertEqual(sp.merged_resume(None, (100031, 100103), 100031), {})
 
     def test_tree_king_enters_boss_room(self):
         conn = Fake()

@@ -144,6 +144,14 @@ class GlobalConfigTest(unittest.TestCase):
         self.assertEqual(globalcfg.entry(self.store, globalcfg.ALLIANCE, "a"), {"on": False})
         self.assertEqual(globalcfg.entry(self.store, "pvp_match", "a"), {"slots": []})
 
+    def test_clock_rolled_back_past_midnight_does_not_redo_yesterday(self):
+        """服务器 / 本机时钟从今天 0 点后退回昨天：昨天那次不再做一遍（记的日期比今天晚也算做过）。"""
+        self.arm(globalcfg.ALLIANCE)
+        globalcfg.entry(self.store, globalcfg.ALLIANCE, "a")["on"] = True
+        self.assertEqual(globalcfg.due(self.store, datetime(2026, 11, 8, 0, 21)), [globalcfg.ALLIANCE])
+        self.assertEqual(globalcfg.due(self.store, datetime(2026, 11, 7, 23, 53)), [])
+        self.assertEqual(globalcfg.due(self.store, datetime(2026, 11, 9, 0, 21)), [globalcfg.ALLIANCE])
+
     def test_enabled_needs_switch_and_target(self):
         self.assertFalse(globalcfg.enabled(self.store))
         self.arm(globalcfg.ALLIANCE)
@@ -233,17 +241,17 @@ class GlobalConfigTest(unittest.TestCase):
 
     def test_weekly_plan_ids(self):
         """周常定时：读到的次数大于 0 的才做，上届奖励没领完才领。"""
-        from zmxy.mainwin.timers import WeeklyPlan, weekly_plan_ids
+        from zmxy.mainwin.rules import WeeklyPlan, weekly_ids
         from zmxy.tasks import last_rewards
-        plan = WeeklyPlan({}, [], [], [], False, ["ancient_wilderness", "ten_jue", last_rewards.ID], frozenset(),
-                          {2: frozenset({"ancient_wilderness"})})
+        plan = WeeklyPlan({}, [], (), ("ancient_wilderness", "ten_jue", last_rewards.ID), frozenset(),
+                          {2: frozenset({"ancient_wilderness"})}, {})
         value = {"ancient_wilderness": 0, "ten_jue": 0, last_rewards.ID: ("文字", False, {}, 1)}
-        self.assertEqual(weekly_plan_ids(plan, 1, value)[0], [])
+        self.assertEqual(weekly_ids(plan, 1, value)[0], [])
         value = {"ancient_wilderness": 5, "ten_jue": 2, last_rewards.ID: ("文字", True, {}, 1)}
-        ids, times = weekly_plan_ids(plan, 1, value)
+        ids, times = weekly_ids(plan, 1, value)
         self.assertEqual(sorted(ids), sorted(["ancient_wilderness", "ten_jue", last_rewards.ID]))
         self.assertEqual(times["ten_jue"], 2)
-        ids, _ = weekly_plan_ids(plan, 2, value)  # 存档 2 的上古蛮荒归上古蛮荒定时管
+        ids, _ = weekly_ids(plan, 2, value)  # 存档 2 的上古蛮荒归上古蛮荒定时管
         self.assertEqual(sorted(ids), sorted(["ten_jue", last_rewards.ID]))
 
     def test_covers_ancient(self):

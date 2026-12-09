@@ -14,7 +14,8 @@ from zmxy.tasks.pet_cultivation import harvest, journal, ledger, task as cultiva
 
 
 class World:
-    """具备真实物品和宠物状态变化的离线服务器，支持写入后断线。"""
+    """具备真实物品和宠物状态变化的离线服务器，支持写入后断线。每次拾取 100 经验正好升 1 级（经验表每级 100）。"""
+    exp_per_level = 100
     def __init__(self, vip=6, dual=False, forget=5, warehouse=0, gourds=50, spirit=100000):
         self.info = {'vip': {'level': vip}, 'spirit': spirit, 'bag': {'pet': {}, 'petMaxNum': 36,
             'item': {}, 'warehouseItem': {}}, 'p1': {'level': 164, 'equipments': {}}, 'dungeon': {}}
@@ -23,8 +24,7 @@ class World:
         for item, n in ((cultivation.FORGET_FLOWER, forget), (cultivation.FLOWER, 0), (pet_catch.GOURD_ID, gourds)):
             self.info['bag']['item'][str(item)] = {'id': item, 'count': n}
         self.info['bag']['warehouseItem'][str(cultivation.FORGET_FLOWER)] = {'id': cultivation.FORGET_FLOWER, 'count': warehouse}
-        self.info['bag']['pet']['old'] = self.raw('old', level=50, nickName='旧宠')
-        self.info['p1']['equipments']['pet'] = self.info['bag']['pet']['old']
+        self.info['p1']['equipments']['pet'] = self.raw('old', level=50, nickName='旧宠')  # 出战中的宠物不在背包里
         self.sent, self.pushes, self.capture_count, self.field_entries, self.freed = [], [], 0, [], []
         self.seeds, self.growth = [], {}
         self.refund, self.drop_count = 1, 2
@@ -64,11 +64,21 @@ class World:
             entity = f'new-{self.capture_count}'
             seed = self.seeds.pop(0) if self.seeds else {}
             self.info['bag']['pet'][entity] = self.raw(entity, **seed)
-            result = {'success': 1, 'pet': copy.deepcopy(self.info['bag']['pet'][entity])}
+            result = {'success': 1, 'consume': [{'type': 'item', 'subType': pet_catch.GOURD_ID, 'count': 1}],
+                      'give': [{'type': 'pet', 'subType': '170111101', 'count': 1,
+                                'data': copy.deepcopy(self.info['bag']['pet'][entity])}]}
         elif route == cultivation.R_EQUIP:
-            self.info['p1' if body['index'] == 0 else 'p2']['equipments']['pet'] = self.info['bag']['pet'][body['entityId']]
+            slot = self.info['p1' if body['index'] == 0 else 'p2']['equipments']
+            result = {'equipEntityId': body['entityId'], 'index': body['index'], 'type': 'pet'}
+            if 'pet' in slot:
+                old = slot.pop('pet')
+                self.info['bag']['pet'][old['entityId']] = old
+                result['oldEntityId'] = old['entityId']
+            slot['pet'] = self.info['bag']['pet'].pop(body['entityId'])
         elif route == cultivation.R_TAKEOFF:
-            self.info['p1' if body['index'] == 0 else 'p2']['equipments'].pop('pet', None)
+            pet = self.info['p1' if body['index'] == 0 else 'p2']['equipments'].pop('pet')
+            self.info['bag']['pet'][pet['entityId']] = pet
+            result = {'index': body['index'], 'entityId': pet['entityId'], 'part': 'pet'}
         elif route == dungeon.R_PICKUP:
             give = []
             target = 3 if self.info['vip']['level'] >= 3 else 4
@@ -80,20 +90,23 @@ class World:
                     continue
                 if pet['entityId'] == 'old':
                     raise AssertionError('旧宠不得收到培养经验')
-                pet['level'], pet['petEXP'] = 10, pet['petEXP'] + 100
+                pet['level'] += 1
                 pet['skill']['passivity'] = self.growth.get(pet['entityId'], {'8200610': target, '8200710': 1}).copy()
                 give.append({'subType': 'petEXP', 'entityId': f'index:{i}', 'count': 100})
                 self.pushes.append(SimpleNamespace(body={'data': copy.deepcopy(pet)}, route='onPetUpgrade'))
             result = {'give': give}
         elif route == cultivation.R_REMOVE:
-            pet = self.info['bag']['pet'][body['entityId']]
+            pet = self.find(body['entityId'])
             pet['skill']['passivity'].pop(str(body['skillId']))
             self.add(cultivation.FORGET_FLOWER, -1)
             self.add(cultivation.FLOWER, self.refund)
-            result = {'give': [{'subType': str(cultivation.FLOWER), 'count': self.refund}]}
+            result = {'pet': copy.deepcopy(pet),
+                      'consume': [{'type': 'item', 'subType': cultivation.FORGET_FLOWER, 'count': 1}],
+                      'give': [{'type': 'item', 'subType': cultivation.FLOWER, 'count': self.refund}]}
         elif route == pet_catch.R_FREE:
             self.freed.append(copy.deepcopy(self.info['bag']['pet'][body['entityId']]))
             self.info['bag']['pet'].pop(body['entityId'])
+            result = {'entityId': body['entityId']}
         elif route in (ledger.R_FROM, ledger.R_TO):
             n = body['count'] if route == ledger.R_FROM else -body['count']
             self.add(body['itemId'], n)
@@ -101,12 +114,23 @@ class World:
         elif route == pet_catch.R_BUY:
             self.add(pet_catch.GOURD_ID, body['count'])
             self.info['spirit'] -= body['count'] * 3
+            result = {'give': [{'type': 'item', 'subType': pet_catch.GOURD_ID, 'count': body['count']}],
+                      'consume': [{'type': 'coin', 'subType': 'spirit', 'count': body['count'] * 3}]}
         if self.fail_refresh_after == route:
+            # 回复只剩 code：任务认不出，下次核对改为重进角色，而这次重进失败
             self.fail_refresh_after, self.fail_refresh = None, True
+            result = {}
         if self.lost_after == route:
             self.lost_after = None
             raise p.AllianceError('服务器踢出了当前会话')
         return {'code': 200, **result}
+
+    def find(self, entity):
+        for key in ('p1', 'p2'):
+            pet = self.info.get(key, {}).get('equipments', {}).get('pet')
+            if pet and pet['entityId'] == entity:
+                return pet
+        return self.info['bag']['pet'][entity]
 
     def request_many(self, route, bodies):
         return [self.request(route, body) for body in bodies]
@@ -114,6 +138,12 @@ class World:
     def drain_pushes(self):
         out, self.pushes = self.pushes, []
         return out
+
+    def pending_pushes(self):
+        return list(self.pushes)
+
+    def poll_push(self, routes, timeout):
+        return None  # 没有迟到的推送
 
 
 class ReadyWorld(World):
@@ -138,6 +168,7 @@ class ReadyWorld(World):
 
 class TableWorld(World):
     """按经验表升级（每级 150）、只在升级时推送的离线服务器；升到 target_at 级时出 3 级潜能。"""
+    exp_per_level = 150
     def __init__(self, target_at=5, hold_pushes=False, arrive_on_poll=False, with_next_request=False, **kwargs):
         super().__init__(**kwargs)
         self.target_at, self.hold_pushes, self.held = target_at, hold_pushes, []
@@ -217,7 +248,11 @@ class HarvestFlowTests(unittest.TestCase):
             settings['resume_done'] = resume
         ctx = core.TaskContext(session, settings)
         self.last_ctx = ctx
-        with mock.patch.object(cultivation, 'pet_return_count', side_effect=lambda info, level: world.refund):
+        from zmxy import data
+        real_row = data.row
+        table = lambda name, key: {'upgradeEXP': world.exp_per_level} if name == 'PetEXP' else real_row(name, key)
+        with (mock.patch.object(cultivation, 'pet_return_count', side_effect=lambda info, level: world.refund),
+              mock.patch.object(data, 'row', side_effect=table)):
             try:
                 return spec.run(ctx)
             finally:
@@ -227,6 +262,11 @@ class HarvestFlowTests(unittest.TestCase):
     def calls(world, route):
         return [body for r, body in world.sent if r == route]
 
+    @staticmethod
+    def reentries(world):
+        """开始时进一次角色之外，又重进了几次（重进会把服务器在线计时清零）。"""
+        return world.events.count(('refresh', None)) - 1
+
     def test_single_role_counts_flowers_and_preserves_other_perks(self):
         w = World()
         r = self.execute(w, goal=2)
@@ -234,8 +274,8 @@ class HarvestFlowTests(unittest.TestCase):
         self.assertEqual(w.count(cultivation.FLOWER), 2)
         self.assertEqual(len(self.calls(w, cultivation.R_REMOVE)), 2)
         self.assertEqual(w.info['p1']['equipments']['pet']['entityId'], 'old')
-        self.assertEqual(w.info['bag']['pet']['new-1']['skill']['passivity'], {'8200710': 1})
-        self.assertEqual(w.freed, [])
+        self.assertEqual([p['skill']['passivity'] for p in w.freed], [{'8200710': 1}] * 2)  # 回收后一律放生，别的潜能留着
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])
 
     def test_ready_upgrade_skips_remaining_batches_and_recovers_normally(self):
         w = ReadyWorld()
@@ -287,7 +327,7 @@ class HarvestFlowTests(unittest.TestCase):
         w.seeds = [{'id': 170511101, 'capacity': 2, 'skill': {'passivity': {}}},
                    {'id': 170521101, 'quality': 2, 'capacity': 5}]
         with mock.patch.object(pet_catch, 'target', return_value=('灵花', 170511101, (pet_catch.GOURD_ID,))):
-            r = self.execute(w, capture_pet=10002, auto_release=True, cleanup_rejected=True)
+            r = self.execute(w, capture_pet=10002)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])
         self.assertEqual([b['mid'] for b in self.calls(w, dungeon.R_CREATE)], [10002, 10002, 79])
@@ -299,7 +339,7 @@ class HarvestFlowTests(unittest.TestCase):
 
     def test_linghua_run_refuses_wrong_family_without_freeing(self):
         w = World()
-        r = self.execute(w, capture_pet=10002, auto_release=True, cleanup_rejected=True)
+        r = self.execute(w, capture_pet=10002)
         self.assertEqual(r.status, core.PAUSED)
         self.assertEqual(w.freed, [])
         self.assertEqual(self.calls(w, cultivation.R_REMOVE), [])
@@ -315,8 +355,8 @@ class HarvestFlowTests(unittest.TestCase):
         w.seeds = [{'id': 170511101}]
         w.lost_after = dungeon.R_PICKUP
         with self.assertRaises(core.UncertainOutcome):
-            self.execute(w, capture_pet=10002, auto_release=True)
-        r = self.execute(w, resume=dict(self.last_ctx.progress), capture_pet=10002, auto_release=True)
+            self.execute(w, capture_pet=10002)
+        r = self.execute(w, resume=dict(self.last_ctx.progress), capture_pet=10002)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual(w.capture_count, 1)
         self.assertEqual(len(self.calls(w, dungeon.R_PICKUP)), 1)
@@ -336,7 +376,7 @@ class HarvestFlowTests(unittest.TestCase):
     def test_capture_initial_snapshot_survives_growth_and_recovery(self):
         w = World()
         w.seeds = [{'skill': {'pet': {'4114120': 1}, 'passivity': {'8200610': 2}}}]
-        r = self.execute(w, auto_release=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         saved = journal.load_file(next(Path(self.temp.name).rglob('gpt_*.json')))[0]
         rec = saved['pets']['new-1']
@@ -359,13 +399,14 @@ class HarvestFlowTests(unittest.TestCase):
         r = self.execute(w, resume=progress)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         saved = json.loads(path.read_text(encoding='utf-8'))
-        self.assertNotIn('initial', saved['pets']['new-1'])
+        self.assertNotIn('initial', saved['pets'].get('new-1', {}))
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])  # 回收后放生
 
     def test_real_string_pet_id_can_grow_recover_and_release(self):
         w = World()
         w.drop_count = 50
         w.seeds = [{'id': '170121101', 'quality': 2}]
-        r = self.execute(w, auto_release=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual(w.capture_count, 1)
         self.assertEqual(len(self.calls(w, dungeon.R_PICKUP)), 24)
@@ -388,7 +429,7 @@ class HarvestFlowTests(unittest.TestCase):
                 sent_free.append(True)
             return replace(source, destination)
         with mock.patch.object(journal.os, 'replace', side_effect=locked_after_free_once), mock.patch.object(journal.time, 'sleep'):
-            r = self.execute(w, auto_release=True)
+            r = self.execute(w)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual(denied, [True])
         self.assertEqual(len(self.calls(w, pet_catch.R_FREE)), 1)
@@ -401,7 +442,7 @@ class HarvestFlowTests(unittest.TestCase):
         w.lost_after = dungeon.R_PICKUP
         with self.assertRaises(core.UncertainOutcome):
             self.execute(w)
-        r = self.execute(w, resume=dict(self.last_ctx.progress), auto_release=False)
+        r = self.execute(w, resume=dict(self.last_ctx.progress))
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual(w.capture_count, 1)
         self.assertEqual(w.count(cultivation.FLOWER), 1)
@@ -409,7 +450,7 @@ class HarvestFlowTests(unittest.TestCase):
     def test_string_unknown_pet_id_is_not_adopted_or_released(self):
         w = World()
         w.seeds = [{'id': '999999999'}]
-        r = self.execute(w, cleanup_rejected=True, auto_release=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.PAUSED)
         self.assertEqual(w.freed, [])
         self.assertIn('new-1', w.info['bag']['pet'])
@@ -442,7 +483,8 @@ class HarvestFlowTests(unittest.TestCase):
         self.assertEqual(w.field_entries[0]['equipped'], ['new-1', 'new-2'])
         self.assertEqual(w.count(cultivation.FLOWER), 1)
         self.assertEqual(len(self.calls(w, cultivation.R_REMOVE)), 1)
-        self.assertEqual(w.info['bag']['pet']['new-2']['skill']['passivity']['8200610'], 3)
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])  # 多培养的那只没回收，也放掉
+        self.assertEqual(w.freed[1]['skill']['passivity']['8200610'], 3)
         self.assertEqual(w.info['p1']['equipments']['pet']['entityId'], 'old')
         self.assertNotIn('pet', w.info['p2']['equipments'])
 
@@ -467,33 +509,28 @@ class HarvestFlowTests(unittest.TestCase):
         self.assertEqual(w.field_entries[-1]['equipped'], ['new-3', 'new-4'])
         self.assertEqual(w.count(cultivation.FLOWER), 3)
 
-    def test_last_dual_companion_cleanup_respects_both_switches(self):
+    def test_last_dual_companion_is_released_and_originals_kept(self):
         for reached in (False, True):
-            for auto in (False, True):
-                for cleanup in (False, True):
-                    with self.subTest(reached=reached, auto=auto, cleanup=cleanup):
-                        w = World(dual=True)
-                        w.info['bag']['pet']['old-2'] = w.raw('old-2', level=60, nickName='旧宠2')
-                        w.info['p2']['equipments']['pet'] = w.info['bag']['pet']['old-2']
-                        originals = copy.deepcopy(w.info['bag']['pet'])
-                        if not reached:
-                            w.growth['new-2'] = {'8200610': 1}
-                        result = self.execute(w, auto_release=auto, cleanup_rejected=cleanup)
-                        self.assertEqual(result.status, core.SUBMITTED, result.detail)
-                        self.assertEqual(w.capture_count, 2)
-                        self.assertEqual(w.count(cultivation.FLOWER), 1)
-                        self.assertEqual([b['entityId'] for b in self.calls(w, cultivation.R_REMOVE)], ['new-1'])
-                        self.assertEqual([pet['entityId'] for pet in w.freed],
-                                         (['new-1'] if auto else [])+(['new-2'] if cleanup else []))
-                        for entity, before in originals.items():
-                            self.assertEqual(w.info['bag']['pet'][entity], before)
-                        self.assertEqual(w.info['p1']['equipments']['pet']['entityId'], 'old')
-                        self.assertEqual(w.info['p2']['equipments']['pet']['entityId'], 'old-2')
+            with self.subTest(reached=reached):
+                w = World(dual=True)
+                w.info['p2']['equipments']['pet'] = w.raw('old-2', level=60, nickName='旧宠2')
+                originals = {key: copy.deepcopy(w.info[key]['equipments']['pet']) for key in ('p1', 'p2')}
+                if not reached:
+                    w.growth['new-2'] = {'8200610': 1}
+                result = self.execute(w)
+                self.assertEqual(result.status, core.SUBMITTED, result.detail)
+                self.assertEqual(w.capture_count, 2)
+                self.assertEqual(w.count(cultivation.FLOWER), 1)
+                self.assertEqual([b['entityId'] for b in self.calls(w, cultivation.R_REMOVE)], ['new-1'])
+                self.assertEqual([pet['entityId'] for pet in w.freed], ['new-1', 'new-2'])
+                for key, before in originals.items():
+                    self.assertEqual(w.info[key]['equipments']['pet'], before)
+                self.assertEqual(self.reentries(w), 0)
 
     def test_dual_one_goal_recovers_p2_when_only_second_pet_reaches_target(self):
         w = World(dual=True)
         w.growth['new-1'] = {'8200610': 1}
-        result = self.execute(w, auto_release=True, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertEqual([b['entityId'] for b in self.calls(w, cultivation.R_REMOVE)], ['new-2'])
         self.assertEqual(set(pet['entityId'] for pet in w.freed), {'new-1', 'new-2'})
@@ -510,17 +547,17 @@ class HarvestFlowTests(unittest.TestCase):
                     setattr(w, failure, pet_catch.R_FREE)
                     if failure == 'lost_after':
                         with self.assertRaises(core.UncertainOutcome):
-                            self.execute(w, auto_release=False, cleanup_rejected=True)
+                            self.execute(w)
                         progress = dict(self.last_ctx.progress)
                     else:
-                        paused = self.execute(w, auto_release=False, cleanup_rejected=True)
+                        paused = self.execute(w)
                         self.assertEqual(paused.status, core.PAUSED, paused.detail)
                         progress = paused.progress
-                    result = self.execute(w, resume=progress, auto_release=False, cleanup_rejected=True)
+                    result = self.execute(w, resume=progress)
                     self.assertEqual(result.status, core.SUBMITTED, result.detail)
                     self.assertEqual(w.capture_count, 2)
                     self.assertEqual(len(self.calls(w, cultivation.R_REMOVE)), 1)
-                    self.assertEqual([pet['entityId'] for pet in w.freed], ['new-2'])
+                    self.assertEqual([pet['entityId'] for pet in w.freed], ['new-1', 'new-2'])  # 每只只放一次
                     self.assertEqual(w.info['p1']['equipments']['pet']['entityId'], 'old')
                     self.assertEqual(w.count(cultivation.FLOWER), 1)
 
@@ -528,10 +565,10 @@ class HarvestFlowTests(unittest.TestCase):
         w = World(dual=True)
         w.lost_before = pet_catch.R_FREE
         with self.assertRaises(core.UncertainOutcome):
-            self.execute(w, cleanup_rejected=True)
+            self.execute(w)
         progress = dict(self.last_ctx.progress)
         sent = len(w.sent)
-        result = self.execute(w, resume=progress, cleanup_rejected=True)
+        result = self.execute(w, resume=progress)
         self.assertEqual(result.status, core.PAUSED, result.detail)
         self.assertEqual(len(w.sent), sent)
         self.assertEqual(w.count(cultivation.FLOWER), 1)
@@ -541,8 +578,8 @@ class HarvestFlowTests(unittest.TestCase):
         w = World(dual=True)
         w.lost_after = cultivation.R_REMOVE
         with self.assertRaises(core.UncertainOutcome):
-            self.execute(w, auto_release=True, cleanup_rejected=True)
-        result = self.execute(w, resume=dict(self.last_ctx.progress), auto_release=True, cleanup_rejected=True)
+            self.execute(w)
+        result = self.execute(w, resume=dict(self.last_ctx.progress))
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertEqual(w.capture_count, 2)
         self.assertEqual(len(self.calls(w, cultivation.R_REMOVE)), 1)
@@ -566,7 +603,7 @@ class HarvestFlowTests(unittest.TestCase):
 
     def test_dual_vip_below_three_last_goal_recovers_only_one_four(self):
         w = World(dual=True, vip=2)
-        result = self.execute(w, auto_release=True, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertEqual(w.capture_count, 2)
         self.assertEqual([b['skLev'] for b in self.calls(w, cultivation.R_REMOVE)], [4])
@@ -591,37 +628,35 @@ class HarvestFlowTests(unittest.TestCase):
 
     def test_auto_release_only_confirmed_recovered_pet(self):
         w = World()
-        r = self.execute(w, auto_release=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
         self.assertEqual(w.freed[0]['skill']['passivity'], {'8200710': 1})
-        self.assertIn('old', w.info['bag']['pet'])
+        self.assertEqual(w.info['p1']['equipments']['pet']['entityId'], 'old')
 
-    def test_cleanup_rejects_is_separate_from_auto_release(self):
+    def test_rejected_and_recovered_are_both_released(self):
         w = World()
         w.seeds = [{'capacity': 2, 'skill': {'passivity': {'8200610': 1, '8200710': 1}}}]
-        r = self.execute(w, cleanup_rejected=True, auto_release=False)
+        r = self.execute(w)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
-        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
-        self.assertIn('new-2', w.info['bag']['pet'])
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])
+        self.assertEqual(w.info['p1']['equipments']['pet']['entityId'], 'old')
 
     def test_fresh_reject_is_freed_after_room_settlement_before_first_refresh(self):
         w = World()
         w.seeds = [{'capacity': 1}]
-        r = self.execute(w, cleanup_rejected=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         free = w.events.index(('write', pet_catch.R_FREE))
         finish = w.events.index(('write', dungeon.R_FINISH))
         self.assertLess(finish, free)
-        self.assertNotIn(('refresh', None), w.events[finish+1:free])
         self.assertEqual(w.events[free+1], ('write', dungeon.R_CREATE))
-        training = next(i for i, event in enumerate(w.events) if event == ('write', cultivation.R_EQUIP))
-        self.assertIn(('refresh', None), w.events[free+1:training])
+        self.assertEqual(self.reentries(w), 0)
         saved = journal.load_file(next(Path(self.temp.name).rglob('gpt_*.json')))[0]
         self.assertEqual(saved['freshCaptureReleases'], 1)
         self.assertEqual(saved['pets']['new-1']['phase'], 'released')
-        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
-        self.assertEqual(w.info['bag']['pet']['old']['level'], 50)
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])
+        self.assertEqual(w.info['p1']['equipments']['pet']['level'], 50)
 
     def test_target_in_first_room_does_not_create_remaining_rooms(self):
         w = World()
@@ -630,15 +665,6 @@ class HarvestFlowTests(unittest.TestCase):
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertNotIn(179, [b['mid'] for r, b in w.sent if r == dungeon.R_CREATE])
 
-    def test_fresh_reject_without_cleanup_is_retained_and_queried(self):
-        w = World();w.seeds = [{'capacity': 1}]
-        r = self.execute(w, cleanup_rejected=False, auto_release=True)
-        self.assertEqual(r.status, core.SUBMITTED, r.detail)
-        self.assertIn('new-1', w.info['bag']['pet'])
-        self.assertEqual(w.freed[0]['entityId'], 'new-2')
-        saved = journal.load_file(next(Path(self.temp.name).rglob('gpt_*.json')))[0]
-        self.assertNotIn('freshCaptureReleases', saved)
-
     def test_background_interleave_requires_query_before_free(self):
         w = World();w.seeds = [{'capacity': 1}]
         pump = core.Session.pump
@@ -646,7 +672,7 @@ class HarvestFlowTests(unittest.TestCase):
             session.hook('test_background', lambda: None)
             return pump(session)
         with mock.patch.object(core.Session, 'pump', background):
-            result = self.execute(w, cleanup_rejected=True)
+            result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         finish = w.events.index(('write', dungeon.R_FINISH))
         free = w.events.index(('write', pet_catch.R_FREE))
@@ -657,60 +683,50 @@ class HarvestFlowTests(unittest.TestCase):
     def test_fresh_reject_lost_free_response_reconciles_without_resending(self):
         w = World();w.seeds = [{'capacity': 1}];w.lost_after = pet_catch.R_FREE
         with self.assertRaises(core.UncertainOutcome):
-            self.execute(w, cleanup_rejected=True)
+            self.execute(w)
         resume = dict(self.last_ctx.progress)
-        result = self.execute(w, resume=resume, cleanup_rejected=True)
+        result = self.execute(w, resume=resume)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
-        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])  # 丢了回执的那次没重发
         self.assertEqual(w.capture_count, 2)
 
     def test_fresh_reject_ack_before_failed_refresh_is_not_freed_twice(self):
         w = World();w.seeds = [{'capacity': 1}];w.fail_refresh_after = pet_catch.R_FREE
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.PAUSED)
         saved = journal.load_file(next(Path(self.temp.name).rglob('gpt_*.json')))[0]
         self.assertNotEqual((saved['pending'] or {}).get('kind'), 'free')
         self.assertEqual(saved['pets']['new-1']['phase'], 'released_unverified')
         self.assertTrue(saved['pets']['new-1']['freshReleaseAck'])
-        result = self.execute(w, resume=dict(self.last_ctx.progress), cleanup_rejected=True)
+        result = self.execute(w, resume=dict(self.last_ctx.progress))
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
-        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])
 
     def test_fresh_release_window_queries_after_eight_before_next_capture(self):
         w = World();w.seeds = [{'capacity': 1} for _ in range(9)]
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
-        frees = [i for i, event in enumerate(w.events) if event == ('write', pet_catch.R_FREE)]
-        self.assertEqual(w.events[frees[7]+1], ('refresh', None))
-        self.assertNotIn(('refresh', None), w.events[frees[0]+1:frees[7]])
-        self.assertEqual([p['entityId'] for p in w.freed], [f'new-{n}' for n in range(1, 10)])
+        self.assertEqual(self.reentries(w), 0)
+        self.assertEqual([p['entityId'] for p in w.freed], [f'new-{n}' for n in range(1, 11)])  # 9 只落选 + 回收的第 10 只
 
     def test_dual_candidates_share_one_query_and_do_not_overcapture(self):
         w = World(dual=True)
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
-        captures = [i for i, e in enumerate(w.events) if e == ('write', pet_catch.R_CAPTURE)]
-        takeoff = w.events.index(('write', cultivation.R_TAKEOFF))
         self.assertEqual(w.capture_count, 2)
-        self.assertNotIn(('refresh', None), w.events[captures[0]+1:takeoff])  # 两只候选都留到上阵时一起查
-        self.assertEqual(w.events[takeoff+1], ('refresh', None))
+        self.assertEqual(self.reentries(w), 0)
 
     def test_single_slot_candidate_is_verified_by_the_equip_query(self):
         w = World();w.info['p1']['equipments'].pop('pet');w.seeds = [{'capacity': 1}]
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
-        capture = [i for i, e in enumerate(w.events) if e == ('write', pet_catch.R_CAPTURE)][1]
-        equip = w.events.index(('write', cultivation.R_EQUIP))
-        # 落选的 new-1 放了没查、候选 new-2 抓了没查，都留给上阵后那一次查询
-        self.assertNotIn(('refresh', None), w.events[capture+1:equip])
-        pickup = w.events.index(('write', dungeon.R_PICKUP))
-        self.assertEqual(w.events[equip+1:pickup].count(('refresh', None)), 1)
+        self.assertEqual(self.reentries(w), 0)
         self.assertEqual([p['entityId'] for p in w.freed][:1], ['new-1'])
 
     def test_finished_pet_is_swapped_out_by_next_candidate_without_takeoff(self):
         w = World()
         w.growth = {'new-1': {'8200610': 1, '8200710': 1, '8200810': 1, '8200910': 1}}  # 一场后满槽落选
-        result = self.execute(w, auto_release=True, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         writes = [(i, e[1]) for i, e in enumerate(w.events) if e[0] == 'write']
         equips = [i for i, route in writes if route == cultivation.R_EQUIP]
@@ -720,7 +736,7 @@ class HarvestFlowTests(unittest.TestCase):
         frees = [i for i, e in enumerate(w.events) if e == ('write', pet_catch.R_FREE)]
         free_new1 = frees[[p['entityId'] for p in w.freed].index('new-1')]
         self.assertGreater(free_new1, equips[1])  # 换下来以后才放生
-        self.assertIn(('refresh', None), w.events[equips[1]+1:free_new1])  # 放生前有一次查询核验
+        self.assertEqual(self.reentries(w), 0)  # 放生前按回复和推送更新的本地数据核对，不重进角色
         self.assertEqual(w.info['p1']['equipments']['pet']['entityId'], 'old')
 
     def _with_exp_table(self):
@@ -737,7 +753,7 @@ class HarvestFlowTests(unittest.TestCase):
     def test_continuing_pet_skips_query_after_field_when_prediction_matches(self):
         w = TableWorld(target_at=5)
         with self._with_exp_table():
-            result = self.execute(w, auto_release=True, cleanup_rejected=True)
+            result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         gaps = self._field_gaps(w)
         self.assertGreaterEqual(len(gaps), 2)
@@ -751,7 +767,7 @@ class HarvestFlowTests(unittest.TestCase):
     def test_upgrade_push_arriving_during_short_wait_still_skips_query(self):
         w = TableWorld(target_at=5, hold_pushes=True, arrive_on_poll=True)
         with self._with_exp_table():
-            result = self.execute(w, auto_release=True, cleanup_rejected=True)
+            result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertGreater(w.polls, 0)
         self.assertIn(False, self._field_gaps(w))
@@ -759,7 +775,7 @@ class HarvestFlowTests(unittest.TestCase):
     def test_upgrade_push_arriving_with_settlement_still_skips_query(self):
         w = TableWorld(target_at=5, hold_pushes=True, with_next_request=True)
         with self._with_exp_table():
-            result = self.execute(w, auto_release=True, cleanup_rejected=True)
+            result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertEqual(w.polls, 0)  # 推送跟着结算请求到了，不用再等
         self.assertIn(False, self._field_gaps(w))
@@ -767,25 +783,9 @@ class HarvestFlowTests(unittest.TestCase):
     def test_late_upgrade_push_falls_back_to_query(self):
         w = TableWorld(target_at=5, hold_pushes=True)  # 升级推送一直不到
         with self._with_exp_table():
-            result = self.execute(w, auto_release=True, cleanup_rejected=True)
+            result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertNotIn(False, self._field_gaps(w))  # 每场后都查询
-
-    def test_changed_single_slot_candidate_stops_before_field(self):
-        w = World();w.info['p1']['equipments'].pop('pet')
-        request = w.request
-        def change(route, body):
-            result = request(route, body)
-            if route == dungeon.R_FINISH and w.capture_count == 1:
-                w.info['bag']['pet']['new-1']['skill']['passivity']['8200610'] = 2
-            return result
-        w.request = change
-        result = self.execute(w, cleanup_rejected=True)
-        self.assertEqual(result.status, core.PAUSED)
-        self.assertIn('短批候选实体未核验', result.detail)
-        self.assertEqual(len(self.calls(w, dungeon.R_PICKUP)), 0)
-        self.assertEqual(w.freed, [])
-        self.assertIn('new-1', w.info['bag']['pet'])
 
     def test_unverified_first_candidate_resumes_without_recapturing_it(self):
         w = World(dual=True)
@@ -797,39 +797,61 @@ class HarvestFlowTests(unittest.TestCase):
             return result
         w.request = disconnect
         with self.assertRaises(core.UncertainOutcome):
-            self.execute(w, cleanup_rejected=True)
+            self.execute(w)
         saved = journal.load_file(next(Path(self.temp.name).rglob('gpt_*.json')))[0]
         self.assertTrue(saved['pets']['new-1']['captureUnverified'])
-        again = self.execute(w, resume=dict(self.last_ctx.progress), cleanup_rejected=True)
+        again = self.execute(w, resume=dict(self.last_ctx.progress))
         self.assertEqual(again.status, core.SUBMITTED, again.detail)
         self.assertEqual(w.capture_count, 2)
-
-    def test_changed_candidate_in_shared_query_stops_before_equipping(self):
-        w = World(dual=True)
-        request = w.request
-        def change(route, body):
-            result = request(route, body)
-            if route == dungeon.R_FINISH and w.capture_count == 1:
-                w.info['bag']['pet']['new-1']['skill']['passivity']['8200610'] = 2
-            return result
-        w.request = change
-        result = self.execute(w, cleanup_rejected=True)
-        self.assertEqual(result.status, core.PAUSED)
-        self.assertIn('短批候选实体未核验', result.detail)
-        self.assertEqual(len(self.calls(w, cultivation.R_EQUIP)), 0)
-        self.assertIn('new-1', w.info['bag']['pet'])
 
     def test_fresh_release_window_is_bounded_by_free_bag_slots(self):
         w = World();w.info['bag']['petMaxNum'] = 3
         w.seeds = [{'capacity': 1} for _ in range(3)]
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
-        frees = [i for i, event in enumerate(w.events) if event == ('write', pet_catch.R_FREE)]
-        self.assertEqual(w.events[frees[1]+1], ('refresh', None))
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2', 'new-3', 'new-4'])
+        self.assertEqual(self.reentries(w), 0)
+
+    def test_whole_run_never_reenters_role(self):
+        for kwargs in ({}, {'dual': True}, {'forget': 0, 'warehouse': 10}, {'gourds': 0}):
+            with self.subTest(**kwargs):
+                w = World(**kwargs)
+                result = self.execute(w, goal=2)
+                self.assertEqual(result.status, core.SUBMITTED, result.detail)
+                self.assertEqual(self.reentries(w), 0)
+
+    def test_unreadable_reply_reenters_once_and_continues(self):
+        w = World()
+        request = w.request
+        def bare(route, body):
+            reply = request(route, body)
+            return {'code': 200} if route == cultivation.R_EQUIP else reply  # 上阵回复认不出
+        w.request = bare
+        result = self.execute(w)
+        self.assertEqual(result.status, core.SUBMITTED, result.detail)
+        equip = w.events.index(('write', cultivation.R_EQUIP))
+        self.assertEqual(w.events[equip+1], ('refresh', None))
+        saved = journal.load_file(next(Path(self.temp.name).rglob('gpt_*.json')))[0]
+        reasons = sum(c.get('reentryReasons', {}).get('equip回复认不出', 0) for c in saved['performance']['contexts'].values())
+        self.assertEqual(reasons, 2)  # 上阵和收尾恢复原阵容各一次
+
+    def test_changed_pet_in_reply_stops_before_free(self):
+        w = World();w.seeds = [{'capacity': 1}]
+        request = w.request
+        def changed(route, body):
+            reply = request(route, body)
+            if route == pet_catch.R_CAPTURE:  # 捕捉回复里的宠物和服务器上的对不上，推送随后给出真实的
+                w.pushes.append(SimpleNamespace(route='onPetUpgrade', body={'data': copy.deepcopy(w.find(f'new-{w.capture_count}'))}))
+                reply['give'][0]['data']['capacity'] = 5
+            return reply
+        w.request = changed
+        result = self.execute(w)
+        self.assertEqual(result.status, core.PAUSED)
+        self.assertEqual(w.freed, [])
 
     def test_gourds_remain_conservative_without_per_capture_refresh(self):
         w = World(gourds=3);w.seeds = [{'capacity': 1} for _ in range(3)]
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         self.assertEqual(w.capture_count, 4)
         self.assertEqual(len(self.calls(w, pet_catch.R_BUY)), 1)
@@ -846,28 +868,15 @@ class HarvestFlowTests(unittest.TestCase):
                 return {'code': 200}
             return request(route, body)
         w.request = retain
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.PAUSED)
         self.assertIn('短批结果未核验', result.detail)
         self.assertEqual(len(self.calls(w, cultivation.R_EQUIP)), 0)
         before = len(w.sent)
-        again = self.execute(w, resume=dict(self.last_ctx.progress), cleanup_rejected=True)
+        again = self.execute(w, resume=dict(self.last_ctx.progress))
         self.assertEqual(again.status, core.PAUSED)
         self.assertEqual(len(w.sent), before)
         self.assertIn('new-1', w.info['bag']['pet'])
-
-    def test_exhausted_local_gourd_budget_refreshes_before_purchase(self):
-        w = World(gourds=3);w.seeds = [{'capacity': 1} for _ in range(3)]
-        request = w.request
-        def conservative(route, body):
-            response = request(route, body)
-            if route == pet_catch.R_CAPTURE and w.capture_count <= 3:
-                w.add(pet_catch.GOURD_ID, 1)
-            return response
-        w.request = conservative
-        result = self.execute(w, cleanup_rejected=True)
-        self.assertEqual(result.status, core.SUBMITTED, result.detail)
-        self.assertEqual(len(self.calls(w, pet_catch.R_BUY)), 0)
 
     def test_changed_fresh_entity_is_preserved_before_free(self):
         w = World();w.seeds = [{'capacity': 1}]
@@ -878,7 +887,7 @@ class HarvestFlowTests(unittest.TestCase):
                 raw = copy.deepcopy(raw);raw['capacity'] = 5
             return raw
         with mock.patch.object(core.Session, 'pet_entity', altered):
-            result = self.execute(w, cleanup_rejected=True)
+            result = self.execute(w)
         self.assertEqual(result.status, core.PAUSED)
         self.assertEqual(w.freed, [])
         self.assertIn('new-1', w.info['bag']['pet'])
@@ -886,19 +895,19 @@ class HarvestFlowTests(unittest.TestCase):
     def test_role_cap_skips_later_batches_and_replaces_only_capped_pet(self):
         w = World();w.info['p1']['level'] = 10;w.drop_count = 49
         w.growth['new-1'] = {'8200610': 1}
-        result = self.execute(w, cleanup_rejected=True)
+        result = self.execute(w)
         self.assertEqual(result.status, core.SUBMITTED, result.detail)
         first_main = next(i for i, (r, b) in enumerate(w.sent) if r == dungeon.R_CREATE and b['mid'] == 79)
         finish = next(i for i in range(first_main+1, len(w.sent)) if w.sent[i][0] == dungeon.R_FINISH)
         self.assertEqual(sum(r == dungeon.R_PICKUP for r, _ in w.sent[first_main:finish]), 24)
-        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])
 
     def test_vip_below_three_uses_four_and_three_is_reject_not_protected(self):
         w = World(vip=2)
         w.growth['new-1'] = {'8200610': 3, '8200710': 1, '8200810': 1, '8200910': 1}
-        r = self.execute(w, cleanup_rejected=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
-        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1', 'new-2'])
         self.assertEqual(self.calls(w, cultivation.R_REMOVE)[0]['skLev'], 4)
 
     def test_no_old_counter_or_combined_release_option_is_used(self):
@@ -906,7 +915,7 @@ class HarvestFlowTests(unittest.TestCase):
         r = self.execute(w, times=0, capture_times=0, release_after_100=True)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual(w.count(cultivation.FLOWER), 1)
-        self.assertEqual(w.freed, [])
+        self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])  # 旧选项名不起作用，照常放回收后的那只
 
     def test_auto_buy_9999_gourds_with_spirit(self):
         w = World(gourds=0)
@@ -933,13 +942,13 @@ class HarvestFlowTests(unittest.TestCase):
     def test_kick_after_remove_before_refresh_resumes_without_duplicate(self):
         w = World()
         w.fail_refresh_after = cultivation.R_REMOVE
-        r = self.execute(w, auto_release=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.PAUSED)
         from zmxy.store import Store
         store = Store(Path(self.temp.name) / 'settings.json')
         account = {'name': '测试', 'username': 'harvest-test', 'uid': 1,
                    'saves': {'1': {'tasks': ['pet_cultivation'], 'options': {
-                       'pet_cultivation': {'levels': [79], 'harvest_times': 1, 'auto_release': True}}}}}
+                       'pet_cultivation': {'levels': [79], 'harvest_times': 1}}}}}
         store.data['accounts'] = [account]
         store.add_resume(account, 1, ['pet_cultivation'])
         store.add_progress(account, 1, 'pet_cultivation', dict(r.progress))
@@ -948,7 +957,7 @@ class HarvestFlowTests(unittest.TestCase):
         self.assertEqual(len(restored), 1)
         progress = restored[0].options['pet_cultivation']['resume_done']
         self.assertTrue(any(k.startswith(journal.PREFIX) for k in progress))
-        r = self.execute(w, resume=progress, auto_release=True)
+        r = self.execute(w, resume=progress)
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual(len(self.calls(w, cultivation.R_REMOVE)), 1)
         self.assertEqual(len(w.freed), 1)
@@ -986,8 +995,8 @@ class HarvestFlowTests(unittest.TestCase):
         w = World()
         w.lost_after = pet_catch.R_FREE
         with self.assertRaises(core.UncertainOutcome):
-            self.execute(w, auto_release=True)
-        r = self.execute(w, resume=dict(self.last_ctx.progress), auto_release=True)
+            self.execute(w)
+        r = self.execute(w, resume=dict(self.last_ctx.progress))
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
 
@@ -995,8 +1004,8 @@ class HarvestFlowTests(unittest.TestCase):
         w = World()
         w.lost_after = pet_catch.R_CAPTURE
         with self.assertRaises(core.UncertainOutcome):
-            self.execute(w, auto_release=True, cleanup_rejected=True)
-        r = self.execute(w, resume=dict(self.last_ctx.progress), auto_release=True, cleanup_rejected=True)
+            self.execute(w)
+        r = self.execute(w, resume=dict(self.last_ctx.progress))
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertIn('new-1', w.info['bag']['pet'])
         self.assertEqual([p['entityId'] for p in w.freed], ['new-2'])
@@ -1008,13 +1017,13 @@ class HarvestFlowTests(unittest.TestCase):
         self.assertEqual(r.status, core.SUBMITTED, r.detail)
         self.assertEqual(len(self.calls(w, dungeon.R_PICKUP)), 24)
 
-    def test_ui_has_only_harvest_count_two_independent_disposal_switches(self):
+    def test_ui_has_only_harvest_count_and_no_release_switches(self):
         ch = core.load_tasks()['pet_cultivation'].choices
         self.assertFalse(ch.times)
         self.assertIsNone(ch.items)
         self.assertEqual(ch.button, '设置')
         self.assertEqual([x.key for x in ch.picks], ['harvest_times'])
-        self.assertEqual({k for k, _ in ch.toggles}, {'auto_release', 'cleanup_rejected'})
+        self.assertEqual(ch.toggles, ())  # 2026-12-04 用户要求删掉两个放生开关，一律放
         self.assertIn('VIP3 及以上 3 级，以下 4 级', ch.note)
         self.assertIn('理论约 120 只', ch.note)
         self.assertIn('4 级：理论约 1500 只', ch.note)
@@ -1130,11 +1139,12 @@ class HarvestFlowTests(unittest.TestCase):
         original = w.request
         def changed(route, body):
             reply = original(route, body)
-            if route == cultivation.R_REMOVE:
-                w.info['bag']['pet'][body['entityId']]['skill']['passivity']['8200710'] = 2
+            if route == cultivation.R_REMOVE:  # 回复里那只宠物的别的潜能也变了
+                w.find(body['entityId'])['skill']['passivity']['8200710'] = 2
+                reply['pet']['skill']['passivity']['8200710'] = 2
             return reply
         w.request = changed
-        r = self.execute(w, auto_release=True)
+        r = self.execute(w)
         self.assertEqual(r.status, core.PAUSED)
         self.assertEqual(self.last_ctx.progress['harvested'], 0)
         self.assertEqual(w.freed, [])
@@ -1142,18 +1152,19 @@ class HarvestFlowTests(unittest.TestCase):
     def test_resume_never_adopts_an_old_pet_into_disposal_list(self):
         w = World()
         w.fail_refresh_after = cultivation.R_REMOVE
-        r = self.execute(w, auto_release=True)
+        r = self.execute(w)
         path = next(Path(self.temp.name).rglob('gpt_*.json'))
         import json
         saved = json.loads(path.read_text(encoding='utf-8'))
         saved['pets']['old'] = {'entityId': 'old', 'petId': 170111101, 'nickname': '旧宠', 'phase': 'recovered'}
         path.write_text(json.dumps(saved, ensure_ascii=False), encoding='utf-8')
-        r = self.execute(w, resume=r.progress, auto_release=True)
+        r = self.execute(w, resume=r.progress)
         self.assertEqual(r.status, core.PAUSED)
         self.assertEqual(w.freed, [])
 
     def test_full_pet_storage_stops_before_auto_purchase(self):
         w = World(gourds=0)
+        w.info['bag']['pet']['spare'] = w.raw('spare', level=20, nickName='备用')
         w.info['bag']['petMaxNum'] = 1
         r = self.execute(w)
         self.assertEqual(r.status, core.PAUSED)
@@ -1177,9 +1188,9 @@ class HarvestFlowTests(unittest.TestCase):
     def test_resumed_recovered_pet_can_be_released_before_material_exhaustion_stop(self):
         w = World(forget=1)
         w.fail_refresh_after = cultivation.R_REMOVE
-        r = self.execute(w, goal=2, auto_release=True)
+        r = self.execute(w, goal=2)
         self.assertEqual(r.status, core.PAUSED)
-        r = self.execute(w, goal=2, resume=r.progress, auto_release=True)
+        r = self.execute(w, goal=2, resume=r.progress)
         self.assertEqual(r.status, core.PAUSED)
         self.assertEqual([p['entityId'] for p in w.freed], ['new-1'])
         self.assertEqual(w.capture_count, 1)

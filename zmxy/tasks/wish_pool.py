@@ -2,6 +2,9 @@
 
 池子：彻悟池(pos 3)、无量池(pos 4)、本阵营的轮回池(阵营*10+3)、圆满池(阵营*10+4)。
 许愿只花灵魂；总费用大于灵魂余额时一次都不许。
+
+被顶号打断（recheck）：继续时不用问用户——没有用户设的次数，每次都按服务器的 everyWeekSetting.wish[今天].pos
+（各池今天已许几次）把剩下的许满，被打断那一次算了就少许一次；上期奖励领过后记录里有 reward，不会再领。
 """
 
 from __future__ import annotations
@@ -136,7 +139,7 @@ def count_after(resp: Mapping[str, Any], cur_key: str, pos: int) -> int | None:
 
 # getWishPoolInfo 含 guard 关键词 wish：需要登记为已审核路由，但它仍是只读请求。
 @task(ID, "许愿池", reads={ROUTE_INFO}, writes={ROUTE_WISH, ROUTE_REWARD},
-      spends={ROUTE_INFO, ROUTE_WISH, ROUTE_REWARD})
+      spends={ROUTE_INFO, ROUTE_WISH, ROUTE_REWARD}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     try:
         resp = ctx.request(ROUTE_INFO, {})
@@ -197,7 +200,7 @@ def run(ctx: TaskContext) -> TaskResult:
     for o, cur, costs in plan:
         for cost in costs:
             if ctx.stopped or ctx.winding:
-                return TaskResult(ID, SUBMITTED if done else SKIPPED, f"已停止；许愿 {done} 次，灵魂 {spent:,}" + note)
+                return TaskResult(ID, BLOCKED if done or note else SKIPPED, f"已停止；许愿 {done} 次，灵魂 {spent:,}" + note)
             resp = ctx.request(ROUTE_WISH, {"wishId": o["wish_id"]})  # 超时由框架按"结果未知"处理
             gains.add(resp, ctx.session.drain_pushes())
             if count_after(resp, cur_key, o["pos"]) != cur + 1:

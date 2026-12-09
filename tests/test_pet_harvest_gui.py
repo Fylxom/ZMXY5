@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.support import close_window
+
 try:
     from PySide6.QtWidgets import QApplication, QLabel
     from PySide6.QtGui import QFontDatabase
@@ -28,16 +30,14 @@ class HarvestGuiTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.store = Store(Path(self.temp.name)/'settings.json')
         self.store.accounts[:] = [{'username': 'u', 'name': '离线测试', 'saves': {
-            '1': {'tasks': [], 'options': {'pet_cultivation': {'harvest_times': 3,
-                'auto_release': True, 'cleanup_rejected': False, 'levels': [61]}}},
-            '2': {'tasks': [], 'options': {'pet_cultivation': {'harvest_times': 5,
-                'auto_release': False, 'cleanup_rejected': True}}}}}]
+            '1': {'tasks': [], 'options': {'pet_cultivation': {'harvest_times': 3, 'levels': [61]}}},
+            '2': {'tasks': [], 'options': {'pet_cultivation': {'harvest_times': 5}}}}}]
         with mock.patch.object(gui, 'Store', return_value=self.store):
             self.win = gui.App(background=True)
         self.win._timer.stop()
         self.addCleanup(lambda: self.app.setQuitOnLastWindowClosed(True))
         self.app.setQuitOnLastWindowClosed(False)
-        self.addCleanup(self.win.close)
+        self.addCleanup(close_window, self.win)
         self.win.current = 0
         self.win._set_slot(1)
         self.win._load_pet_harvest(self.store.save_view(self.store.accounts[0], 1))
@@ -47,7 +47,8 @@ class HarvestGuiTests(unittest.TestCase):
         self.assertNotIn('pet_cultivation', self.win.weekly_run_ids)
         self.assertIn('pet_cultivation', self.win.exec_btns)
         self.assertIsNotNone(self.win.pet_harvest_count)
-        self.assertEqual(set(self.win.pet_harvest_flags), {'auto_release', 'cleanup_rejected'})
+        self.assertFalse(hasattr(self.win, 'pet_harvest_flags'))  # 两个放生开关已删
+        self.assertFalse([w for w in self.win.findChildren(QLabel) if w.text() in ('自动放生（回收后）', '落选清理')])
         titles = [w for w in self.win.findChildren(QLabel) if w.text() == '刷益灵花']
         self.assertEqual(len(titles), 1)
         self.assertIs(self.win.pet_harvest_count.parentWidget(), self.win.pet_buy.parentWidget())
@@ -82,11 +83,6 @@ class HarvestGuiTests(unittest.TestCase):
         dialog.toggle(10013)
         self.assertEqual(dialog.picked, {10013})
 
-    def test_old_options_load_without_enabling_both_switches(self):
-        self.assertEqual(self.win.pet_harvest_count.get(), '3')
-        self.assertTrue(self.win.pet_harvest_flags['auto_release'].get())
-        self.assertFalse(self.win.pet_harvest_flags['cleanup_rejected'].get())
-
     def test_vip_note_uses_existing_hover_hint_and_level_wording(self):
         card = self.win.pet_harvest_count.parentWidget()
         labels = card.findChildren(QLabel)
@@ -100,13 +96,10 @@ class HarvestGuiTests(unittest.TestCase):
 
     def test_edit_and_reopen_persist_same_task_options(self):
         self.win.pet_harvest_count.set('7')
-        self.win.pet_harvest_flags['auto_release'].set(False)
-        self.win.pet_harvest_flags['cleanup_rejected'].set(True)
         self.win.save_pet_harvest()
         saved = Store(self.store.path).save_view(self.store.accounts[0], 1)['options']['pet_cultivation']
         self.assertEqual(saved['harvest_times'], '7')
-        self.assertFalse(saved['auto_release'])
-        self.assertTrue(saved['cleanup_rejected'])
+        self.assertNotIn('auto_release', saved)
         self.assertEqual(saved['levels'], [61])  # 仅编辑新控件，不覆写其他旧数据。
 
     def test_load_other_slot_does_not_overwrite_previous_slot(self):
@@ -115,8 +108,6 @@ class HarvestGuiTests(unittest.TestCase):
             self.win._load_pet_harvest(self.store.save_view(self.store.accounts[0], 2))
         save.assert_not_called()
         self.assertEqual(self.win.pet_harvest_count.get(), '5')
-        self.assertFalse(self.win.pet_harvest_flags['auto_release'].get())
-        self.assertTrue(self.win.pet_harvest_flags['cleanup_rejected'].get())
 
     def test_execute_starts_harvest_directly_without_dialog(self):
         with mock.patch.object(self.win, 'start') as start, mock.patch.object(self.win, 'choose') as choose:

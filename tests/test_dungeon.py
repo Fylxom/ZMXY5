@@ -4,7 +4,7 @@ from unittest import mock
 
 from zmxy import data, dungeon, pickup, protocol as p, quota, state
 from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
-from tests.support import LEVEL, Fake, elite_info, run_dungeon as run
+from tests.support import LEVEL, Fake, elite_info, new_session, run_dungeon as run, ts
 
 
 _UNLOCK_PATCH = None
@@ -275,8 +275,7 @@ class MainTests(unittest.TestCase):
 
     def test_times_defaults_to_one_when_unset_and_caps_shown_to_gui(self):
         conn = Fake()
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, {}
+        session = new_session(conn, {}, link=False)
         spec = load_tasks()["dungeon_main"]
         session.bind(spec)
         spec.run(TaskContext(session, {"levels": [51]}))     # 没写 times：默认 1 次
@@ -287,8 +286,7 @@ class MainTests(unittest.TestCase):
     def test_no_default_levels(self):
         for task_id in ("dungeon_main", "dungeon_elite", "dungeon_nightmare"):
             conn = Fake()
-            session = Session(p.ClientConfig(uid=1, username="u"))
-            session._conn, session.info = conn, elite_info()
+            session = new_session(conn, elite_info(), link=False)
             spec = load_tasks()[task_id]
             session.bind(spec)
             self.assertEqual((spec.run(TaskContext(session, {})).status, conn.sent), ("skipped", []))
@@ -300,6 +298,48 @@ class EliteTests(unittest.TestCase):
         res = run("dungeon_elite", conn, elite_info(used=1))
         self.assertEqual(res.status, "submitted", res.detail)
         self.assertEqual(conn.routes(), ["createSinglePlayerCopy", "finishSingleCopy", "getCard", "turnCard"])
+
+    def test_kick_mid_attempt_is_settled_by_server_count_on_resume(self):
+        """被顶号打断的那一场：断点里留“开打前还剩几次”，接着做时按重新登录读到的次数判断——少了不重打，没少重打，读不出不打。"""
+        def kicked(route, body):
+            if route == dungeon.R_CREATE:
+                raise UncertainOutcome("createSinglePlayerCopy 请求结果未知（服务器踢出了当前会话）")
+        session = new_session(Fake(kicked), elite_info(used=0), link=False)
+        spec = load_tasks()["dungeon_elite"]
+        session.bind(spec)
+        ctx = TaskContext(session, {"levels": [30600], "times": 1})
+        with self.assertRaises(UncertainOutcome):
+            spec.run(ctx)
+        self.assertEqual(dict(ctx.progress), {"30600?left": 2})
+        for info, sent, status in ((elite_info(used=1), [], "submitted"),            # 那一场扣了次数：算打过
+                                   (elite_info(used=0), ["createSinglePlayerCopy"], "submitted"),  # 没扣：重打
+                                   ({}, [], "blocked")):                               # 读不出次数：不猜
+            with self.subTest(info=info):
+                conn = Fake()
+                res = run("dungeon_elite", conn, info, {"levels": [30600], "times": 1, "resume_done": dict(ctx.progress)})
+                self.assertEqual((res.status, conn.routes()[:1]), (status, sent), res.detail)
+                self.assertNotIn("30600?left", dict(res.progress or {}))
+
+    def test_witness_kept_when_festival_stats_are_used(self):
+        """带盛典关卡参数的那一场照样留见证（道具价值低，用户定的：按这一场算没算继续，不问）。"""
+        def kicked(route, body):
+            if route == dungeon.R_CREATE:
+                raise UncertainOutcome("createSinglePlayerCopy 请求结果未知（服务器踢出了当前会话）")
+        session = new_session(Fake(kicked), elite_info(used=0), link=False)
+        session.bind(load_tasks()["dungeon_elite"])
+        ctx = TaskContext(session, {})
+        with self.assertRaises(UncertainOutcome):
+            dungeon.run_level(ctx, dungeon.level(30600), 1, dungeon.Gains(), battle_stats={"x": 1}, recheck=True)
+        self.assertIn("30600?left", dict(ctx.progress))
+
+    def test_witness_is_dropped_once_the_attempt_settles(self):
+        conn = Fake()
+        session = new_session(conn, elite_info(used=0), link=False)
+        spec = load_tasks()["dungeon_elite"]
+        session.bind(spec)
+        ctx = TaskContext(session, {"levels": [30600], "times": 1})
+        self.assertEqual(spec.run(ctx).status, "submitted")
+        self.assertEqual(dict(ctx.progress), {"30600": 1})
 
     def test_no_count_left_sends_nothing(self):
         conn = Fake()
@@ -340,8 +380,7 @@ class EliteTests(unittest.TestCase):
         from dataclasses import replace
         from zmxy import api
         conn = Fake(lambda r, b: "道具不足" if r == api.R_USE_ITEM else None)
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, elite_info()
+        session = new_session(conn, elite_info(), link=False)
         spec = load_tasks()["dungeon_elite"]
         session.bind(replace(spec, writes=spec.writes | {api.R_USE_ITEM}))
         with self.assertRaises(dungeon.Stop) as caught:
@@ -352,8 +391,7 @@ class EliteTests(unittest.TestCase):
 
     def test_counts_are_not_reused_within_one_connection(self):
         conn = Fake()
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, elite_info(used=1)
+        session = new_session(conn, elite_info(used=1), link=False)
         spec = load_tasks()["dungeon_elite"]
         session.bind(spec)
         opts = {"levels": [30600], "times": 1}
@@ -426,8 +464,7 @@ class NightmareTests(unittest.TestCase):
                     return {"code": 200, "items": items}
                 if route == dungeon.R_TURN_CARD:
                     return {"code": 200, "give": [next(turns)]}
-            session = Session(p.ClientConfig(uid=1, username="u"))
-            session._conn, session.info = Fake(handler), NIGHTMARE_INFO | {"bag": {"item": [{"id": 101006501, "count": stock}]}}
+            session = new_session(Fake(handler), NIGHTMARE_INFO | {"bag": {"item": [{"id": 101006501, "count": stock}]}}, link=False)
             spec = load_tasks()["dungeon_nightmare"]
             session.bind(spec)
             spec.run(TaskContext(session, {"times": 1, "levels": [40050], "key_gem_box": True}, log=lines.append))
@@ -521,9 +558,8 @@ class ProgressTests(unittest.TestCase):
     def test_progress_is_logged_and_stop_works_inside_a_task(self):
         import threading
         lines, stop = [], threading.Event()
-        session = Session(p.ClientConfig(uid=1, username="u"))
         conn = Fake()
-        session._conn, session.info = conn, {}
+        session = new_session(conn, {}, link=False)
         spec = load_tasks()["dungeon_main"]
         session.bind(spec)
 
@@ -579,6 +615,25 @@ class SafetyTests(unittest.TestCase):
         conn = Fake()
         res = run("dungeon_main", conn, {}, {"times": 3, "levels": [51], "resume_done": {"51": 3}})
         self.assertEqual((res.status, conn.sent), ("submitted", []))   # 都打完了：什么也不发
+
+    def test_progress_is_live_after_every_settle(self):
+        """每结算一次就记进 ctx.progress（手机执行随时存盘），不等整个任务结束：程序中途被杀也不会从旧次数多打。"""
+        seen = []
+        holder = {}
+
+        def handler(route, body):
+            if route == dungeon.R_FINISH:
+                seen.append(dict(holder["ctx"].progress))  # 结算这一场时：前面那几场已经记上了
+            return None
+        conn = Fake(handler)
+        s = new_session(conn, {}, now=ts(2026, 10, 1))
+        spec = load_tasks()["dungeon_main"]
+        s.bind(spec)
+        ctx = holder["ctx"] = TaskContext(s, {"times": 3, "levels": [51], "resume_done": {"51": 1}})
+        res = spec.run(ctx)
+        self.assertEqual(res.status, "submitted")
+        self.assertEqual(seen, [{"51": 1}, {"51": 2}])
+        self.assertEqual(dict(ctx.progress), {"51": 3})
 
     def test_other_pickup_error_does_not_settle(self):
         def handler(route, body):

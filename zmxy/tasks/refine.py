@@ -13,7 +13,7 @@
 今天用了几次在 ``everyDaySetting.amuletResetCnt``）把**成长值和祝福一起重洗、洗出来直接覆盖**，不能只洗一半、不能保留旧的 → 只有“洗到满足条件就停”这一种控制。
 设置里先选角色和一件法宝（``options["fabao"]["pick"] = {"entity": entityId, "id": 当前编号}``，以 ``entity`` 识别实体，阶数变化后的 ``id`` 仅作当前类型信息；装备着的、背包里的都行，清单由“读取”/ 任务写进 profile 的 ``fabaos``），
 成长值筛选（``growth_on`` + ``growth``：成长值 ≥ 多少）和祝福筛选（``wish_on`` + ``wish_num``：目标祝福数，``wish``：候选祝福）按法宝实体分别保存在 ``per_pick`` 里；祝福候选可以多于目标数，洗到候选中命中至少 ``wish_num`` 个就停。
-开着的条件都满足 = 已达标，不洗；没满足就洗（**已经满足的那一项也会一起被洗掉**）。条件到不了（成长超上限、祝福个数超这个品质的上限）不洗。
+开着的条件都满足 = 已达标，不洗；没满足就洗（**已经满足的那一项也会一起被洗掉**）。条件到不了（成长超上限、祝福个数超这个品质的上限或比候选还多）不洗；没有 ``per_pick`` 的旧平铺格式当成没设置，不洗。
 **羽毛、精魄每洗完一次都重新读一次角色状态**，下一次按读回来的属性算达没达标、锁哪几条；羽毛达标的一律锁上再洗。
 法宝满足已开启的筛选条件后就标红（不要求还有免费次数）；羽毛、精魄已经都达标或属性全锁着且免费次数还有剩时也标红。结果写进存档 profile 的 ``IDLE``，提醒去换目标；
 在设置里点“完成”就撤掉，下次执行再判断。
@@ -65,7 +65,7 @@ from .rewards import with_idle_error
 
 ID = "refine"
 R_FABAO_FREE = "scene.magicWeaponHandler.tryResetAttrFreeVIP"  # 法宝的免费洗炼：成长值和祝福一起重洗，洗出来直接覆盖（MagicWeaponProxy.resetVip）
-R_FEATHER, R_FEATHER_SURE = "scene.wingHandler.featherRest", "scene.wingHandler.featherSureRest"
+R_FEATHER_SURE = "scene.wingHandler.featherSureRest"
 R_FLAG, R_FLAG_SURE = "scene.formationHandler.formationFlagRest", "scene.formationHandler.formationFlagSureRest"
 ATTRS = (("hpMax", "生命"), ("mpMax", "魔法"), ("atk", "攻击"), ("phyDef", "防御"), ("hit", "命中"), ("dodge", "闪避"),
          ("critical", "暴击"), ("toughness", "韧性"), ("lucky", "幸运"), ("guardian", "守护"), ("reHP", "回血"), ("reMP", "回魔"))
@@ -94,15 +94,6 @@ def free_left(info: Any, key: str) -> int | None:
     cap = state.num(vip.get(FREE_FIELD[key][0])) if vip else None
     used = state.num(daily.get(FREE_FIELD[key][1], 0)) if daily is not None else None
     return None if cap is None or used is None else max(cap - used, 0)
-
-
-def _f(v: Any) -> float | None:
-    if isinstance(v, bool) or v in (None, ""):
-        return None
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
 
 
 def owned(info: Any, table: str) -> list[Mapping[str, Any]]:
@@ -271,7 +262,7 @@ def fabao_items(info: Any) -> list[tuple[bool, int | None, Mapping[str, Any]]]:
 def fabao_profile(info: Any) -> dict[str, list[dict[str, Any]]]:
     """法宝清单带角色 index（0=1P / 1=2P / None=未知），按稳定 entity 区分同名法宝，id 是当前阶数。"""
     return {"fabaos": [{"entity": it["entityId"], "id": state.num(it.get("id")), "name": _name("Magicweapon", it), "worn": worn, "index": index,
-                        "growth": _f(it.get("growthRate")), "wish": sorted(beasts) if (beasts := _beasts(it)) is not None else None}
+                        "growth": state.real(it.get("growthRate")), "wish": sorted(beasts) if (beasts := _beasts(it)) is not None else None}
                        for worn, index, it in fabao_items(info)]}
 
 
@@ -280,25 +271,25 @@ def fabao_caps(kind: Any) -> tuple[float, float, int] | None:
     row = state.row("Magicweapon", kind) or {}
     lo, _, hi = str(row.get("growthRate", "")).partition(";")
     cap = state.num((state.row("MagicweaponEments", row.get("quality")) or {}).get("num"))
-    return None if _f(lo) is None or _f(hi) is None or not cap else (_f(lo), _f(hi), cap)  # type: ignore[return-value]
+    return None if state.real(lo) is None or state.real(hi) is None or not cap else (state.real(lo), state.real(hi), cap)  # type: ignore[return-value]
 
 
 def fabao_need(opt: Mapping[str, Any]) -> tuple[float | None, int, set[int]]:
     """设置里的筛选条件：(成长值至少多少 / None = 没开, 目标命中数 / 0 = 没开, 候选祝福编号)。"""
-    growth = _f(opt.get("growth")) if opt.get("growth_on") else None
+    growth = state.real(opt.get("growth")) if opt.get("growth_on") else None
     count = max(state.num(opt.get("wish_num")) or 0, 0) if opt.get("wish_on") else 0
     return (growth if growth and growth > 0 else None), count, ({b for b in opt.get("wish") or () if b in dict(BEASTS)} if count else set())
 
 
 def _fabao_pick_settings(opt: Mapping[str, Any], pick: Any) -> Mapping[str, Any] | None:
-    """筛选配置绑定稳定的实体 ID；存档兼容进阶后仍保存的旧类型 ID。"""
+    """选中那一件的筛选条件（per_pick 里按稳定的实体 ID 找，进阶后阶数 id 变了也认得）；没有就是 None。"""
     rows = opt.get("per_pick")
     if not isinstance(rows, list) or not isinstance(pick, Mapping):
         return None
     entity = pick.get("entity")
     if entity is None:
         return None
-    # 若旧版曾按实体 + 阶数 ID 保存过多行，和设置窗口的迁移逻辑一致，取最后一条。
+    # 同一实体有多行时取最后一条（设置窗口存盘时按实体去重，正常只有一行）。
     return next((row for row in reversed(rows) if isinstance(row, Mapping) and
                  row.get("entity") is not None and str(row.get("entity")) == str(entity)), None)
 
@@ -309,7 +300,7 @@ def _wish_text(beasts: Any) -> str:
 
 def _fabao_key(item: Mapping[str, Any]) -> tuple[Any, Any]:
     beasts = _beasts(item)
-    return _f(item.get("growthRate")), None if beasts is None else frozenset(beasts)
+    return state.real(item.get("growthRate")), None if beasts is None else frozenset(beasts)
 
 
 def _fabao_show(item: Mapping[str, Any]) -> str:
@@ -321,19 +312,14 @@ def run_fabao(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, notes: 
     """只洗设置里选中的那一件，用免费次数：成长值和祝福**一起重洗、洗出来直接覆盖**，所以只有“洗到满足条件就停”这一种控制。
     开着的条件（成长值筛选 / 祝福筛选）都满足 → 已达标，不洗；否则洗一次、重新读一次，再看。"""
     pick = opt.get("pick")
-    if isinstance(opt.get("per_pick"), list):
-        settings = _fabao_pick_settings(opt, pick)
-        if settings is None:
-            return notes.append("选中的法宝还没有单独设置筛选条件")
-        growth, count, wish = fabao_need(settings)
-        hit_candidates = True
-    else:
-        growth, count, wish = fabao_need(opt)
-        hit_candidates = False  # 兼容旧版：旧 wish 是必须出现的祝福
-    if growth is None and not count:
-        return notes.append("成长值筛选和祝福筛选都没开")
     if not isinstance(pick, Mapping):
         return notes.append("没有选要洗哪一件法宝")
+    settings = _fabao_pick_settings(opt, pick)
+    if settings is None:  # 没有 per_pick 的旧平铺格式也算没设置：不洗
+        return notes.append("选中的法宝还没有单独设置筛选条件")
+    growth, count, wish = fabao_need(settings)
+    if growth is None and not count:
+        return notes.append("成长值筛选和祝福筛选都没开")
     # 进阶会改变 Magicweapon.id，但 entityId 仍指向同一件法宝；只按实体找，随后以当前 id 读取范围。
     cur = next((it for _worn, _index, it in fabao_items(ctx.info)
                 if str(it["entityId"]) == str(pick.get("entity"))), None)
@@ -344,14 +330,13 @@ def run_fabao(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, notes: 
         return notes.append(f"{name} 表里读不到成长范围 / 祝福上限，不洗")
     if growth is not None and growth > caps[1]:
         return notes.append(f"{name} 成长上限 {caps[1]:g}，到不了 {growth:g}，不洗")
-    if count > caps[2] or (hit_candidates and count > len(wish)) or (not hit_candidates and len(wish) > count):
+    if count > caps[2] or count > len(wish):
         return notes.append(f"{name} 最多 {caps[2]} 个祝福，凑不齐设置里要的，不洗")
     while True:
         have, beasts = _fabao_key(cur)
         if have is None or beasts is None:
             raise _Stop(f"{name} 读不到成长 / 祝福，不洗")
-        wish_ok = (len(beasts & wish) >= count) if hit_candidates else (len(beasts) >= count and wish <= beasts)
-        if (growth is None or have >= growth) and (not count or wish_ok):
+        if (growth is None or have >= growth) and (not count or len(beasts & wish) >= count):
             return notes.append(f"{name} {_fabao_show(cur)} 已达标")
         try:
             new = _try(ctx, budget, R_FABAO_FREE, {"entityId": eid, "attr": 3}, "", {}, "newMagicWeapon", name, lambda r: False)
@@ -371,7 +356,7 @@ def wants(opt: Mapping[str, Any]) -> dict[str, float]:
     """设置里填了的属性 → 百分数（1–100）。"""
     out = {}
     for attr, _ in ATTRS:
-        pct = _f((opt.get("attrs") or {}).get(attr))
+        pct = state.real((opt.get("attrs") or {}).get(attr))
         if pct is not None and 0 < pct <= 100:
             out[attr] = pct
     return out
@@ -381,7 +366,7 @@ def values(opt: Mapping[str, Any]) -> dict[str, float]:
     """羽毛：设置里填了的属性 → 至少要的数值。"""
     out = {}
     for attr, _ in ATTRS:
-        v = _f((opt.get("attrs") or {}).get(attr))
+        v = state.real((opt.get("attrs") or {}).get(attr))
         if v is not None and v > 0:
             out[attr] = v
     return out
@@ -423,7 +408,7 @@ def _tops(row: Mapping[str, Any], attrs: Any) -> dict[str, float]:
     """这件物品出得了的属性 → 上限。"""
     out = {}
     for attr in attrs:
-        top = _f(str(row.get(attr, "")).partition(";")[2])
+        top = state.real(str(row.get(attr, "")).partition(";")[2])
         if top is not None and top > 0:
             out[attr] = top
     return out
@@ -433,7 +418,7 @@ def _score(item: Mapping[str, Any], need: Mapping[str, float]) -> tuple[int, flo
     """(达标条数, 离目标多近, 达标的属性)。"""
     hits, near, ok = 0, 0.0, []
     for attr, least in need.items():
-        value = _f(item.get(attr)) or 0.0
+        value = state.real(item.get(attr)) or 0.0
         near += min(value / least, 1.0)
         if value >= least:
             hits += 1
@@ -442,12 +427,12 @@ def _score(item: Mapping[str, Any], need: Mapping[str, float]) -> tuple[int, flo
 
 
 def _show(item: Mapping[str, Any]) -> str:
-    return " ".join(f"{name}{_f(item.get(a)):g}" for a, name in ATTRS if (_f(item.get(a)) or 0) > 0) or "无属性"
+    return " ".join(f"{name}{state.real(item.get(a)):g}" for a, name in ATTRS if (state.real(item.get(a)) or 0) > 0) or "无属性"
 
 
 def _diff(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
     """只写变了的那几条：“韧性675 → 命中599”；没变的不写。"""
-    changed = [a for a, _ in ATTRS if (_f(old.get(a)) or 0) != (_f(new.get(a)) or 0)]
+    changed = [a for a, _ in ATTRS if (state.real(old.get(a)) or 0) != (state.real(new.get(a)) or 0)]
     if not changed:
         return "属性没变"
     return f"{_show({a: old.get(a) for a in changed})} → {_show({a: new.get(a) for a in changed})}"
@@ -480,12 +465,12 @@ def run_attrs(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, table: 
             if (note := f"{name} 到不了 {'、'.join(over)}，不洗") not in notes:
                 notes.append(note)
             continue
-        if not need or not any((_f(item.get(a)) or 0) > 0 for a, _ in ATTRS):
+        if not need or not any((state.real(item.get(a)) or 0) > 0 for a, _ in ATTRS):
             continue
         cur = item
         while True:  # 每一轮都按 cur（开头是刚读的，之后是每次洗完重新读的）现算
-            own = sum(1 for a, _ in ATTRS if (_f(cur.get(a)) or 0) > 0)
-            pinned = [a for a in (fixed or {}).get(eid, ()) if (_f(cur.get(a)) or 0) > 0]  # 手动锁定的（只算这件现在有的）
+            own = sum(1 for a, _ in ATTRS if (state.real(cur.get(a)) or 0) > 0)
+            pinned = [a for a in (fixed or {}).get(eid, ()) if (state.real(cur.get(a)) or 0) > 0]  # 手动锁定的（只算这件现在有的）
             if len(pinned) >= own:
                 notes.append(f"{name} {_show(cur)} {ALL_LOCKED}")
                 break
@@ -505,7 +490,7 @@ def run_attrs(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, table: 
             except _Dry as dry:
                 notes.append(f"{name} {_show(cur)}（达标 {hits}/{goal}）{dry}")
                 break
-            held = all((_f(new.get(a)) or 0) >= (_f(cur.get(a)) or 0) for a in lock)  # 锁着的掉了 / 变低了就不要
+            held = all((state.real(new.get(a)) or 0) >= (state.real(cur.get(a)) or 0) for a in lock)  # 锁着的掉了 / 变低了就不要
             if choose(budget.last):
                 keep = held and _score(new, need)[:2] > (hits, near)
                 _sure(ctx, sure, {"entityId": eid, "replace": keep})
@@ -521,7 +506,7 @@ def run_attrs(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, table: 
 
 
 def _attr_key(item: Mapping[str, Any]) -> tuple[float, ...]:
-    return tuple(_f(item.get(a)) or 0 for a, _ in ATTRS)
+    return tuple(state.real(item.get(a)) or 0 for a, _ in ATTRS)
 
 
 def _reread(ctx: TaskContext, eid: Any, name: str, expect: Mapping[str, Any],
@@ -686,7 +671,7 @@ def summary(options: Mapping[str, Any]) -> str:
     return "、".join(on) if on else "未设置"
 
 
-@task(ID, "自动洗练", writes=(R_FABAO_FREE, R_FEATHER_FREE, R_FEATHER_SURE, R_FLAG, R_FLAG_SURE))
+@task(ID, "自动洗练", keys={"fabao", "feather", "formation"}, writes=(R_FABAO_FREE, R_FEATHER_FREE, R_FEATHER_SURE, R_FLAG, R_FLAG_SURE))
 def run(ctx: TaskContext) -> TaskResult:
     parts, washed, failed, user_stopped, idle, spare = [], 0, False, False, [], []
     todo = [(key, text, opt) for key, text in MODULES if (opt := ctx.options.get(key) or {}).get("on") and times_of(opt, key)]

@@ -2,6 +2,9 @@
 
 领取响应带 ``photoId`` 时输出获得的相片；每种材料（``Collect.photoId``）对应 6 张相片，集齐后在汇总里提示切换采集材料，
 并带上 ``todo``：界面在这次执行的“结束”前另记一行“待处理”（照常重派，不暂停）。
+
+被顶号打断（recheck）：重跑按重新登录的 ``collectData`` 判断每个采集位——领过的不会再领（reward 已不是 0），
+派出去的显示仍在进行，不会再派。
 """
 
 from __future__ import annotations
@@ -80,8 +83,8 @@ class _Round:
         full = self.full_notes()
         self.notes.extend(full)
         text = "；".join(self.summary() + self.notes + ([extra] if extra else []))
-        if self.ctx.stopped:
-            status = SUBMITTED if self.done or self.claimed else SKIPPED
+        if self.ctx.stopped:  # 中途停止：领 / 派了一部分 = 受阻，一个没动 = 跳过
+            status = BLOCKED if self.done or self.claimed else SKIPPED
         else:
             status = SUBMITTED if self.done else (BLOCKED if extra else SKIPPED)
         return TaskResult(ID, status, text or "当前没有可领取的采集位", todo="；".join(full))
@@ -158,7 +161,7 @@ class _Round:
         return None
 
 
-@task(ID, "灵宠采集", writes={ROUTE_COLLECT, ROUTE_REWARD})
+@task(ID, "灵宠采集", writes={ROUTE_COLLECT, ROUTE_REWARD}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     data, now = _slots(ctx.info), ctx.now
     if data is None:

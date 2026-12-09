@@ -1,4 +1,4 @@
-"""世界 Boss 的打法参数和不看房间局面的小算法。各参数怎么量的见 docs/CHANGELOG.md、docs/LESSONS.md。
+"""世界 Boss 的打法参数和不看房间局面的小算法。各参数怎么量的见 `git show e29b500:docs/LESSONS.md`。
 
 别的文件一律写 ``r.PACE`` 取（不用 from import）：测试和离线对照实验替换这里的值、函数时，各处才都看得到。
 """
@@ -104,7 +104,7 @@ ABYSS_EVERY = 53.0           # 带深渊饰品的多少秒短停一次。原来�
                              # 2026-10-11 新表里看不出来（带深渊的 58 秒一次、带主线的 43 秒一次，主线只有 39 人次），先和别人用同一个数，数据多了再看
 ABYSS_STAY = 0.97            # 带深渊饰品的在打时间是别人的这么多（实测）
 LOTUS = 1.09                 # 红莲 5 级以上的器灵：再乘这么多（实测）
-# 在打的时候一阵高一阵低：照搬真人的节拍（``boss_beat.BEATS``，``tools/boss_beat.py`` 从旁观记录量的），不自己编。
+# 在打的时候一阵高一阵低：照搬真人的节拍（``boss_beat.EVENTS``，``tools/boss_beat.py`` 从旁观记录量的原始增量时刻），不自己编。
 # 原来是两层随机数（单次大小 SPREAD + 每 5–13 秒换一次的 SURGE）：用户 2026-10-11 看走势图认程序，三组 6 个里认中 4 个——
 # 真人的线上是一个个差不多大的山丘，程序的大小不一、没有规律。量出来真人隔 30 秒左右会再来一次大的（一格能到平均的 4 倍），相邻两格反而不像；随机数做不出这个
 BASE_POWER = 2_000_000       # PACE / CHASE 是按这个战力量的
@@ -232,41 +232,14 @@ def pressing(share: float, speed: float, left: float, rest: float, third: float)
     return bool(left and third) and share + speed * max(0.0, left - rest) < third
 
 
-def beat(boss: int) -> tuple[float, ...]:
-    """抽一段真人的节拍（每 ``boss_beat.STEP`` 秒是平均的几倍）：先在这个祖巫的里面抽，没量过的祖巫在全部里面抽。"""
-    return random.choice(boss_beat.BEATS.get(boss) or [part for parts in boss_beat.BEATS.values() for part in parts])
-
-
-def beat_average(tempo: tuple[float, ...], at: float, start: float, end: float) -> float:
-    """算一段上报时间跨过的节拍平均倍率，而不是只取结束时刻的那一格。"""
-    if not tempo or end <= start:
-        return 1.0
-    step, total, cursor = boss_beat.STEP, 0.0, start
-    length = len(tempo) * step
-    while cursor < end:
-        offset = cursor - at
-        if offset < 0:
-            index, edge = 0, at
-        elif offset >= length:
-            index, edge = len(tempo) - 1, end
-        else:
-            index = min(int(offset / step), len(tempo) - 1)
-            edge = at + (index + 1) * step
-        stop = min(end, edge)
-        if stop <= cursor:
-            stop = end
-        total += tempo[index] * (stop - cursor)
-        cursor = stop
-    return total / (end - start)
-
-
 def event_beat(boss: int) -> tuple[tuple[float, float], ...]:
-    """用实际观察时刻的增量片段；旧节拍库按格尾转换，供旧数据兼容。"""
+    """抽一段真人的节拍（``boss_beat.EVENTS``，实际观察到的增量时刻）：先在这个祖巫的里面抽，没量过的祖巫在全部里面抽。
+    节拍库是空的（生成出错）→ 报错：空片段会让 ``beat_damage`` 接不上下一段。"""
     pools = boss_beat.EVENTS
     parts = pools.get(boss) or [part for values in pools.values() for part in values]
-    if parts:
-        return random.choice(parts)[1]
-    return tuple(((index+1)*boss_beat.STEP, value*boss_beat.STEP) for index,value in enumerate(beat(boss)))
+    if not parts:
+        raise RuntimeError("世界Boss节拍库 boss_beat.EVENTS 是空的，请重新运行 tools/boss_beat.py 生成")
+    return random.choice(parts)[1]
 
 
 def beat_damage(boss: int, tempo: tuple[tuple[float, float], ...], at: float, born: float, mana: float,

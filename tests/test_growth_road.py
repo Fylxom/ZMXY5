@@ -7,9 +7,10 @@ from zmxy.tasks import growth_road as g
 from tests.support import FakeConn
 
 
-def info(quests=(), day=0, week=0, day_claimed=(), week_claimed=()):
+def info(quests=(), day=0, week=0, day_claimed=(), week_claimed=(), progress=None):
+    progress = progress or {}
     return {
-        "quest": [{"id": q, "status": s} for q, s in quests],
+        "quest": [{"id": q, "status": s, **({"progress": progress[q]} if q in progress else {})} for q, s in quests],
         "everyDaySetting": {"activePoint": day, "livenessReward": {str(i): 1 for i in day_claimed}},
         "everyWeekSetting": {"activePoint": week, "livenessReward": {str(i): 1 for i in week_claimed}},
     }
@@ -48,13 +49,26 @@ class GrowthRoadTests(unittest.TestCase):
         self.assertEqual(r.status, "skipped")
         self.assertEqual(conn.sent, [])
 
-    def test_claims_quest_then_rewards_from_refreshed_points(self):
+    def test_claims_quest_then_rewards_from_local_points(self):
+        """领任务后照客户端在本地加活跃度，不重读（第二份快照不该被用到）。"""
+        points = g.state.num(g.data.table("Liveness")["990001"]["activePoint"])
+        need = g.state.num(g.data.table("LivenessReward")["1"]["activePoint"])
         conn = FakeConn()
-        before = info([(990001, 2)], day=20)
-        after = info([(990001, 1)], day=30, week=0)  # 领任务后服务器把活跃度加到 30
-        r = self.run_task(conn, before, after)
+        before = info([(990001, 2)], day=need - points)
+        r = self.run_task(conn, before, info(day=0))
         self.assertEqual(r.status, "submitted")
         self.assertEqual(conn.sent, [(g.quest.R_COMMIT, {"qId": 990001}), (g.ROUTE_REWARD, {"rewardId": 1})])
+        self.assertEqual(before["everyDaySetting"]["activePoint"], need)
+        self.assertEqual(before["everyWeekSetting"]["activePoint"], points)
+
+    def test_refused_reward_after_local_points_rereads_once(self):
+        """本地算多了、领奖被拒：读一次服务器的活跃度重新算，不算失败。"""
+        points = g.state.num(g.data.table("Liveness")["990001"]["activePoint"])
+        need = g.state.num(g.data.table("LivenessReward")["1"]["activePoint"])
+        conn = FakeConn({g.ROUTE_REWARD: "活跃度不足"})
+        r = self.run_task(conn, info([(990001, 2)], day=need - points), info(day=need - 1))
+        self.assertEqual(r.status, "submitted", r.detail)
+        self.assertEqual([b for _, b in conn.sent], [{"qId": 990001}, {"rewardId": 1}])
 
     def test_claimed_and_weekly_rewards(self):
         conn = FakeConn()
@@ -78,6 +92,21 @@ class GrowthRoadTests(unittest.TestCase):
         conn = FakeConn({g.quest.R_COMMIT: "不可领取"})
         r = self.run_task(conn, info([(990001, 2), (990002, 2)], day=100))
         self.assertEqual(r.status, "blocked")
+        self.assertEqual(len(conn.sent), 1)
+
+    def test_doing_but_reached_is_tried_after_ready_ones(self):
+        """像万兽秘境 990033 那样（测试表里没有它，用同样 1/1 的 990016）：状态还是进行中、进度够了也试领；990029 进度 1/2 不领。"""
+        conn = FakeConn()
+        snap = info([(990016, 1), (990029, 1), (990001, 2)], progress={990016: {"0": 1}, 990029: {"0": 1}})
+        r = self.run_task(conn, snap, info([], day=0))
+        self.assertEqual(r.status, "submitted")
+        self.assertEqual([b for _, b in conn.sent], [{"qId": 990001}, {"qId": 990016}])
+
+    def test_doing_but_reached_refusal_is_noted_not_fatal(self):
+        conn = FakeConn({g.quest.R_COMMIT: "任务未完成"})
+        r = self.run_task(conn, info([(990016, 1)], day=0, progress={990016: {"0": 1}}))
+        self.assertEqual(r.status, "skipped")
+        self.assertIn("进度已够但服务器未让领：", r.detail)
         self.assertEqual(len(conn.sent), 1)
 
     def test_timeout_is_uncertain_and_not_retried(self):

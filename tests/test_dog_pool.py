@@ -1,6 +1,7 @@
 """狗卡轮转：送卡先后（next_gift）和整轮（play）用假的服务器离线跑。"""
 
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -255,6 +256,39 @@ class PlayTests(unittest.TestCase):
         dp.play([member(x) for x in accs], self.lines.append, self.path)
         self.assertTrue(all(x.gifted for x in accs), self.lines)
         self.assertEqual(sum(" 送 " in x for x in self.lines), 5)
+
+    def test_parallel_draw_error_stops_others_after_current_card(self):
+        """各号同时抽：一个号抽卡出错（这里是结果未知），别的号做完手上这一张、核对完就停，剩下的抽卡和激活都不做，也不送卡。"""
+        for error, raised in ((TimeoutError("断线"), TimeoutError), (p.AllianceError("服务器繁忙"), p.AllianceError)):
+            with self.subTest(error=error):
+                w = World()
+                accs = [FakeAcc(w, u, act={"dog_1"}, base=3, draws=["dog_2", "dog_1", "dog_1"]) for u in "abc"]
+                rnd = dp.Round([member(x) for x in accs], self.lines.append, dp.Book(self.path))
+                drawing = threading.Barrier(3, timeout=5)  # 三个号都已经发出第一张抽卡
+
+                def wrap(acc, bad, error=error, rnd=rnd, drawing=drawing):
+                    real = acc.request
+
+                    def request(route, body):
+                        if route != R_DRAW:
+                            return real(route, body)
+                        if acc.used == 0:
+                            drawing.wait()
+                        if bad:
+                            raise error
+                        out = real(route, body)
+                        self.assertTrue(rnd.broken.wait(5))  # 这一张的结果回来前，出错的号已经报错
+                        return out
+                    acc.request = request
+
+                for acc in accs:
+                    wrap(acc, acc.user == "b")
+                with self.assertRaises(raised):
+                    rnd.play()
+                self.assertEqual([x.used for x in accs], [1, 0, 1])  # 手上那一张照常抽完、核对完
+                self.assertEqual([x.cards["dog_2"] for x in accs], [1, 0, 1])
+                self.assertFalse(any(dp.R_ACTIVE in x.routes for x in accs))  # 抽到的新种类也没再去激活
+                self.assertFalse(any(dp.R_TO_CODE in x.routes for x in accs))
 
     def test_refused_redeem_goes_to_failed(self):
         """服务器拒绝兑换：码记进 failed，这一轮停下（不再送、也不拿去试别的号）。"""
@@ -523,7 +557,7 @@ class FakeCtx:
     stopped = property(lambda self: self.stop_now)
     winding = property(lambda self: False)
 
-    def open_peer(self, user, slot):
+    def open_peer(self, user, slot, lend=True):
         from contextlib import nullcontext
         return nullcontext(self.accs[user])
 
@@ -566,6 +600,27 @@ class RunRoundTests(unittest.TestCase):
         self.assertEqual(dp.run_round(ctx, self.POOL, {}, reward=False).status, "skipped")
         self.assertEqual(dp.run_round(ctx, self.POOL, {}, reward=False, manual=True).status, "submitted")
 
+    def test_parallel_login_one_fails_others_play(self):
+        """同时登录：一个号登录失败，这一轮不做它，别的号照常；不记“今天做过”。"""
+        ctx = FakeCtx(World(), self.now)
+        ctx.accs["c"] = FakeAcc(ctx.accs["a"].world, "c", used=0)
+        ctx.accs["c"].info = {"uid": 3}
+        real = ctx.open_peer
+
+        def peer(user, slot, lend=True):
+            if user == "c":
+                raise p.AllianceError("密码错误")
+            return real(user, slot, lend)
+        ctx.open_peer = peer
+        pool = {"members": [*self.POOL["members"], {"user": "c", "slot": 1}]}
+        r = dp.run_round(ctx, pool, {}, reward=False)
+        self.assertEqual(r.status, "submitted", r.detail)
+        self.assertIn("没登录上", r.detail)
+        self.assertIn("密码错误", r.detail)
+        self.assertIn("2 个号", r.detail)
+        self.assertEqual((ctx.accs["b"].used, ctx.accs["c"].used), (1, 0))
+        self.assertNotIn("done", dp.load_record(self.path))
+
     def test_crossing_midnight_stops_without_done(self):
         ctx = FakeCtx(World(), self.now)
         real = ctx.accs["a"].request
@@ -601,12 +656,149 @@ class CodeLogTests(unittest.TestCase):
             self.assertEqual(dp.code_log().parent.name, "狗卡")
 
 
+class ExportTests(unittest.TestCase):
+    """导出集卡号的狗卡：生成兑换码、记 exported，轮转不收回来。"""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.path = root / "dog_pool.json"
+        self.book = dp.Book(self.path, root / "log.txt")
+
+    def test_exports_codes_and_round_keeps_them(self):
+        w = World()
+        h = FakeAcc(w, "h", {"dog_2": 3, "dog_3": 1}, {"dog_2", "dog_3"}, used=2, extra=1)
+        m = member(h, hub=True)
+        m.read()
+        self.assertEqual([(r["kind"], r["ready"]) for r in dp.export_rows(m)][:3], [("dog_1", 0), ("dog_2", 3), ("dog_3", 1)])
+        codes, error = dp.export_codes(m, {"dog_2": 2, "dog_1": 1}, book=self.book)
+        self.assertEqual(error, "狗1已经没有能导出的了")  # 狗1 没激活：前面的照常导出，到它停下
+        self.assertEqual([c[0] for c in codes], ["狗2", "狗2"])
+        self.assertEqual(h.cards["dog_2"], 1)
+        rec = dp.load_record(self.path)
+        self.assertEqual(rec["codes"], [])
+        self.assertEqual([e["code"] for e in rec["exported"]], [c[1] for c in codes])
+        # 下一轮：集卡号“我的兑换码”里列着这两张，不收回来
+        b = FakeAcc(w, "b", act={"dog_2"}, used=2, extra=1)
+        rnd = dp.Round([member(h, hub=True), member(b)], lambda s: None, self.book)
+        for x in rnd.members:
+            x.read()
+        rnd.adopt_own_codes()
+        self.assertEqual(dp.load_record(self.path)["codes"], [])
+        self.assertTrue(all(c[1] in w.codes for c in codes))
+
+    def test_refused_removes_intent(self):
+        w = World()
+        h = FakeAcc(w, "h", {"dog_2": 2}, {"dog_2"})
+        real = h.request
+
+        def request(route, body):
+            if route == dp.R_TO_CODE:
+                raise p.AllianceError("活动已结束")
+            return real(route, body)
+        h.request = request
+        m = member(h, hub=True)
+        m.read()
+        codes, error = dp.export_codes(m, {"dog_2": 1}, book=self.book)
+        self.assertEqual(codes, [])
+        self.assertIn("活动已结束", error)
+        self.assertEqual(dp.load_record(self.path).get("codes"), [])
+        self.assertEqual(h.cards["dog_2"], 2)
+
+    def test_no_code_stays_for_next_round(self):
+        w = World()
+        h = FakeAcc(w, "h", {"dog_2": 2}, {"dog_2"}, lose_code=True)
+        m = member(h, hub=True)
+        m.read()
+        codes, error = dp.export_codes(m, {"dog_2": 1}, book=self.book)
+        self.assertEqual(codes, [])
+        self.assertIn("我的兑换码", error)
+        self.assertEqual([e["state"] for e in dp.load_record(self.path)["codes"]], ["sending"])  # 下一轮转 unknown 提示核对
+
+    def test_unbooked_code_not_shown_as_ready_and_not_taken_back(self):
+        """拿到码后账本写不进去：码不进可复制的列表，单独在停下原因里提示；下一轮各号也不把它收回来兑换。"""
+        w = World()
+        h = FakeAcc(w, "h", {"dog_2": 3}, {"dog_2"}, used=2, extra=1)
+        m = member(h, hub=True)
+        m.read()
+        real = self.book.move
+
+        def move(eid, to, **fields):
+            if to == "exported" and fields.get("code") == "C2":
+                raise dp.Bad("狗卡账本写不进去（磁盘满）")
+            return real(eid, to, **fields)
+
+        with mock.patch.object(self.book, "move", move):
+            codes, error = dp.export_codes(m, {"dog_2": 2}, book=self.book)
+        self.assertEqual(codes, [("狗2", "C1")])  # 记上账的才显示
+        self.assertIn("C2", error)
+        self.assertIn("没记进账本", error)
+        self.assertIn("别发给别人", error)
+        rec = dp.load_record(self.path)
+        self.assertEqual([e["code"] for e in rec["exported"]], ["C1"])
+        self.assertEqual([e["state"] for e in rec["codes"]], ["sending"])
+        # 下一轮：集卡号“我的兑换码”里列着 C2，账本不认识，但不收回来兑换，提示核对
+        b = FakeAcc(w, "b", act={"dog_2"}, used=2, extra=1)
+        notes = dp.play([member(h, hub=True), member(b)], lambda s: None, self.path, self.book.log_path)
+        self.assertIn("C2", w.codes)  # 没被兑换掉
+        self.assertNotIn(dp.R_TO_DOG, b.routes)
+        self.assertTrue(any("C2" in n and "核对" in n for n in notes), notes)
+        self.assertEqual(len(dp.load_record(self.path)["unknown"]), 1)  # 那条意图转 unknown
+        # 再下一轮：意图在 unknown 里，照样不收
+        notes = dp.play([member(h, hub=True), member(b)], lambda s: None, self.path, self.book.log_path)
+        self.assertIn("C2", w.codes)
+        self.assertNotIn(dp.R_TO_DOG, b.routes)
+
+    def test_export_without_code_blocks_taking_back_that_kind(self):
+        """导出没拿到码（结果不明）：码可能已经在“我的兑换码”里、给了别人；下一轮不收回来。"""
+        w = World()
+        h = FakeAcc(w, "h", {"dog_2": 2}, {"dog_2"}, used=2, extra=1, lose_code=True)
+        m = member(h, hub=True)
+        m.read()
+        codes, error = dp.export_codes(m, {"dog_2": 1}, book=self.book)
+        self.assertEqual(codes, [])
+        h.lose_code = False
+        b = FakeAcc(w, "b", act={"dog_2"}, used=2, extra=1)
+        dp.play([member(h, hub=True), member(b)], lambda s: None, self.path, self.book.log_path)
+        self.assertIn("C1", w.codes)
+        self.assertNotIn(dp.R_TO_DOG, b.routes)
+
+    def test_cancel_and_busy_round(self):
+        w = World()
+        h = FakeAcc(w, "h", {"dog_2": 2}, {"dog_2"})
+        m = member(h, hub=True)
+        m.read()
+        codes, error = dp.export_codes(m, {"dog_2": 2}, book=self.book, stopped=lambda: True)
+        self.assertEqual((codes, error), ([], "已停下：已取消"))
+        with dp._lock:
+            codes, error = dp.export_codes(m, {"dog_2": 1}, book=self.book)
+        self.assertIn("轮转正在做", error)
+        self.assertEqual(h.cards["dog_2"], 2)
+
+
 class MembersTests(unittest.TestCase):
     def test_one_slot_per_account_and_bad_rows_dropped(self):
         pool = {"members": [{"user": "a", "slot": 2, "hub": True}, {"user": "a", "slot": 3},
                             {"user": "b", "slot": 9}, {"user": "c", "slot": True}, "x", {"user": "d", "slot": 1, "hub": True}]}
         self.assertEqual(dp.members_of(pool), [{"user": "a", "slot": 2, "hub": True}, {"user": "d", "slot": 1, "hub": False}])  # 集卡号只留第一个
         self.assertEqual(dp.members_of(None), [])
+
+    def test_set_members_checks_all_then_writes(self):
+        """换参加名单（选择框和命令行 dogpool set 共用）：错了什么都不改。"""
+        old = [{"user": "a", "slot": 1, "hub": False}, {"user": "b", "slot": 2, "hub": False}]
+        pool = {"members": list(old)}
+        for rows, word in (([{"user": "a", "slot": 1}], "至少选 2 个"),
+                           ([{"user": "a", "slot": 1}, {"user": "a", "slot": 2}], "甲 选了两次"),
+                           ([{"user": "a", "slot": 1, "hub": True}, {"user": "b", "slot": 2, "hub": True}], "集卡号只能有一个"),
+                           ([{"user": "a", "slot": 9}, {"user": "b", "slot": 2}], "1-8")):
+            self.assertIn(word, dp.set_members(pool, rows, {"a": "甲"}))
+            self.assertEqual(pool["members"], old)
+        self.assertIsNone(dp.set_members(pool, [{"user": "a", "slot": 3, "hub": True}, {"user": "c", "slot": 1}]))
+        self.assertEqual(pool["members"], [{"user": "a", "slot": 3, "hub": True}, {"user": "c", "slot": 1, "hub": False}])
+        self.assertIsNone(dp.set_members(pool, []))  # 清空 = 各号只抽自己
+        self.assertEqual(pool["members"], [])
+        self.assertEqual(dp.key_of("a", 3), "a#3")
 
 
 if __name__ == "__main__":

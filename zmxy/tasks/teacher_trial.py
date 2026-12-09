@@ -17,6 +17,8 @@
 6. 领奖励的那一端依次 ``getMasterCopyRewardData`` → ``getMasterCopyReward``（空参数，各发一次、不重发），以 ``give`` 为准。
 
 次数：已用 = 角色信息 / 刷新 / 师徒关系 / ``getMasterCopyRewardData``（只读探测）里的对应周计数；都没有但 ``everyWeekSetting`` 对象存在 = 0（服务器不下发 0 值），连对象都没有才不开房；每次按领奖端的剩余次数封顶。
+断点：已完成的场数记在 ``progress["n"]``，继续时从设置的次数里扣掉。被顶号打断：每场开打前记见证 ``n?left`` = 领奖端本周还剩几次；
+继续时重新登录读到的剩余少了 = 那一场的奖励领到了，记成打过不重打；没少 = 没领到，重打一场（周奖励次数没少，不会多领）。
 和旧版的区别：旧版要求“已准备好怪物自杀 SWF 补丁”才放行，但那个检查只看文件在不在、对纯 Python 流程没有任何作用，新版去掉。
 """
 
@@ -30,6 +32,8 @@ from .. import data, dungeon, api, online, protocol as p, state
 from . import team_room
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, UncertainOutcome, task
 from ..online import R_ENTER, R_EXIT_BATTLE, R_EXIT_ROOM, R_JOIN, R_KEYS, R_LOAD_DONE, R_LOADING, R_PREPARE, R_ROOM, R_STATUS
+from ..store import split_login
+from ..taskdef import RECHECK
 
 R_INFO = api.R_APPRENTICESHIP_DATA
 R_REWARD_DATA = "scene.copyHandler.getMasterCopyRewardData"
@@ -40,6 +44,7 @@ START_DELAY, SETTLE_DELAY, REWARD_DELAY = 0.6, 1.4, 1.0
 MAX_TIMES = 18
 MAX_MISSES = 3  # 连续几场没有奖励就停
 MAX_RECONNECTS = 2  # 一次执行里连接断开（不是被踢）最多重新登录几次接着打
+WITNESS = "n" + RECHECK  # 断点里的见证：这一场之前领奖端本周还剩几次奖励
 
 
 class NoReward(p.AllianceError):
@@ -79,8 +84,9 @@ def student_items(_acc: Mapping[str, Any]) -> list[tuple[str, str]]:
 
 
 def parse_ref(value: Any) -> tuple[str, int] | None:
-    user, _, slot = str(value or "").rpartition("|")
-    return (user, int(slot)) if user and slot.isdigit() and 1 <= int(slot) <= 8 else None
+    """选的徒弟“登录名|存档”（store.login_key 的 "|" 写法）→ (登录名, 存档)；写得不对 = None。"""
+    user, slot = split_login(value, "|")
+    return (user, slot) if user and slot is not None else None
 
 
 def week_field(role: str) -> str:
@@ -265,14 +271,16 @@ def _relogin_dropped(ctx: TaskContext, student) -> bool:
     return True
 
 
-def _rounds(ctx: TaskContext, student, owner, role: str, goal: int, used: int, limit: int) -> tuple[dungeon.Gains, int, int, str | None]:
-    """一场接一场打到 goal 次。返回 (奖励, 完成次数, 最新已用次数, 停止原因)。"""
+def _rounds(ctx: TaskContext, student, owner, role: str, goal: int, used: int, limit: int, prior: int = 0) -> tuple[dungeon.Gains, int, int, str | None]:
+    """一场接一场打到 goal 次。返回 (奖励, 完成次数, 最新已用次数, 停止原因)。
+    prior：断点前已完成的次数，每完成一场把累计数记进 ctx.progress["n"]；每场开打前记见证 WITNESS（见 run_role）。"""
     gains, done, misses, reconnects = dungeon.Gains(), 0, 0, 0
     recheck = False  # 上一场已经结算、查奖励时断线：重登后先补查这一场的奖励（只读），不另开一场
     while done < goal:
         if ctx.stopped:
             return gains, done, used, "已被用户停止"
         trace = TrialTrace()
+        ctx.progress[WITNESS] = limit - used  # 见证：这一场之前领奖端本周还剩几次（used < limit，> 0）；被顶号时留在断点里
         try:
             if not recheck:
                 one_battle(ctx, student, role, trace)
@@ -300,6 +308,8 @@ def _rounds(ctx: TaskContext, student, owner, role: str, goal: int, used: int, l
         misses = 0
         gains.items.update(got.items)
         done += 1
+        ctx.progress.pop(WITNESS, None)
+        ctx.progress["n"] = prior + done
         used = seen if seen is not None else used + 1
         ctx.log(f"师徒试炼 {done}/{goal}；{trace.note()}")
         if used >= limit:
@@ -325,9 +335,21 @@ def run_role(ctx: TaskContext, tid: str, role: str) -> TaskResult:
             if used is None or limit is None:
                 return TaskResult(tid, BLOCKED, f"{owner_name}奖励次数信息不完整（缺少{'服务器已用次数' if used is None else '客户端上限'}），未开房")
             left = max(0, limit - used)
+            resume = dungeon.resume_done(ctx)
+            prior = resume.get("n", 0)  # 断点前已完成的次数
+            if WITNESS in resume:  # 被顶号打断的那一场：按重新登录读到的本周已用次数判断领没领到
+                if left < resume[WITNESS]:
+                    prior += 1
+                    ctx.log(f"被顶号时那一场已经领到奖励（本周剩余 {resume[WITNESS]} → {left}），记成打过，不重打")
+                else:
+                    ctx.log(f"被顶号时那一场没有领到奖励（本周剩余仍是 {left}），重打")
+            ctx.progress["n"] = prior
+            if times - prior <= 0:
+                return TaskResult(tid, SUBMITTED, "暂停前已经打完设置的次数")
             if left == 0:
                 return TaskResult(tid, SKIPPED, f"{owner_name}奖励本周剩余 0/{limit} 次")
-            gains, done, used, why = _rounds(ctx, student, owner, role, min(times, left), used, limit)
+            gains, done, used, why = _rounds(ctx, student, owner, role, min(times - prior, left), used, limit, prior)
+            ctx.progress.pop(WITNESS, None)  # 正常结束（含受阻）：这一场的结果已经确定
     except p.AllianceError as exc:
         return TaskResult(tid, BLOCKED, str(exc))
     note = f"师徒试炼（{owner_name}奖励）完成 {done} 次，本周剩余 {max(0, limit - used)}/{limit}" + dungeon.gain_note(gains)

@@ -7,6 +7,8 @@
 都没有该商品按 0（前提是服务器给了 everyWeekSetting）；读不到、或仙魄买不起所选的全部 → 一件都不买。
 同一件商品一次买满剩余数量（``{shopId, count}``）；服务器报"购买cd中，请稍后再试"说明没有执行，等 1 秒再试，最多 3 次，
 其他失败不重试。请求超时 → ``UncertainOutcome``。
+
+被顶号打断（recheck）：重跑先刷新，按服务器的本周已购数量只买到 35 件，被打断的那一笔买成了就不再买。
 """
 
 from __future__ import annotations
@@ -59,7 +61,7 @@ def cooldown(exc: Exception) -> bool:
     return "购买cd中" in text and "请稍后再试" in text
 
 
-@task(ID, "妖幡卷", writes={R_BUY}, spends={R_BUY}, group="周常",
+@task(ID, "妖幡卷", writes={R_BUY}, spends={R_BUY}, group="周常", recheck=True,
       choices=Choices(catalog, "商品", option="shop_ids"))
 def run(ctx: TaskContext) -> TaskResult:
     chosen = []

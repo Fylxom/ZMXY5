@@ -1,4 +1,7 @@
-"""神秘商店：每次买当前货架里阶段最高、且灵魂标价的商品，直到 VIP 次数用完。"""
+"""神秘商店：每次买当前货架里阶段最高、且灵魂标价的商品，直到 VIP 次数用完。
+
+被顶号打断（recheck）：继续时不用问用户——这个任务每次都按服务器的 ``mysteryShop.count`` 重算还能买几次
+（MAX_RUNS 比任何 VIP 次数都大），被打断的那一笔算了就少买一次，没算就补上。"""
 
 from __future__ import annotations
 
@@ -33,7 +36,7 @@ def remaining(info, resp) -> int | None:
     return None if limit is None or used is None or used < 0 or used > limit else limit - used
 
 
-@task(ID, "神秘商店", reads={ROUTE_GET}, writes={ROUTE_BUY}, spends={ROUTE_BUY})
+@task(ID, "神秘商店", reads={ROUTE_GET}, writes={ROUTE_BUY}, spends={ROUTE_BUY}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已停止，未读取或购买神秘商店商品")
@@ -44,7 +47,7 @@ def run(ctx: TaskContext) -> TaskResult:
     left = remaining(ctx.info, resp)
     if left is None:
         return TaskResult(ID, BLOCKED, "无法确认神秘商店今日次数，未购买")
-    runs, done, names = min(left, MAX_RUNS), 0, []
+    runs, done, names, interrupted = min(left, MAX_RUNS), 0, [], False
     if runs <= 0:
         return TaskResult(ID, SKIPPED, "今日神秘商店次数已用完")
     spirit = state.spirit(ctx.info)
@@ -57,6 +60,7 @@ def run(ctx: TaskContext) -> TaskResult:
 
     for i in range(runs):
         if ctx.stopped:
+            interrupted = True
             break
         if i:  # 每次购买后货架会变，重新读取并重新确认次数
             try:
@@ -78,6 +82,7 @@ def run(ctx: TaskContext) -> TaskResult:
         if spirit < cost:
             return TaskResult(ID, SUBMITTED if done else SKIPPED, f"已购买 {done} 次；灵魂不足{dungeon.gain_note(gains)}")
         if ctx.stopped:
+            interrupted = True
             break
         try:
             r = ctx.request(ROUTE_BUY, {"stallNum": stage})
@@ -89,6 +94,6 @@ def run(ctx: TaskContext) -> TaskResult:
         resp, done = r, done + 1
         names.append(f"阶段{stage}·{row.get('name')}")
     detail = f"购买 {done} 次：" + "、".join(names) + dungeon.gain_note(gains)
-    if ctx.stopped:
-        detail += "；用户停止"
+    if interrupted:  # 中途停止：买了一部分 = 受阻（写明买了几次），一次没买 = 跳过
+        return TaskResult(ID, BLOCKED if done else SKIPPED, detail + "；用户停止")
     return TaskResult(ID, SUBMITTED if done else SKIPPED, detail)

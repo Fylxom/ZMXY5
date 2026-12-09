@@ -36,32 +36,12 @@ class AccountDialog(Dialog):
         self.on_return = self.save
 
     def save(self) -> None:
-        username = self.vars["username"].get().strip()
-        if not username:
-            notice(self, "提示", "请填写账号")
+        """查重、改登录名（按登录名记的设置都跟着走）、加密存都在 Store.write_account，和命令行 account add / edit 同一份；
+        新账号写好才加进账号列表。"""
+        error = self.store.write_account(self.acc, {key: self.vars[key].get() for key, _, _ in self.FIELDS})
+        if error:
+            notice(self, "提示", error)
             return
-        # 执行项、日志、断点、读取到的角色信息都按备注名找回账号；账号级任务的设置按 4399 账号存。重了就会写到别的账号上
-        others = [a for a in self.store.accounts if a is not self.acc]
-        if any(a.get("username") == username for a in others):
-            notice(self, "提示", f"账号 {username} 已经添加过了")
-            return
-        name = self.vars["name"].get().strip() or username
-        if any(self.store.label(a) == name for a in others):
-            notice(self, "提示", f"备注名“{name}”和别的账号重复了，请换一个")
-            return
-        old = self.acc.get("username")
-        if old and old != username:  # 改了 4399 账号：账号级任务的设置、登高采菊等账号级状态跟着走
-            for table in ("wide", "account_profiles"):
-                rows = self.store.data.get(table)
-                if isinstance(rows, dict) and old in rows:
-                    rows[username] = rows.pop(old)
-        for key, _, secret in self.FIELDS:
-            val = self.vars[key].get()
-            if secret:
-                self.store.set_secret(self.acc, key, val)
-            else:
-                self.acc[key] = val.strip()
-        self.acc["name"] = self.acc["name"] or self.acc["username"]
         self.saved = True
         self.accept()
 

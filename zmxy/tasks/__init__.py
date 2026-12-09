@@ -16,8 +16,10 @@ from . import (  # noqa: F401
     teacher, dungeons, alliance, vip_gift, month_card, limited, cyclic_trial,
 )
 from .events import game_high_jump  # noqa: F401
+from .events import teacher_day  # noqa: F401
+from .events import three_hit  # noqa: F401
 from . import (  # noqa: F401
-    chapter_role, login_gift, limited_quest, dragon_treasure, ancient, demon_tower, last_rewards,
+    chapter_role, login_gift, limited_quest, dragon_treasure, relic_treasure, ancient, demon_tower, last_rewards,
     tree_king_nightmare, star_maze, time_boat, limited_shop, tongtian, tongtian_escort, ten_jue,
     teacher_trial, pet_brawl, pet_brawl_pve, pvp_match, pet_catch,
 )

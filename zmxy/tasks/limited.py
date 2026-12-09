@@ -9,6 +9,13 @@
   所以这个任务排在它们后面（``last``），用之前重新读一次背包。
 * 决战牛魔（组类型 9）、挑战魔龙（组类型 7）、挑战GM（组类型 12）、挑战刑天（组类型 10）：两个单人关卡（普通 / 噩梦）共用每日免费次数，走普通的"创建→拾取→结算"；
   只开放期内才打（``Dungeon.activityId`` → Activity 档期）。难度选择同快速养成：行上点按，默认噩梦。
+
+被顶号打断（recheck）：中秋博饼、决战牛魔、挑战魔龙、GM切磋、挑战刑天重跑时都按重新登录读到的服务器次数重算
+（``boCakeCnt`` + 背包骰子数 / 关卡共享 ``dailyCount``），没有固定次数，被打断的那一次算了就少做一次。
+金秋送福也标：三种箱子都不花点券（“点券箱”是别处累计花过的点券解锁的，见 run_red），重跑重新读三个服务器计数，领过的不会再领。
+云梯夺宝也标，但不能只信服务器的每日次数（当天出现过扔了却没记上），扔骰子前在断点里记见证（见 ``_settle_throw``）；
+阶段奖励按服务器的 ``reward`` 领，领过的不会再领。
+挑战GM（免费次数用完直接扣点券）不标，被顶号时问用户。
 """
 
 from __future__ import annotations
@@ -16,7 +23,8 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from .. import data, dungeon, protocol as p, quota, state
-from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
+from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..taskdef import RECHECK
 
 LIMITED = "活动"
 R_CLOUD = "scene.activityHandler.cloudLadder"
@@ -123,18 +131,60 @@ def _claim_stages(ctx: TaskContext, cloud: Any, gains: dungeon.Gains) -> tuple[l
     return taken, ""
 
 
-@task(CLOUD_ID, "云梯夺宝", writes={R_CLOUD, R_CLOUD_REWARD}, group=LIMITED, window=_cloud_open)
+# 被顶号时的断点见证（值都是正整数）：扔之前的格子 + 1；扔之前本连接算的今日已用次数 + 1；那天的 everyDaySetting.resetTime；
+# 扔的时候还有每日次数 / 还有“再来一次”（有才记 1）
+W_CLOUD, C_USED, C_DAY, C_DAILY, C_AGAIN = f"cloud{RECHECK}", "used", "day", "daily", "again"
+_CLOUD_MARKS = (W_CLOUD, C_USED, C_DAY, C_DAILY, C_AGAIN)
+
+
+def _settle_throw(ctx: TaskContext, prior: Mapping[str, int], cloud: Any) -> str:
+    """被顶号后继续：判断被打断的那一次扔没扔出去。返回阻止原因（空 = 照常做）。
+    扔出去一定往前走（每次 1～6 点，随机前进也只往前），所以格子没变 = 没扔出去，变多了 = 扔出去了。
+    扔出去了、用的是每日次数，服务器的每日已用次数却没变（真机出现过没记上）→ 本连接按用掉一次算，不再扔。
+    两种都有（每日次数 + “再来一次”）而服务器次数没变 → 和扔完当场的判断一样，按用的是“再来一次”算。
+    已经不是同一天（resetTime 变了）→ 那一次是前一天的次数，今天照服务器的次数来。"""
+    before = prior.get(W_CLOUD)
+    if before is None:
+        return ""
+    if not isinstance(cloud, Mapping):
+        return "读不到云梯位置，被顶号时那一次扔没扔出去确认不了，未扔骰子"
+    pos = state.num(cloud.get("pos")) or 0
+    if pos == before - 1:
+        ctx.log(f"被顶号时那一次没有扔出去（仍在第 {pos} 格），照常扔")
+        return ""
+    if pos < before - 1:
+        return f"云梯格子比被顶号前还少（{before - 1} → {pos}），被顶号时那一次扔没扔出去确认不了，未扔骰子"
+    day, then = state.num((state.daily(ctx.info) or {}).get("resetTime")), prior.get(C_DAY)
+    new_day = day is not None and then is not None and day != then  # 读不到就当同一天（宁可少扔）
+    used = state.used(ctx.info, "cloudLadderCount")
+    if not prior.get(C_DAILY) or used is None or new_day:
+        ctx.log(f"被顶号时那一次已经扔出去（{before - 1} → {pos} 格），按服务器现在的次数接着做")
+        return ""  # 只可能用了“再来一次” / 已经过了一天：服务器现在的状态就是准的；读不到今日次数由 free_attempts 阻止
+    u0 = prior.get(C_USED, 1) - 1
+    if used > u0:
+        ctx.log(f"被顶号时那一次已经扔出去（{before - 1} → {pos} 格），服务器已记上今日次数")
+    elif prior.get(C_AGAIN):
+        ctx.log(f"被顶号时那一次已经扔出去（{before - 1} → {pos} 格），服务器今日次数没变，按用的是“再来一次”算")
+    else:
+        ctx.session.spent[(CLOUD_ID,)] += u0 + 1 - used
+        ctx.log(f"被顶号时那一次已经扔出去（{before - 1} → {pos} 格），服务器今日已用次数还是 {used}（没记上），按用掉每日次数算，不再扔")
+    return ""
+
+
+@task(CLOUD_ID, "云梯夺宝", writes={R_CLOUD, R_CLOUD_REWARD}, group=LIMITED, window=_cloud_open, recheck=True)
 def run_cloud(ctx: TaskContext) -> TaskResult:
     end = cloud_end(ctx.info)  # 每次都把最新判断写回存档 profile（新的一段开始后 pos 归零，标记也跟着清掉）
     mark = lambda: {CLOUD_END: end} if end is not None else None  # noqa: E731
     cloud, gains, done, quiet = state.section(ctx.info, "cloudLadder"), dungeon.Gains(), 0, SKIPPED
+    if (why := _settle_throw(ctx, dungeon.resume_done(ctx), cloud)):
+        return TaskResult(CLOUD_ID, BLOCKED, why, profile=mark())
     if end:
         head = "云梯已走到终点，这一段已结束"
     else:
         limit = state.num(_cloud_help().get("dayFreeCount"))
         left, stopped = free_attempts(ctx, CLOUD_ID, "云梯夺宝", limit, "cloudLadderCount")
         again = free_again(cloud) and (stopped is None or stopped.status == SKIPPED)  # 每日次数读不清时什么都不扔
-        bonus, odd, moves = 0, [], []
+        bonus, odd, moves, fresh = 0, [], [], True
         for _ in range(MAX_CLOUD_THROWS):
             if ctx.stopped or not (left > 0 or again):
                 break
@@ -142,9 +192,16 @@ def run_cloud(ctx: TaskContext) -> TaskResult:
             # 2026-11-09 账号1存档2：程序扔过一次（到 59 格），当天 everyDaySetting 里仍没有 cloudLadderCount，原因未查明。
             # 所以没记着“再来一次”时，扔一次就按用掉每日次数算，不因服务器没记上而接着扔。
             had_again = again
+            day = state.num((state.daily(ctx.info) or {}).get("resetTime"))
+            if fresh and isinstance(cloud, Mapping) and limit is not None:  # 见证：格子是服务器最新给的才记（不知道就不记，被顶号时问用户）
+                marks = {W_CLOUD: (state.num(cloud.get("pos")) or 0) + 1, C_USED: limit - left + 1, C_DAILY: int(left > 0),
+                         C_AGAIN: int(had_again), C_DAY: day or 0}
+                ctx.progress.update({k: v for k, v in marks.items() if v > 0})
             if left > 0:
                 ctx.session.spent[(CLOUD_ID,)] += 1  # 先占用：同一连接里不再当作没用过
             response = ctx.request(R_CLOUD, {})
+            for key in _CLOUD_MARKS:
+                ctx.progress.pop(key, None)
             gains.add(response, ctx.session.drain_pushes())
             if not isinstance(response.get("operate"), list):
                 return TaskResult(CLOUD_ID, BLOCKED, "云梯夺宝请求已响应，但没有返回 operate 行动列表；结果不确定，未重试", profile=mark())
@@ -168,8 +225,10 @@ def run_cloud(ctx: TaskContext) -> TaskResult:
             else:
                 bonus += 1
                 ctx.session.spent[(CLOUD_ID,)] -= 1  # 服务器用的是“再来一次”：每日次数没占用
-            cloud = state.section(response, "cloudLadder") or cloud
-            again = free_again(state.section(response, "cloudLadder"))  # 回执没带云梯对象：不猜，不再扔
+            here = state.section(response, "cloudLadder")
+            fresh = here is not None  # 回执没带云梯对象：不知道现在的格子，下一次不记见证
+            cloud = here or cloud
+            again = free_again(here)  # 回执没带云梯对象：不猜，不再扔
             latest = cloud_end(response)
             end = end if latest is None else latest
             if end:
@@ -235,7 +294,7 @@ def _dice_rolls(ctx: TaskContext) -> tuple[int, str, str]:
     return rolls, name, ""
 
 
-@task(BOBING_ID, "中秋博饼", writes={R_BOBING}, group=LIMITED, window=_bobing_open, last=True)  # last：排在日常任务领奖、限时任务之后（骰子是它们的奖励）
+@task(BOBING_ID, "中秋博饼", writes={R_BOBING}, group=LIMITED, window=_bobing_open, last=True, recheck=True)  # last：排在日常任务领奖、限时任务之后（骰子是它们的奖励）
 def run_bobing(ctx: TaskContext) -> TaskResult:
     left, stopped = free_attempts(ctx, BOBING_ID, "中秋博饼", state.num(_bobing_config().get("midAutumnDayNum")), "boCakeCnt")
     if stopped and stopped.status != SKIPPED:
@@ -328,13 +387,12 @@ class _RedBoxes:
         self.issues: list[str] = []
 
     def open_box(self, kind: int, box_id: str, label: str) -> Any:
-        """领一个箱子，返回响应；被拒绝或结果未知时记下问题，返回 None。"""
+        """领一个箱子，返回响应；服务器明确拒绝时记下问题，返回 None（后面的箱子都不领）。
+        结果未知（UncertainOutcome）照常抛出、整个任务停下；程序出错也照常抛出（算任务出错，不当成被拒绝），都不重发。"""
         try:
             response = attempt(self.ctx, RED_ID, R_RED, {"type": kind, "id": box_id})
-        except UncertainOutcome:
-            raise
-        except Exception as exc:
-            self.issues.append(f"{label}领取结果未知或被拒绝（{exc}），未重试")
+        except p.AllianceError as exc:
+            self.issues.append(f"{label}领取被拒绝（{exc}），未重试")
             return None
         self.gains.add(response, self.ctx.session.drain_pushes())
         return response
@@ -423,9 +481,15 @@ class _RedBoxes:
         return TaskResult(RED_ID, status, detail)
 
 
-@task(RED_ID, "金秋送福", writes={R_RED}, group=LIMITED, window=lambda now: state.activity_open(RED_ACTIVITY, now))
+@task(RED_ID, "金秋送福", writes={R_RED}, group=LIMITED, window=lambda now: state.activity_open(RED_ACTIVITY, now), recheck=True)
 def run_red(ctx: TaskContext) -> TaskResult:
-    """领每日免费蜜意箱及客户端确认已解锁的丰稔充值 / 点券箱；结果未知时不重试。"""
+    """领每日免费蜜意箱及客户端确认已解锁的丰稔充值 / 点券箱；结果未知时不重试。
+
+    三种都不花点券（客户端 RedPacketManager / JinQiuView）：type 0 免费箱 = RedPacket.freeGiftDayNum - everyDaySetting.redPacketFreeGiftDayNum；
+    type 1 充值箱 = rechargeActivity 里这个活动 status != 2 的记录（充值本身是用户在别处花的钱，领箱不扣）；
+    type 2 “点券箱” = floor(redPacket.consumeTicket / consumeTicketGift) - redPacket.consumeCnt，是别处累计花过的点券解锁的，领箱也不扣。
+    被顶号（recheck）：重跑重新进角，这三个数都在登录信息里，领成功服务器就改（客户端 getRedGiftBack 同样只靠响应更新它们），
+    被打断那一箱领到了就不会再领；领不到照常再领。"""
     if ctx.now is None:
         return TaskResult(RED_ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，未发送请求")
     if not state.activity_open(RED_ACTIVITY, ctx.now):
@@ -494,8 +558,9 @@ def pair_open(helper_type: int, now: int) -> bool:
     return any(state.activity_open((data.row("Dungeon", m) or {}).get("activityId"), now) for m in pair_mids(helper_type))
 
 
-def register_pair(task_id: str, title: str, helper_type: int) -> None:
-    @task(task_id, title, writes=dungeon.ROUTES[dungeon.SPECIAL], group=LIMITED,
+def register_pair(task_id: str, title: str, helper_type: int, recheck: bool = True) -> None:
+    """recheck：重跑按重新登录读到的共享免费次数重算（run_pair 没有固定次数），被顶号时照暂停。"""
+    @task(task_id, title, writes=dungeon.ROUTES[dungeon.SPECIAL], group=LIMITED, recheck=recheck,
           modes=tuple((d, d) for d in LEVELS), mode_default=DEFAULT_LEVEL, window=lambda now: pair_open(helper_type, now))
     def run(ctx: TaskContext) -> TaskResult:
         return run_pair(ctx, task_id, helper_type)
@@ -504,5 +569,5 @@ def register_pair(task_id: str, title: str, helper_type: int) -> None:
 register_pair(BULL_ID, "决战牛魔", 9)
 register_pair(DRAGON_ID, "挑战魔龙", 7)
 register_pair(GM_ID, "GM切磋", 20)
-register_pair(CHALLENGE_GM_ID, "挑战GM", 12)
+register_pair(CHALLENGE_GM_ID, "挑战GM", 12, recheck=False)  # 免费次数用完直接扣点券：被顶号时问用户
 register_pair(XING_TIAN_ID, "挑战刑天", 10)

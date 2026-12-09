@@ -270,7 +270,8 @@ class SnapshotIndexTests(unittest.TestCase):
         raw = pet((1,), level=1)
         info = {'p1': {'level': 100, 'equipments': {}}, 'bag': {'pet': {'new': raw}}}
         ctx = SimpleNamespace(info=info, progress={}, refresh=mock.Mock(return_value=info),
-                              request=mock.Mock(return_value={}), stopped=False, winding=False)
+                              request=mock.Mock(return_value={}), stopped=False, winding=False,
+                              session=SimpleNamespace(background=None))
         d = {'map': 79, 'target': 3, 'goal': 2, 'harvested': 0, 'roles': ['0'], 'originalIds': [],
              'pets': {'new': {'petId': 170111101, 'nickname': '', 'phase': 'rejected'}},
              'selected': {}, 'pending': None, 'autoRelease': True, 'cleanupRejected': True}
@@ -314,25 +315,33 @@ class SnapshotIndexTests(unittest.TestCase):
         engine.op('equip', 'test.route', {})
         self.assertEqual(engine.d['pending']['kind'], 'equip')  # 回执后仍留着，等核验后 commit
 
+    def test_local_refresh_never_reenters_role(self):
+        engine = self.engine()
+        engine.refresh()
+        engine.refresh()
+        engine.ctx.refresh.assert_not_called()
+
     def test_failed_refresh_cannot_leave_a_reusable_snapshot(self):
         engine = self.engine()
         engine.refresh()
+        engine.mark_stale('测试')  # 本地认不准，下次要重进角色
         engine.ctx.refresh.side_effect = protocol.AllianceError('disconnected')
         with self.assertRaises(protocol.AllianceError):
             engine.refresh()
         self.assertIsNone(engine._verified_info)
 
-    def test_fresh_discard_skips_only_prequery_and_still_verifies_free(self):
+    def _freeing(self, engine):
+        engine.ctx.session = SimpleNamespace(background=None, release_cultivation_discard=mock.Mock(
+            return_value={'code': 200, 'entityId': 'new'}))
+
+    def test_fresh_discard_skips_only_prequery_and_verifies_free_from_reply(self):
         engine = self.engine()
         engine.refresh()
-        engine.ctx.session = SimpleNamespace(release_cultivation_discard=mock.Mock(return_value={}))
-        def refreshed():
-            engine.ctx.info['bag']['pet'].clear()
-            return engine.ctx.info
-        engine.ctx.refresh.side_effect = refreshed
+        self._freeing(engine)
         engine.discard('new', 'rejected')
-        self.assertEqual(engine.ctx.refresh.call_count, 2)  # initial + mandatory post-free query
+        engine.ctx.refresh.assert_not_called()  # 放生回复把它从本地背包删掉，核对不用重进角色
         engine.ctx.session.release_cultivation_discard.assert_called_once()
+        self.assertNotIn('new', engine.ctx.info['bag']['pet'])
         self.assertEqual(engine.d['pets']['new']['phase'], 'released')
         self.assertEqual(engine.d['refreshReuses'], 1)
 
@@ -340,17 +349,22 @@ class SnapshotIndexTests(unittest.TestCase):
         engine = self.engine()
         engine.refresh()
         engine.ctx.info = copy.deepcopy(engine.ctx.info)
-        engine.ctx.session = SimpleNamespace(release_cultivation_discard=mock.Mock(return_value={}))
-        reads = []
+        self._freeing(engine)
+        engine.discard('new', 'rejected')
+        self.assertNotIn('refreshReuses', engine.d)
+        self.assertEqual(engine.d['pets']['new']['phase'], 'released')
+
+    def test_unreadable_free_reply_reenters_before_settling(self):
+        engine = self.engine()
+        engine.refresh()
+        engine.ctx.session = SimpleNamespace(background=None, release_cultivation_discard=mock.Mock(return_value={'code': 200}))
         def refreshed():
-            reads.append(True)
-            if len(reads) == 2:
-                engine.ctx.info['bag']['pet'].clear()
+            engine.ctx.info['bag']['pet'].clear()
             return engine.ctx.info
         engine.ctx.refresh.side_effect = refreshed
         engine.discard('new', 'rejected')
-        self.assertEqual(len(reads), 2)
-        self.assertNotIn('refreshReuses', engine.d)
+        engine.ctx.refresh.assert_called_once()
+        self.assertEqual(engine.d['pets']['new']['phase'], 'released')
 
 
 class StableFormationTests(unittest.TestCase):

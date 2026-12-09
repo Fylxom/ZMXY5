@@ -6,6 +6,7 @@
   周日 = 0）：通天河平时只开周六周日，国庆前后的版本每天开，按当天的表走，不用选星期；世界Boss另外选星期。
   设置 {"session": noon/evening/both, "delay": 开场后几分钟, "weekdays"（只有世界Boss）}；“中午”= 当天第一个时段，“晚上”= 最后一个
   （只有一个时段的日子两个是同一个；世界Boss周末 9–21 点一整段按 15:00 劈成两场，见 sessions）。开场后 delay 分钟起、时段结束前 MARGIN 分钟内都算到点：关机错过了，开机还在时段里就补做。
+  delay 填得比时段还长（如 2 小时的斗神大会填 115–120）就按最晚能开始的那一分钟算，不会整场都不做（见 begin_at）。
 * 报名类（APPLY_TASKS）：竞技场 / 斗宠大会报名，报名期（ChallengeApply，周五 16:00–周日 22:00）里第一次看到就去报，不用填时间。
 
 做过的记在 cfg["done"] = {"day": 时段所在的日期, "windows": [时段序号]}（整个定时项一份，到点时选中的存档一起排队）；报名类的 day 是这一届报名期开始那天。
@@ -57,9 +58,9 @@ def parse_windows(text: Any) -> list[Window]:
         m = re.fullmatch(r"\s*(\d{1,2}):(\d{2}):(\d{2})-(\d{1,2}):(\d{2}):(\d{2})\s*", part)
         if not m:
             return []
-        h1, m1, _s1, h2, m2, _s2 = map(int, m.groups())
+        h1, m1, s1, h2, m2, s2 = map(int, m.groups())
         start, end = h1 * 60 + m1, h2 * 60 + m2
-        if h1 > 24 or h2 > 24 or m1 > 59 or m2 > 59 or end <= start:
+        if max(m1, m2, s1, s2) > 59 or h1 * 3600 + m1 * 60 + s1 > 86400 or h2 * 3600 + m2 * 60 + s2 > 86400 or end <= start:
             return []
         out.append(Window(start, end))
     return sorted(out, key=lambda w: w.start)
@@ -165,6 +166,11 @@ def delay_of(cfg: Mapping[str, Any]) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_DELAY else DEFAULT_DELAY
 
 
+def begin_at(start: int, last: int, cfg: Mapping[str, Any]) -> int:
+    """这一场从当天第几分钟起算到点：开场 + delay，但不晚于最后能开始的那一分钟（last 是时段结束前 MARGIN 的那一刻，不含）。"""
+    return min(start + delay_of(cfg), last - 1)
+
+
 def weekdays_of(cfg: Mapping[str, Any]) -> tuple[int, ...]:
     raw = cfg.get("weekdays")
     if not isinstance(raw, (list, tuple)):
@@ -217,10 +223,21 @@ def settle(tid: str, cfg: Any, now: datetime) -> None:
     here = current(tid, cfg, now)
     if here is None:
         return
-    day, window, _last = here
+    day, window, last = here
     wins, _split = sessions(tid, now.weekday())
-    if window not in _done(cfg, day) and now.hour * 60 + now.minute >= wins[window].start + delay_of(cfg):
+    if window not in _done(cfg, day) and now.hour * 60 + now.minute >= begin_at(wins[window].start, last, cfg):
         _mark(cfg, day, window, skip=True)
+
+
+def gave_up(tid: str, cfg: Any, now: datetime) -> None:
+    """排上队的这一场没跑成（一直没联网放弃了）：今天最后记上的那一场改成“跳过”，不算做过。
+    世界Boss周末劈开的中午场没跑成，晚上场照样做（同中午关机）。调用方负责 save。"""
+    if tid not in SESSION_TASKS or not isinstance(cfg, dict):
+        return
+    day = now.strftime("%Y-%m-%d")
+    done = _done(cfg, day)
+    if done:
+        _mark(cfg, day, max(done), skip=True)
 
 
 def unskip(tid: str, cfg: Any, now: datetime) -> None:
@@ -276,13 +293,13 @@ def due(tid: str, cfg: Any, now: datetime) -> bool:
     here = current(tid, cfg, now)
     if here is None:
         return False
-    day, window, _last = here
+    day, window, last = here
     minute = now.hour * 60 + now.minute
     if window in _done(cfg, day):
         return False
     if tid in SESSION_TASKS:
         wins, split = sessions(tid, now.weekday())
-        if minute < wins[window].start + delay_of(cfg):
+        if minute < begin_at(wins[window].start, last, cfg):
             return False
         if split and window > 0 and set(_done(cfg, day)) - set(_list(cfg, day, "skip")):  # 劈开的一整段：中午场真运行过（不是跳过），晚上场不再做
             return False
@@ -324,12 +341,10 @@ def schedule_retry(tid: str, cfg: dict[str, Any], key: str, now: datetime) -> st
     day, window, last = here
     old = retries.get(key)
     n = old.get("n", 0) if isinstance(old, dict) and old.get("day") == day and old.get("window") == window else 0
-    if not isinstance(n, int) or n >= len(RETRY_AFTER):
-        retries.pop(key, None)
-        return None
-    at = now + timedelta(minutes=RETRY_AFTER[n])
-    if tid in SESSION_TASKS and (at.date() != now.date() or at.hour * 60 + at.minute >= last):
-        retries.pop(key, None)
+    at = now + timedelta(minutes=RETRY_AFTER[n]) if isinstance(n, int) and 0 <= n < len(RETRY_AFTER) else None
+    if at is None or (tid in SESSION_TASKS and (at.date() != now.date() or at.hour * 60 + at.minute >= last)):
+        # 用完或这个时段来不及：留着记录（at 空着不会到点），不 pop，否则同一时段再失败又从第 1 次算起
+        retries[key] = {"day": day, "window": window, "n": len(RETRY_AFTER), "at": None}
         return None
     retries[key] = {"day": day, "window": window, "n": n + 1, "at": at.strftime("%Y-%m-%d %H:%M")}
     return at.strftime("%H:%M")

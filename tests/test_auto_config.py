@@ -6,8 +6,7 @@ from unittest import mock
 
 from zmxy import core, login, protocol as p
 from zmxy.core import Session, TaskContext, load_tasks
-from tests.support import FakeConn
-from tests.test_weekly_tasks import tower_state
+from tests.support import GROWTH_ROWS, FakeConn, new_session, tower_state
 
 QUERY = "scene.demonTowerHandler.switchToLayer"
 WING = "scene.copyHandler.getDungeonWingId"
@@ -15,9 +14,7 @@ TOWER = tower_state(count=3)
 
 
 def auto(task_id, conn, info):
-    s = Session(p.ClientConfig(uid=1, username="u"))
-    s._conn, s.info = conn, info
-    s._link = login.Link(conn, s.config, [], {"time": 1_000_000})
+    s = new_session(conn, info, now=1_000_000, records=[])
     spec = load_tasks()[task_id]
     s.bind(spec)
     return spec.auto(TaskContext(s, {}))
@@ -63,11 +60,8 @@ class AutoTimesTests(unittest.TestCase):
         """徒弟奖励的次数记在徒弟的存档上：师傅这边是 0，徒弟那边已用完 → 0 次。"""
         from contextlib import contextmanager
         from zmxy.tasks import teacher_trial
-        s = Session(p.ClientConfig(uid=1, username="u"))
-        s._conn, s.info = FakeConn(), {"everyWeekSetting": {"studentChallengeWeekNum": 0}}
-        s._link = login.Link(s._conn, s.config, [], {"time": 1_000_000})
-        peer = Session(p.ClientConfig(uid=2, username="s"))
-        peer._conn, peer.info = FakeConn(), {"everyWeekSetting": {"studentChallengeWeekNum": 2}}
+        s = new_session(FakeConn(), {"everyWeekSetting": {"studentChallengeWeekNum": 0}}, now=1_000_000, records=[])
+        peer = new_session(FakeConn(), {"everyWeekSetting": {"studentChallengeWeekNum": 2}}, uid=2, username="s", link=False)
         opened = []
 
         @contextmanager
@@ -95,6 +89,7 @@ class ReadAutoTests(unittest.TestCase):
                 self.config = p.ClientConfig(uid=1, username="u")
                 self._link = login.Link(self._conn, self.config, [], {"time": 1_000_000})
                 self.carry, self.spent = {}, __import__("collections").defaultdict(int)
+                self.free_sent = __import__("collections").Counter()
                 self._hooks, self._pumping = {}, False
 
             def __enter__(self): return self
@@ -160,9 +155,7 @@ class WeeklyAutoRunTests(unittest.TestCase):
 class ReserveTests(unittest.TestCase):
     """留次数：养成周开始前 4 天内，对应任务名变红、自动配置少填当天要留的次数。"""
 
-    ROWS = [{"name": n + "养成", "underTime": end} for n, end in (
-        ("翅膀光环", "2026/9/14-23:59:59"), ("装备宝石", "2026/9/21-23:59:59"),
-        ("幻兽法宝", "2026/9/28-23:59:59"), ("灵宠宝石", "2026/10/8-23:59:59"))]
+    ROWS = GROWTH_ROWS
 
     def at(self, *d):
         from datetime import datetime, timedelta, timezone

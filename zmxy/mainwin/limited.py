@@ -11,7 +11,8 @@ from typing import Any
 
 from .. import core, data as tables, protocol as p, runner
 from ..tasks import chapter_role, limited, login_gift
-from ..widgets import SUB, RButton, clear_layout, hbox, hint, label, notice, set_fg
+from ..tasks.events import festival
+from ..widgets import SUB, RButton, Switch, clear_layout, hbox, hint, label, notice, set_fg
 from .rules import ALWAYS_LISTED, SAVE_END
 from .running import read_error
 
@@ -28,7 +29,7 @@ def ended_ids(specs: list[core.TaskSpec], now: int) -> list[str]:
 
 class LimitedMixin:
     def _ended_ids(self) -> set[str]:
-        """已结束的限时任务：识别出的（全局，档期已过）+ 当前存档自己做完的（云梯、玄女战记、登录有礼；按存档）。"""
+        """已结束的限时任务：识别出的（全局，档期已过）+ 当前存档自己做完的（云梯、玄女战记、登录有礼、盛典满级；按存档）。"""
         saved = self.store.data.get("limited")
         ended = {t for t in saved.get("ended", ()) if t in self.specs and t not in ALWAYS_LISTED} if isinstance(saved, dict) else set()
         acc = self._acc()
@@ -43,14 +44,19 @@ class LimitedMixin:
         self.exec_btns["limited:read"] = RButton("识别结束活动", self.limited_read, "side", height=22, size=9, width=88)
         head.addWidget(self.exec_btns["limited:read"])
         head.addSpacing(8)
-        head.addWidget(hint("按服务器时间和数据表档期，把过期的活动移到“已结束”并关掉开关（所有账号共用）；重新开放的移回上面，开关不动。\n"
+        head.addWidget(hint("按服务器时间和数据表档期，把过期的活动移到“已结束”并关掉开关（所有账号共用）；重新开放的移回上面，\n"
+                            "右边“重新开放自动打开”开着时，把当初因结束关掉的开关打开回来（关着就不动）。\n"
                             "数据表换新版后，第一次执行有存档进角时顺带识别一次。\n"
-                            "云梯、玄女战记、登录有礼按存档自己做没做完算，只关那个存档的开关。"))
+                            "云梯、玄女战记、登录有礼、秋枫盛典（满级且奖励领完）按存档自己做没做完算，只关那个存档的开关。"))
         head.addSpacing(10)
         saved = self.store.data.get("limited")
         at = saved.get("at") if isinstance(saved, dict) else None
         self.limited_status = label(time.strftime("识别于 %m-%d %H:%M", time.localtime(at)) if at else "还没识别", 9, SUB)
         head.addWidget(self.limited_status, 1)
+        head.addWidget(label("重新开放自动打开", 9))
+        head.addSpacing(4)
+        self.reopen_var = Switch(self.store.reopen_on(), self._reopen_toggled)  # 默认关
+        head.addWidget(self.reopen_var)
         page.addLayout(head)
         ended = self._limited_sig = self._ended_ids()
         self._build_task_page(page, self.limited_specs, group_of=lambda sp: "已结束" if sp.id in ended else "活动")
@@ -100,23 +106,39 @@ class LimitedMixin:
         except Exception as exc:
             notice(self, "账号配置错误", str(exc))
             return
+        built = self._recognize_accounts(tries, first)
         self.limited_status.setText("正在登录并识别…")
         specs = list(self.limited_specs)
 
         def work() -> None:
             try:
-                self._recognize(tries, first, specs)
+                self._recognize(tries, first, specs, built)
             except Exception as exc:
                 self.events.put(("limited", read_error(exc)))
 
         self._spawn(work, {a.get("username", "") for a, _n in tries})
 
-    def _recognize(self, tries: list[tuple[dict[str, Any], int]], first: Any, specs: list[core.TaskSpec]) -> None:
-        """工作线程：依次试，读到服务器时间就发出结果。"""
+    def _recognize_accounts(self, tries: list[tuple[dict[str, Any], int]], first: Any) -> list[Any]:
+        """主线程：把要依次试的存档的执行项先生成好（生成时会改设置数据，不能放到工作线程）；生成失败的记下错误，试到它时再报。"""
+        out: list[Any] = [first]
+        for a, n in tries[1:]:
+            try:
+                out.append(self.store.to_account(a, self._cookie_saver(a), n))
+            except Exception as exc:
+                out.append(exc)
+        return out
+
+    def _recognize(self, tries: list[tuple[dict[str, Any], int]], first: Any, specs: list[core.TaskSpec],
+                   built: list[Any] | None = None) -> None:
+        """工作线程：依次试，读到服务器时间就发出结果。built：主线程生成好的执行项（_recognize_accounts）。
+        没给（命令行 recognize 还没改过来）就照旧在这里生成。"""
         last: Exception | None = None
         for i, (a, n) in enumerate(tries):
             try:
-                info, now = core.read_clock(first if i == 0 else self.store.to_account(a, self._cookie_saver(a), n))
+                got = built[i] if built is not None else first if i == 0 else self.store.to_account(a, self._cookie_saver(a), n)
+                if isinstance(got, Exception):
+                    raise got
+                info, now = core.read_clock(got)
             except p.AllianceError as exc:
                 last = exc
                 if isinstance(exc, p.ConfigError) and "没有存档" in str(exc):  # login.choose_record：换下一个存档/账号再试；其他错误（密码、网络）直接报
@@ -129,6 +151,7 @@ class LimitedMixin:
                 limited.CLOUD_END: limited.cloud_end(info),
                 chapter_role.END: chapter_role.chapter_end(info),
                 login_gift.END: login_gift.login_gift_end(info, now),
+                festival.END: festival.festival_end(info),
             })))  # 读到哪个存档就记哪个存档的进度
             self.events.put(("limited", {"at": now, "ended": ended}))
             return
@@ -136,14 +159,21 @@ class LimitedMixin:
 
     def _on_limited(self, data: Any) -> None:  # 活动页“识别”的结果：dict = {at, ended}，str = 错误说明
         if isinstance(data, dict):
+            old = self.store.data.get("limited")
+            before = known_ids(old.get("ended", ())) if isinstance(old, dict) else set()
             self.store.data["limited"] = {**data, "tables": tables.TABLE_ROOT.name}  # 按哪一版数据表识别的
-            # 重新开放的只移回“活动”块，开关不自动打开（用户要求，2026-11-10）
             self.store.switch_off(data.get("ended", ()))  # 档期已过的：开着的关掉（只在识别这一下，之后可以手动再打开）
+            # 重新开放的移回“活动”块；开关默认不动（用户 2026-11-10），活动页开了“重新开放自动打开”才把当初因结束关掉的打开（用户 2026-12-08）
+            reopened = before - set(data.get("ended", ()))
+            if reopened and self.store.reopen_on() and (opened := self.store.switch_on_reopened(reopened)):
+                self._add_log("—", "系统", "info", "重新开放，已自动打开开关：" + "、".join(self.specs[t].title for t in opened if t in self.specs))
             self.store.save()
             self._build_limited()
             self.on_select()  # 重建后的开关/模式/摘要要重新读存档
         else:
             self.limited_status.setText(f"识别失败：{data}")
+        if hasattr(self, "_ctl_recognized"):  # 命令行 recognize 在等
+            self._ctl_recognized(data)
 
     def _on_save_end(self, data: tuple) -> None:  # 识别时读到的存档自己做完了哪些；None = 读不到，不改
         acc, slot, flags = data
@@ -151,5 +181,11 @@ class LimitedMixin:
             if flag is not None:
                 self.store.save_cfg(acc, slot).setdefault("profile", {})[key] = flag
                 if flag:
-                    self.store.switch_off([SAVE_END[key]], (acc, slot))  # 只关这个存档的开关，不锁定；重新开放不自动打开
+                    self.store.switch_off([SAVE_END[key]], (acc, slot))  # 只关这个存档的开关，不锁定
+                elif self.store.reopen_on():  # 这个存档新一期又能做了：当初因做完关掉的打开回来
+                    self.store.switch_on_reopened([SAVE_END[key]], (acc, slot))
+        self.store.save()
+
+    def _reopen_toggled(self) -> None:
+        self.store.data[self.store.REOPEN_ON] = self.reopen_var.get()
         self.store.save()

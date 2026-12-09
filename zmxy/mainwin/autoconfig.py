@@ -9,9 +9,9 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout
 
 from .. import core
-from ..tasks import last_rewards, time_boat
-from ..widgets import SUB, TEXT, WARN, RButton, Switch, hbox, label, set_fg, tip
-from .rules import weekly_auto_run_ids
+from ..tasks import last_rewards
+from ..widgets import SUB, TEXT, WARN, RButton, Switch, hbox, label, notice, set_fg, tip
+from .rules import store_auto, weekly_items, weekly_plan, weekly_reads
 from .running import read_error
 
 
@@ -79,15 +79,19 @@ class AutoConfigMixin:
         names = "、".join(f"{self.specs[t].title} {keep * self.specs[t].reserve_gain} 次" for t in self.reserve_ids if t in self.red_tasks)  # 每天涨得多的留得也多
         self.auto_status.setText(reserve_note(names, week, keep, live) if names else "")
 
-    def auto_config(self) -> bool:
-        """“自动配置”：登录当前存档，只读地查出每个周常任务现在拥有的最大次数，填进次数框。返回是否开始读了。"""
+    def auto_config(self, run: bool = False) -> bool:
+        """“自动配置”：登录当前存档，只读地查出每个周常任务现在拥有的最大次数，填进次数框。返回是否开始读了。
+        run：读完接着执行（“自动配置并执行”）；按（账号, 存档）记，普通“自动配置”会清掉这个存档原来的标记。"""
         target = self._read_target()
         if target is None:
             return False
         acc, slot, account = target
-        account = replace(account, peers=self.store.peer_resolver(self._cookie_saver))  # 徒弟奖励次数要登录徒弟的账号读
+        self._run_after_auto = [(a, s) for a, s in self._run_after_auto if not (a is acc and s == slot)]
+        if run:
+            self._run_after_auto.append((acc, slot))
+        account = replace(account, peers=self._peers_ready())  # 徒弟奖励次数要登录徒弟的账号读；在这里（主线程）先生成好
         self.auto_status.setText("正在登录并读取各任务的剩余次数…")
-        specs = [self.specs[t] for t in [*self.auto_ids, time_boat.ID]]  # 时光之舟看板也一起刷新
+        specs = weekly_reads(self.specs)  # 时光之舟看板也一起刷新
         reserve = self.reserve_var.get()
 
         def work() -> None:
@@ -118,34 +122,49 @@ class AutoConfigMixin:
 
     def auto_config_run(self) -> None:
         """“自动配置并执行”：先自动配置，再执行次数大于 0 的周常、限时抢购和没领的上届奖励。"""
-        self._run_after_auto = self.auto_config()  # 没选账号、账号正在执行等原因没有开始读 = False
+        self.auto_config(run=True)  # 没选账号、账号正在执行等原因没有开始读：不记标记
 
-    def _run_weekly_all(self, tries: int = 0) -> None:
+    def _not_run(self, acc: dict, slot: int) -> None:
+        """“自动配置并执行”读完了，但用户已经不在那个存档上：不执行，状态栏和日志都说清楚。"""
+        text = f"{self.store.slot_name(self.store.label(acc), slot)} 自动配置已读完，但现在看的不是这个存档，没有执行周常（回到它再点“自动配置并执行”）"
+        note = self.auto_status.text()
+        self.auto_status.setText((note + "；" if note else "") + text)
+        self._add_log(self.store.label(acc), "自动配置并执行", "info", text)
+
+    def _run_weekly_all(self, tries: int = 0, target: tuple[dict, int] | None = None) -> None:
+        """target：发起“自动配置并执行”的（账号, 存档）；等的时候用户换了存档就不执行。"""
+        if target is not None and not (self.current is not None and self._acc() is target[0] and self.slot == target[1]):
+            self._not_run(*target)
+            return
         if self._busy():  # 读取线程刚结束，等它真正退出
             if tries < 25:
-                QTimer.singleShot(200, lambda: self._run_weekly_all(tries + 1))
+                QTimer.singleShot(200, lambda: self._run_weekly_all(tries + 1, target))
             return
+        acc, slot = self._acc(), self.slot
         counts = {tid: field.get() for tid, field in self.count_vars.items()}
-        # 读不到上届奖励状态也试着领；限时抢购没有次数框，由任务自身按库存、账号限购和余额判断。
-        ids = weekly_auto_run_ids(self.weekly_run_ids, counts, self._reward_state().get("pending") is not False)
-        acc = self._acc()
-        ids = [t for t in ids if t in self.wide or t in self.weekly_vars and self.weekly_vars[t].get()]  # 只做打开的
-        missing = [t for t in ids if self._unpicked(acc, self.slot, t)]  # 该选的没选：不做（规则 1）
-        ids = [t for t in ids if t not in missing]
+        try:  # 规则和控制接口、周常定时、手机执行器同一份（rules.weekly_plan / weekly_items）；按钮按次数框定做不做
+            plan = weekly_plan(self.store, acc, [slot], self.specs, self.wide, self._cookie_saver)
+            # 读不到上届奖励状态也试着领；限时抢购没有次数框，由任务自身按库存、账号限购和余额判断。
+            accounts, _idle = weekly_items(plan, {slot: {}}, counts, self._reward_state().get("pending"))
+        except Exception as exc:
+            notice(self, "账号配置错误", str(exc))
+            return
+        missing = plan.missing[slot]  # 打开了、该选的没选：不做（规则 1）
         if missing:
             note = self.auto_status.text()
             self.auto_status.setText((note + "；" if note else "") + f"没选，不做：{'、'.join(self.specs[t].title for t in missing)}")
-        if not ids:
+        if not accounts:
             note = self.auto_status.text() if missing else ""
             self.auto_status.setText((note + "；" if note else "") + "没有需要执行的周常任务（只做打开了开关的）")
             return
-        self.start(tasks=ids, here=True)
+        self._begin(self._with_peers(accounts), True, False)
 
     def _on_auto(self, data: tuple) -> None:  # “自动配置”的结果：dict = {任务 id: 次数/None/错误说明/状态}，str = 登录错误
         acc, slot, value = data
-        go, self._run_after_auto = self._run_after_auto, False
+        go = any(a is acc and s == slot for a, s in self._run_after_auto)  # 只认这一次读取对应的（账号, 存档）
+        self._run_after_auto = [(a, s) for a, s in self._run_after_auto if not (a is acc and s == slot)]
         if not isinstance(value, dict):
-            self.auto_status.setText(f"自动配置失败：{value}")
+            self.auto_status.setText(f"自动配置失败：{value}" + ("，没有执行周常" if go else ""))
             return
         here = self.current is not None and self._acc() is acc and self.slot == slot
         skipped = self._store_auto(acc, slot, value, here)
@@ -153,7 +172,9 @@ class AutoConfigMixin:
             note = self.auto_status.text()
             self.auto_status.setText((note + "；" if note else "") + f"没读到未改：{'、'.join(skipped)}")
         if go and here:
-            QTimer.singleShot(100, self._run_weekly_all)
+            QTimer.singleShot(100, lambda: self._run_weekly_all(target=(acc, slot)))
+        elif go:  # 读完时已经换到别的存档：不执行，也不悄悄丢掉
+            self._not_run(acc, slot)
 
     def _on_auto_store(self, data: tuple) -> None:
         """全局“周常”定时读到的次数：和手动“自动配置”一样存进这个存档（正看着它就填进次数框），不另外执行。"""
@@ -163,28 +184,11 @@ class AutoConfigMixin:
 
     def _store_auto(self, acc: dict, slot: int, value: dict, here: bool) -> list[str]:
         """自动配置的结果存进存档（正看着它就填进次数框）。返回没读到的任务名。"""
-        skipped = []
-        for tid, n in value.items():
-            if isinstance(n, tuple):
-                self._apply_auto_state(acc, slot, tid, n, here)
-            elif not isinstance(n, int):
-                skipped.append(self.specs[tid].title)
-            elif here:
-                self.count_vars[tid].set(str(n))  # 自动配置得 0 也填 0，不留空；写入由输入框的 on_change 负责
-            else:
-                cfg = self._wide_cfg(acc, tid) if tid in self.wide else self.store.save_cfg(acc, slot)  # 账号级任务的次数存在账号上
-                cfg.setdefault("options", {}).setdefault(tid, {})["times"] = n
+        skipped = store_auto(self.store, acc, slot, value, self.specs, self.wide)  # 和手机上“做周常”同一份（rules）
         self.store.save()
+        if here:  # 自动配置得 0 也填 0，不留空
+            self._load_counts(acc, self.store.save_view(acc, slot))
+            self.refresh_boat()
+            self.refresh_reward()
         self.refresh_reserve()
         return skipped
-
-    def _apply_auto_state(self, acc: dict, slot: int, tid: str, state: tuple, here: bool) -> None:
-        """不是次数的结果，存进该存档的 profile。"""
-        if tid == time_boat.ID:  # 看板快照：和“读取”一样
-            self._store_profile(self.store.save_cfg(acc, slot), state[1])
-            if here:
-                self.refresh_boat()
-        elif tid == last_rewards.ID:  # (文字, 是否还有没领的, 各入口的领取状态, 周序号)
-            self.store.save_cfg(acc, slot).setdefault("profile", {})[last_rewards.ID] = {"states": state[2], "week": state[3]}
-            if here:
-                self.refresh_reward()

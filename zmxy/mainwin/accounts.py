@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QScrollArea, QWidget
 
 from ..dialogs import AccountDialog
+from ..store import login_key
 from ..widgets import (SIDEBAR, SUB, AccountRow, RButton, Segmented,
                        StatusPill, ask_confirm, clear_layout, hbox, label, notice, vbox)
 from .parts import Fill
@@ -62,13 +63,21 @@ class AccountsMixin:
         col.addLayout(foot)
         return side
 
-    def _restore_ui(self) -> None:
+    def _ui(self) -> dict[str, Any]:
         ui = self.store.data.get("ui")
         if not isinstance(ui, dict):
-            return
-        slots = ui.get("slots")
-        if isinstance(slots, dict):
-            self.acc_slots = {k: v for k, v in slots.items() if isinstance(v, int) and 1 <= v <= 8}
+            ui = self.store.data["ui"] = {}
+        return ui
+
+    def _restore_ui(self) -> None:
+        """记住的存档只有一份：acc_slots 就是设置里的 ui.slots 这个字典本身（改登录名、删账号时 Store 按登录名改它，界面跟着变）。"""
+        ui = self._ui()
+        if not isinstance(ui.get("slots"), dict):
+            ui["slots"] = {}
+        slots = ui["slots"]
+        for key in [k for k, v in slots.items() if not (isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 8)]:
+            del slots[key]
+        self.acc_slots = slots
         if ui.get("scope") in ("slot", "current", "all"):
             self.scope.set(ui["scope"])
         keys = [self._acc_key(a) for a in self.store.accounts]
@@ -76,10 +85,12 @@ class AccountsMixin:
             self.current = keys.index(ui["account"])
 
     def _save_ui(self) -> None:
+        """左栏和几个开关的选择写进 ui：原地更新，ui 里别的键（记住的存档就是 acc_slots 本身）不动。"""
         acc = self._acc()
-        self.store.data["ui"] = {"account": self._acc_key(acc) if acc else "", "slots": self.acc_slots,
-                                 "scope": self.scope.get(), "reserve": self.reserve_var.get(),
-                                 "remind": self.remind_var.get(), "jump": self.jump_var.get()}
+        ui = self._ui()
+        ui.update(account=self._acc_key(acc) if acc else "", scope=self.scope.get(), reserve=self.reserve_var.get(),
+                  remind=self.remind_var.get(), jump=self.jump_var.get())
+        ui["slots"] = self.acc_slots
         self.store.save()
 
     def refresh_accounts(self, select: int | None = None) -> None:
@@ -114,7 +125,7 @@ class AccountsMixin:
     def _other_saves(self) -> list[tuple[str, str]]:
         """徒弟选择：其他登录账号的 1-8 号存档（排除当前账号的所有存档）。"""
         mine = self._acc()
-        return [(f"{a.get('username', '')}|{n}", f"{a.get('name') or a.get('username', '?')} · 存档 {n}")
+        return [(login_key(a.get("username", ""), n, "|"), f"{a.get('name') or a.get('username', '?')} · 存档 {n}")
                 for a in self.store.accounts if mine is None or a.get("username") != mine.get("username")
                 for n in range(1, 9)]
 
@@ -126,6 +137,29 @@ class AccountsMixin:
     @staticmethod
     def _acc_key(acc: dict[str, Any]) -> str:
         return acc.get("username") or acc.get("name", "")
+
+    def _blank_account(self) -> dict[str, Any]:
+        """新账号的默认内容（添加账号框、命令行 account add 共用）：存档 1 勾上默认勾选的普通任务。"""
+        return self.store.new_account(s.id for s in self.specs.values() if s.default and not s.account_wide)
+
+    def _peers_ready(self) -> Callable[[str, int], Any]:
+        """按（登录名, 存档）找别的账号（师徒试炼读徒弟次数）：在主线程里先把每个账号 1-8 号存档的执行项都生成好，
+        工作线程只查这张表。生成时会在设置里建账号级记录、复制存档选项，放到线程里做会和主线程存盘撞上。"""
+        ready: dict[tuple[str, int], Any] = {}
+        for a in self.store.accounts:
+            user = a.get("username")
+            for n in range(1, 9) if user and (user, 1) not in ready else ():  # 同一登录名只认第一个条目（同 Store.peer_resolver）
+                try:
+                    ready[(user, n)] = self.store.to_account(a, self._cookie_saver(a), n)
+                except Exception as exc:  # 账号配置坏了：真要登录它时再报
+                    ready[(user, n)] = exc
+
+        def find(username: str, slot: int) -> Any:
+            got = ready.get((username, int(slot)))
+            if isinstance(got, Exception):
+                raise got
+            return got
+        return find
 
     def reset_save(self) -> None:
         """把当前查看的存档的任务勾选、选项、不拾取恢复默认，读取到的角色信息也清掉（不影响账号级任务和其他存档）。"""
@@ -215,11 +249,9 @@ class AccountsMixin:
         return self._slot
 
     def add(self) -> None:
-        acc: dict[str, Any] = {"saves": {"1": {"tasks": [s.id for s in self.specs.values() if s.default and not s.account_wide]}}}
-        dlg = AccountDialog(self, self.store, acc)
+        dlg = AccountDialog(self, self.store, self._blank_account())
         dlg.run()
-        if dlg.saved:
-            self.store.accounts.append(acc)
+        if dlg.saved:  # 对话框里查过了才加进账号列表（Store.write_account）
             self.store.save()
             self.refresh_accounts(len(self.store.accounts) - 1)
 
@@ -231,7 +263,7 @@ class AccountsMixin:
             return
         dlg = AccountDialog(self, self.store, self.store.accounts[self.current])
         dlg.run()
-        if dlg.saved:
+        if dlg.saved:  # 改了登录名：设置（含左栏记住的存档 acc_slots）已在对话框里按登录名挪好（Store.rename_login）
             self.store.save()
             self.refresh_accounts(self.current)
 
@@ -241,8 +273,9 @@ class AccountsMixin:
         if self._busy():
             notice(self, "提示", "该账号正在执行任务，请等任务结束后再删除")
             return
-        if ask_confirm(self, "删除账号", "确定删除该账号？", "删除", "取消"):
-            del self.store.accounts[self.current]
+        if ask_confirm(self, "删除账号", "确定删除该账号？\n它的定时、账号级任务、狗卡轮转等按这个 4399 账号记的设置也一起删掉，以后再添加回来是新的。",
+                       "删除", "取消"):
+            self.store.delete_account(self.store.accounts[self.current])  # 这个登录名的设置一起清掉，再加回来是新的
             self.store.save()
             self.refresh_accounts()
 

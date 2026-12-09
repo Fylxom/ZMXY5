@@ -19,6 +19,8 @@
 
 任何一步对不上（匹配超时、房间被解散、没给战斗服务器、服务器拒绝）都停止，不重试；排队中停下会先取消匹配。
 **待真机确认**：对手退出后报输，能否得到正常的败（winType 0）而不是逃跑/异常。
+被顶号打断（recheck）：匹配和结算不花东西，重跑按重新登录的 ``pvpSeason`` 和今日已用保护次数重算，用完就不再匹配；
+逃跑禁赛由 match_start 处理。
 """
 
 from __future__ import annotations
@@ -502,7 +504,7 @@ def _matches(ctx: TaskContext, uid: str, season: dict, notes: list[str]) -> tupl
 
 @task(ID, "斗神大会", reads={R_REPORT},
       writes={R_START, R_CANCEL, R_ROBOT, R_LOADING, R_EXIT_ROOM, R_PING, R_ENTER, R_EXIT_BATTLE, R_BATTLE_PING, R_LOAD_DONE, R_KEYS}, group="周常",
-      long_running=True,
+      long_running=True, recheck=True,
       force_warning="如果正在打真人局，中途断开会被服务器记一次逃跑（累计 3 次禁赛 5 分钟），这一场也不会结算。")
 def run(ctx: TaskContext) -> TaskResult:
     uid = state.num(ctx.info.get("uid"))

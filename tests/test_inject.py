@@ -79,9 +79,9 @@ class InjectTests(unittest.TestCase):
 
         specs = {"host": core.TaskSpec("host", "host", host, hosts=True), "b": core.TaskSpec("b", "b", b)}
         with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake),                 mock.patch("zmxy.core.TaskContext.sleep", lambda self, s, background=True: True):
-            core.run_account(account(["host"]), emit=lambda name, r: emitted.append((name, r.task)))
+            core.run_account(account(["host"]), emit=lambda who, r: emitted.append((who.name, who.slot, r.task)))
         self.assertEqual(seen, [("换到", 2), ("b", True), "换回", ("host", True)])
-        self.assertEqual(emitted, [("存档2", "b"), ("n", "host")])
+        self.assertEqual(emitted, [("存档2", 2, "b"), ("n", 1, "host")])  # 插进来的任务记在它自己的执行项（存档 2）名下
 
     def test_task_injected_late_still_runs_before_the_run_closes(self):
         def host(ctx):
@@ -203,6 +203,34 @@ class LendLoginTests(unittest.TestCase):
         self.assertEqual(order, ["a 用上了 b", "a 用完", "b 重新登录"])
         self.assertTrue(core.login_lock("lend_b").locked())
         self.assertFalse(core.wanted("lend_b"))
+
+    def test_waits_for_several_peers_at_once(self):
+        """狗卡轮转在几个线程里同时登录别的号：每个要等的号都记着“有人在等”，互不覆盖。"""
+        a = self.session("multi_a")
+        for n in ("multi_b", "multi_c"):
+            self.assertTrue(core.login_lock(n).acquire(timeout=1))  # 两个号都正在跑自己的任务
+        other = mock.MagicMock()
+        other.__enter__.return_value = other
+        done = []
+
+        def go(n):
+            with a.open_peer(n, 1, lend=False):
+                done.append(n)
+
+        with mock.patch("zmxy.session.Session", return_value=other):
+            threads = [threading.Thread(target=go, args=(n,), daemon=True) for n in ("multi_b", "multi_c")]
+            for th in threads:
+                th.start()
+            end = time.monotonic() + 2
+            while not (core.wanted("multi_b") and core.wanted("multi_c")) and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertTrue(core.wanted("multi_b") and core.wanted("multi_c"))
+            for n in ("multi_b", "multi_c"):
+                core.login_lock(n).release()  # 它们做完手上的任务、让出来
+            for th in threads:
+                th.join(2)
+        self.assertEqual(sorted(done), ["multi_b", "multi_c"])
+        self.assertFalse(core.wanted("multi_b") or core.wanted("multi_c"))
 
     def test_mutual_wait_is_broken_by_lending_first(self):
         """b 的师徒试炼要登录 a，而 a 正等着登录 b：b 先把自己让给 a，再去等 a。"""

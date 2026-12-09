@@ -328,13 +328,21 @@ def install(new: Path) -> None:
         raise UpdateError(f"新程序放不进去（{type(exc).__name__}），已恢复原来的程序") from exc
 
 
+def relaunch_command() -> tuple[list[str], str]:
+    """重开本程序用的命令行和工作目录：打包版 = 那个 exe；源码运行 = 照这次的命令行（python -m zmxy.entry）。"""
+    if current_version() is not None:
+        target = exe_path()
+        return [str(target)], str(target.parent)
+    return [sys.executable, *sys.orig_argv[1:]], os.getcwd()
+
+
 def restart_after_exit() -> None:
-    """本程序退出（释放单实例锁）以后，启动新的程序。"""
-    target = exe_path()
+    """本程序退出（释放单实例锁）以后，再启动一个。"""
+    command, cwd = relaunch_command()
 
     def launch() -> None:
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen([str(target)], cwd=str(target.parent), creationflags=flags, close_fds=True)
+        subprocess.Popen(command, cwd=cwd, creationflags=flags, close_fds=True)
     atexit.register(launch)
 
 

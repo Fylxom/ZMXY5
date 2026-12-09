@@ -6,12 +6,15 @@
 （``ConsumeConfig[7]`` 每次 10）；与手打共用的神兽森林免费次数（``quota.of``）> 0。
 每次响应里的新 ``passNum`` 用于下一次请求，与客户端 SweepProxy 一致；两次扫荡间隔 1 秒。
 选项同其他副本：``levels`` + ``times``；模式在行上点按选择（扫荡 / 手打，默认扫荡）。
+被顶号打断：和手打一样，每次扫荡前在断点里记见证 ``{关卡}?left`` = 扫荡前的免费剩余次数，继续时由 ``dungeon.settle_rechecks``
+按重新登录读到的次数判断那一次算没算（少了 = 算了，不重扫；没少 = 重扫；读不到 = 不扫）。手打和扫荡的见证格式相同，换了模式也能接上。
 """
 
 from __future__ import annotations
 
 from .. import daycut, dungeon, api, protocol as p, quota, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome
+from ..taskdef import RECHECK
 from . import special
 from .rewards import with_idle_error
 
@@ -79,7 +82,9 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, "无法确认扫荡能量，未请求扫荡（避免消耗点券）")
 
     gains, parts, why, failed = dungeon.Gains(), [], "", False
-    prior = dungeon.resume_done(ctx)  # 暂停前已扫的次数：从设置的次数里扣掉
+    prior = dungeon.settle_rechecks(ctx, dungeon.resume_done(ctx))  # 暂停前已扫的次数：从设置的次数里扣掉；被顶号的那一次按服务器次数补算
+    if isinstance(prior, str):
+        return TaskResult(ID, BLOCKED, prior)
     ctx.progress.update(prior)
     try:
         for lv in levels:
@@ -135,12 +140,15 @@ def sweep_level(ctx: TaskContext, lv: dungeon.Level, times: int, energy: int, co
             if ctx.stopped:
                 return (done, energy), "已被用户停止", False
             return (done, energy), with_idle_error(ctx, "扫荡间隔等待时连接中断"), True
-        spent[q.key] += 1  # 先占用：请求结果未知时不能当作没用过
+        witness = f"{lv.mid}{RECHECK}"
+        ctx.progress[witness] = int(q.left - spent[q.key])  # 见证：这次扫荡前的免费剩余次数（上面已确认 > 0）；被顶号时留在断点里
         try:
-            response = ctx.request(R_SWEEP, {"mid": lv.mid, "type": 0, "passNum": pass_num})
+            with ctx.session.claim(q.key):  # 先占用：请求结果未知时不能当作没用过；服务器明确拒绝才退回
+                response = ctx.request(R_SWEEP, {"mid": lv.mid, "type": 0, "passNum": pass_num})
         except p.AllianceError as exc:
-            spent[q.key] -= 1  # 服务器明确拒绝：没有占用次数
+            ctx.progress.pop(witness, None)
             return (done, energy), f"服务器拒绝扫荡：{exc}", True
+        ctx.progress.pop(witness, None)
         gains.add(response, ctx.session.drain_pushes())
         left = state.num(state.find(response, "sweepEnergy", depth=6))
         energy = left if left is not None else energy - cost

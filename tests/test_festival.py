@@ -4,11 +4,11 @@ import unittest
 import threading
 from unittest import mock
 
-from zmxy import data, dungeon, login, protocol as p, quest, state
+from zmxy import data, dungeon, protocol as p, quest, state
 from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
 from zmxy.tasks import daily_quest
 from zmxy.tasks.events import festival
-from tests.support import Fake, run, ts
+from tests.support import Fake, new_session, run, ts
 
 
 NOW = ts(2026, 10, 13)
@@ -145,9 +145,7 @@ class FestivalTests(unittest.TestCase):
             return None
 
         conn = Fake(handler)
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, info
-        session._link = login.Link(conn, session.config, [{"index": 0}], {"time": NOW})
+        session = new_session(conn, info, now=NOW)
         session.bind(load_tasks()["daily_quest"])
         ctx = TaskContext(session, tasks=("daily_quest", "festival"))
         with mock.patch.object(festival, "battle_item_plan", return_value=([101009001], None)):
@@ -182,9 +180,7 @@ class FestivalTests(unittest.TestCase):
             return None
 
         conn = Fake(handler)
-        session = Session(p.ClientConfig(uid=1, username="u"))
-        session._conn, session.info = conn, info
-        session._link = login.Link(conn, session.config, [{"index": 0}], {"time": NOW})
+        session = new_session(conn, info, now=NOW)
         session.bind(load_tasks()["daily_quest"])
         ctx = TaskContext(session, tasks=("daily_quest", "festival"))
         with mock.patch.object(festival, "battle_item_plan", return_value=([101009001], None)):
@@ -357,8 +353,8 @@ class FestivalTests(unittest.TestCase):
 class FestivalRewardClaimTests(unittest.TestCase):
     """独立于测试表快照，验证周页开放边界和会员档位领奖契约。"""
 
-    def test_body_only_composes_and_stage_claims_after_online(self):
-        """本体按正常顺序只做炼丹炉、不领取；在线阶段先等在线，再领全部 READY（含在线目标）。"""
+    def test_body_only_composes_and_stage_claims_before_online(self):
+        """本体按正常顺序只做炼丹炉、不领取；在线阶段先领已完成的，最后等在线再领在线目标。"""
         ids = (9554001, 9554002, 9554003, 9554004, 9554005, 9554006)
         kinds = (27, 32, 33, 40, 34, 28)
         names = ("在线任务", "关卡道具", "最高连击", "击败怪物", "使用法宝", "炼丹炉")
@@ -400,7 +396,6 @@ class FestivalRewardClaimTests(unittest.TestCase):
 
         def online(_ctx, *_args):
             events.append("online")
-            self.assertFalse(any(e.startswith("claim") for e in events))
             return True, None
 
         def table_row(table, ident):
@@ -418,9 +413,8 @@ class FestivalRewardClaimTests(unittest.TestCase):
             self.assertEqual(conn.bodies(quest.R_COMMIT), [])
             staged = run("festival", conn, info(), now=NOW, tasks=("festival", "dungeon_hidden"), stage=True)
 
-        self.assertEqual(events[1], "online")
-        self.assertEqual(events[2], f"claim:{ids[0]}")
-        self.assertEqual(sorted(events[2:]), sorted(f"claim:{ident}" for ident in ids))
+        self.assertEqual(sorted(events[1:6]), sorted(f"claim:{ident}" for ident in ids[1:]))  # 先领已完成的（含本体炼好的炼丹炉）
+        self.assertEqual(events[6:], ["online", f"claim:{ids[0]}"])  # 最后才等在线
         self.assertEqual(staged.status, "submitted", staged.detail)
         self.assertEqual(staged.todo, "")
 
@@ -499,6 +493,81 @@ class FestivalRewardClaimTests(unittest.TestCase):
             [body["id"] for body in conn.bodies(festival.R_LEVEL_CLAIM)],
             [1001, 2001, 1002, 2002],
         )
+
+
+class FestivalMaxLevelTests(unittest.TestCase):
+    """盛典满级（levelMax）：不借副本、不用道具、不炼丹、不等在线，只领还没领的等级奖励。"""
+
+    helper = {"activityId": 2057, "oneHolidayMoney": 100, "levelMax": 70}
+    rows = {1: {"id": 1, "nextTaskId": -1, "taskType": 27, "targetId": "0", "targetNum": "900", "name": "在线"},
+            2: {"id": 2, "nextTaskId": -1, "taskType": 28, "targetId": "0", "targetNum": "1", "name": "炼丹炉"},
+            3: {"id": 3, "nextTaskId": -1, "taskType": 33, "targetId": "0", "targetNum": "15", "name": "连击"}}
+
+    def info(self, money, history=None):
+        return {"quest": [{"id": i, "status": quest.DOING if i != 3 else quest.FRESH, "progress": {"0": 0}} for i in self.rows],
+                "holidayWelfare": {"holidayMoney": money, "open": {"1": 1}, "rewardHistory": dict(history or {})},
+                "bag": {}}
+
+    def row(self, table, ident):
+        if table == "HolidayWelfareHelper":
+            return self.helper
+        if table == "HolidayWelfareTask":
+            return self.rows.get(int(ident))
+        if table == "HolidayWelfare":
+            return {"id": int(ident), "levelType": int(ident) // 1000, "subType": 1}
+        return None
+
+    def test_level_and_maxed(self):
+        with mock.patch.object(festival.state, "row", side_effect=self.row):
+            self.assertEqual(festival._level(self.info(6899), self.helper), (69, 70))
+            self.assertFalse(festival.maxed(self.info(6899)))
+            self.assertTrue(festival.maxed(self.info(6900)))
+            self.assertTrue(festival.maxed(self.info(99999)))
+            self.assertFalse(festival.maxed({}))  # 读不到按没满，照常做
+
+    def test_maxed_skips_daily_goals_but_claims_level_rewards(self):
+        history = {str(1000 + lv): 1 for lv in range(1, 70)}  # 只剩 70 级没领
+        state_box = {"info": self.info(7000, history)}
+
+        def handler(route, body):
+            if route == festival.R_LEVEL_CLAIM:
+                history[str(body["id"])] = 1
+                state_box["info"] = self.info(7000, history)
+            return None
+
+        def refresh(session):
+            session.info = state_box["info"]
+            return session.info
+
+        wait = mock.Mock(return_value=(True, None))
+        compose = mock.Mock(return_value=(True, None))
+        conn = Fake(handler)
+        with mock.patch.object(festival.state, "row", side_effect=self.row),              mock.patch.object(festival, "_open_task_pages", return_value=[(1, [1, 2, 3])]),              mock.patch.object(festival, "_wait_online", wait), mock.patch.object(festival, "_compose_once", compose),              mock.patch.object(Session, "refresh", refresh):
+            ctx_info = state_box["info"]
+            self.assertIsNone(festival.dungeon_runner(TaskContext(new_session(conn, ctx_info, now=NOW), tasks=("festival", "dungeon_main"))))
+            body = run("festival", conn, ctx_info, now=NOW, tasks=("festival",))
+            staged = run("festival", conn, state_box["info"], now=NOW, tasks=("festival",), stage=True)
+        wait.assert_not_called()
+        compose.assert_not_called()
+        self.assertNotIn("finishSingleCopy", conn.routes())
+        self.assertEqual(body.status, "skipped", body.detail)
+        self.assertIn("满 70 级", body.detail)
+        self.assertEqual([b["id"] for b in conn.bodies(festival.R_LEVEL_CLAIM)], [1070])
+        self.assertEqual((staged.status, staged.todo), ("submitted", ""), staged.detail)
+        self.assertIn("满 70 级", staged.detail)
+        self.assertEqual(body.profile, {festival.END: False})  # 本体时 70 级奖励还没领
+        self.assertEqual(staged.profile, {festival.END: True})  # 领完 = 这个存档的盛典结束，活动页放进“已结束”
+
+    def test_festival_end_flag(self):
+        done = {str(1000 + lv): 1 for lv in range(1, 71)}
+        with mock.patch.object(festival.state, "row", side_effect=self.row),              mock.patch.object(festival, "_open_task_pages", return_value=[(1, [1, 2, 3])]),              mock.patch.object(Session, "refresh", lambda session: session.info):
+            self.assertTrue(festival.festival_end(self.info(7000, done)))
+            self.assertFalse(festival.festival_end(self.info(7000, {})))  # 满级但还有奖励没领
+            self.assertFalse(festival.festival_end(self.info(100, done)))  # 没满级
+            self.assertIsNone(festival.festival_end({}))  # 读不到不改标记
+            body = run("festival", Fake(), self.info(7000, done), now=NOW, tasks=("festival",))
+        self.assertEqual((body.status, body.profile), ("skipped", {festival.END: True}), body.detail)
+        self.assertIn("已结束", body.detail)
 
 
 class FestivalOnlineClaimTests(unittest.TestCase):
@@ -667,3 +736,39 @@ class FestivalOnlineClaimTests(unittest.TestCase):
         self.assertEqual(conn.bodies("commitQuest"), [])
         self.assertEqual(result.todo, "")
 
+
+
+class FestivalClaimReadTests(unittest.TestCase):
+    """领盛典任务：回复带了新状态就按本地接着领，领完统一读一次（等级奖励要最新的盛典经验）；回复没带才每项都读。"""
+
+    def _claim(self, with_quest):
+        ids = [1, 2, 3]
+        info = {"quest": {str(i): {"id": i, "status": quest.READY} for i in ids}}
+
+        def handler(route, body):
+            if route == quest.R_COMMIT:
+                return {"quest": {"id": body["qId"], "status": quest.DONE}} if with_quest else {}
+        conn = Fake(handler)
+        s = new_session(conn, info, now=ts(2026, 10, 1))
+        s.bind(load_tasks()[festival.ID])
+        reads = []
+
+        def refresh(session):
+            reads.append(1)
+            for ident in conn.bodies("commitQuest"):
+                session.info["quest"][str(ident["qId"])]["status"] = quest.DONE
+            return session.info
+        rows = {i: {"id": i, "nextId": 0} for i in ids}
+        with mock.patch.object(Session, "refresh", refresh), \
+                mock.patch.object(festival, "_current_tasks", lambda page, st: [(i, rows[i]) for i in page if i in st]), \
+                mock.patch.object(festival, "_open_task_ids", return_value=[]):
+            job = festival._Run(TaskContext(s, {}), {}, [(1, ids)], s.info, quest.status(s.info), festival._quest_records(s.info))
+            job.claim_ready()
+        self.assertEqual(job.claimed, ids)
+        return len(reads)
+
+    def test_reply_with_status_reads_once_at_the_end(self):
+        self.assertEqual(self._claim(True), 1)
+
+    def test_reply_without_status_reads_after_each_claim(self):
+        self.assertEqual(self._claim(False), 3)

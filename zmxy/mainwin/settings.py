@@ -32,7 +32,7 @@ class SettingsDialog(Dialog):
         self.probing: set[str] = set()
         self.body.addWidget(self._hero())
         self.body.addSpacing(16)
-        self.body.addWidget(self._section("更新", [self._auto_row(), self._preview_row(), self._mirror_row()]))
+        self.body.addWidget(self._section("更新", [self._auto_row(), self._preview_row(), self._table_restart_row(), self._mirror_row()]))
         self.body.addSpacing(16)
         repo = LinkRow("GitHub 发布仓库", appupdate.page_url().removeprefix("https://"),
                        lambda: QDesktopServices.openUrl(QUrl(appupdate.page_url())))
@@ -40,6 +40,10 @@ class SettingsDialog(Dialog):
         folder = LinkRow("数据文件夹", "打开", self._open_folder)
         tip(folder, f"账号设置、日志、定时记录都在这里，备份时整个复制即可\n{settings_path().parent}")
         self.body.addWidget(self._section("关于", [repo, folder], pad=4))
+        self.body.addSpacing(16)
+        phone = LinkRow("导出手机技能", "", lambda: app.open_phone_export(self))
+        tip(phone, "导出在手机上做日常用的技能包")
+        self.body.addWidget(self._section("手机", [phone], pad=4))
         self.buttons("关闭", self.accept, cancel=None)
         self.on_return = self.accept
         if app._update_cancel is not None:  # 打开设置时正在下载（启动时自动检查后点了“立即更新”）
@@ -112,6 +116,21 @@ class SettingsDialog(Dialog):
         self.preview = Switch(self.app._update_cfg().get("preview") is True, self._toggle_preview)
         lay.addWidget(self.preview)
         return row
+
+    def _table_restart_row(self) -> QWidget:
+        row = QWidget()
+        lay = hbox(row, spacing=6, margins=(10, 10, 10, 10))
+        lay.addWidget(label("游戏更新后自动重启"))
+        lay.addWidget(hint("游戏每周更新后，程序要重开才会换上新的数据表（养成周留次数、活动开放时间都靠它）。\n"
+                           "打开：没有任务在执行、也没有打开的窗口时自动重开一次。\n关着：弹窗提醒自己重开。"))
+        lay.addStretch(1)
+        self.table_restart = Switch(self.app._update_cfg().get("table_restart", True) is not False, self._toggle_table_restart)
+        lay.addWidget(self.table_restart)
+        return row
+
+    def _toggle_table_restart(self) -> None:
+        self.app._update_cfg()["table_restart"] = self.table_restart.get()
+        self.app.store.save()
 
     def _toggle_preview(self) -> None:
         self.app._update_cfg()["preview"] = self.preview.get()
@@ -341,6 +360,8 @@ class SettingsMixin:
 
     def _on_update_progress(self, data: tuple[int, int]) -> None:
         done, total = data
+        if hasattr(self, "_ctl_update_progress"):  # 命令行 update install 在等
+            self._ctl_update_progress(done, total)
         parts = [f"正在下载 {done / 1048576:.1f}" + (f" / {total / 1048576:.1f} MB" if total else " MB")]
         spent = time.monotonic() - self._update_started
         slow = False
@@ -374,6 +395,9 @@ class SettingsMixin:
         if dlg is not None:
             dlg.show_downloading(False)
         if isinstance(result, str):
+            if hasattr(self, "_ctl_update_ready") and self._ctl_update_ready(release, "已取消下载" if cancelled else result):
+                self._update_status("已取消下载" if cancelled else result)
+                return
             if cancelled:
                 self._update_status("已取消下载；可以换一条下载线路再点“检查更新”")
                 return
@@ -384,9 +408,13 @@ class SettingsMixin:
             appupdate.install(result)
         except appupdate.UpdateError as exc:
             self._update_status(str(exc))
+            if hasattr(self, "_ctl_update_ready") and self._ctl_update_ready(release, str(exc)):
+                return
             notice(getattr(self, "settings_dlg", None) or self, "更新失败", str(exc))
             return
         self._update_status(f"{release.tag} 已下载好，重启程序后生效")
+        if hasattr(self, "_ctl_update_ready") and self._ctl_update_ready(release, None):
+            return
         if self.jobs or self.timer_queue or self.timed_names:  # 下载期间开始了执行：不打断，下次启动就是新版
             notice(getattr(self, "settings_dlg", None) or self, "更新好了", f"新版本 {release.tag} 已经放好，任务正在执行，下次打开程序就是新版本。")
             return

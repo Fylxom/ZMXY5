@@ -1,4 +1,7 @@
-"""VIP 礼包：按 VIP 配置和已领取记录领取当前档位的礼包。"""
+"""VIP 礼包：按 VIP 配置和已领取记录领取当前档位的礼包。
+
+被顶号打断（recheck）：继续时按重新登录读到的已领取记录选礼包，领过的不会再选；
+即使重发同一个礼包，服务器回“已领取”也只记跳过，礼包不花东西。"""
 
 from __future__ import annotations
 
@@ -108,7 +111,7 @@ def choose_gift_id(info: Mapping[str, Any], configured: Any = None) -> tuple[int
     return (daily_gift if daily_gift > 0 and str(daily_gift) not in claimed else 0), None
 
 
-@task(ID, "VIP 礼包", writes={ROUTE_VIP_GIFT}, account_wide=True)
+@task(ID, "VIP 礼包", keys={"vip_gift_id"}, writes={ROUTE_VIP_GIFT}, account_wide=True, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已停止，未领取 VIP 礼包")

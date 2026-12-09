@@ -198,6 +198,8 @@ class BoatMixin:
         self.refresh_boat()
         if not isinstance(value, dict):
             self.boat_status.setText(f"读取失败：{value}")
+        if hasattr(self, "_ctl_boat_read"):  # 命令行 boat 在等
+            self._ctl_boat_read(acc, slot, value)
 
     def _store_profile(self, cfg: dict[str, Any], updates: dict[str, Any]) -> None:
         """先把存着的本周依据并进新读到的，再换掉显示用的快照。"""

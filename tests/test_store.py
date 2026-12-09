@@ -6,11 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+from tests.support import fake_dpapi
 from zmxy import globalcfg, store, timeplan
-
-
-def fake_dpapi(data: bytes, protect: bool) -> bytes:
-    return b"X" + data if protect else data[1:]
 
 
 class StoreTests(unittest.TestCase):
@@ -147,6 +144,19 @@ class StoreTests(unittest.TestCase):
         s.save_cfg(a, 1)["tasks"].append("cloud_ladder")  # 不锁定：之后手动打开照样保存、执行
         self.assertEqual(s.to_account(a, None, 1).tasks, ("pet_elf", "cloud_ladder"))
 
+    def test_switch_on_reopened_only_reopens_what_ending_closed(self):
+        s = store.Store(self.path)
+        a = {"username": "u", "name": "n"}
+        s.accounts.append(a)
+        s.save_cfg(a, 1).update(tasks=["cloud_ladder", "pet_elf"])
+        s.save_cfg(a, 2).update(tasks=["pet_elf"])  # 用户自己关的云梯
+        self.assertFalse(s.reopen_on())  # 默认关
+        s.switch_off(["cloud_ladder"])
+        self.assertEqual(s.switch_on_reopened(["cloud_ladder", "mid_autumn_bobing"]), ["cloud_ladder"])
+        self.assertEqual([s.save_view(a, 1)["tasks"], s.save_view(a, 2)["tasks"]], [["pet_elf", "cloud_ladder"], ["pet_elf"]])
+        self.assertNotIn(s.ENDED_OFF, s.save_view(a, 1))
+        self.assertEqual(s.switch_on_reopened(["cloud_ladder"]), [])  # 只打开一次
+
     def test_game_tls_matches_old_client(self):
         c = store.Store(self.path).to_account({"username": "u"}).config
         self.assertFalse(c.tls_verify)
@@ -173,36 +183,45 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(self.path.with_suffix(".tmp").exists())
         self.assertEqual(store.Store(self.path).accounts, [{"username": "u"}])
 
-    def test_load_removes_old_pvp_times_across_accounts_and_saves(self):
-        expected = {"accounts": [
-            {"username": "u", "password": "dpapi:unchanged", "saves": {
-                "1": {"tasks": ["pvp_match", "pet_brawl"], "options": {
-                    "pvp_match": {"other": 1}, "pet_brawl": {}, "ancient": {"times": 3}},
-                    "timers": {"pvp_match": {"on": True, "at": "20:30"}}},
-                "8": {"options": {"pvp_match": {}, "pet_brawl": {"other": 2}}}}},
-            {"username": "v", "saves": {"2": {"options": {"pet_brawl": {}}}}},
-            {"username": "empty"}], "theme": "dark"}
-        old = json.loads(json.dumps(expected))
-        for acc in old["accounts"]:
-            for cfg in acc.get("saves", {}).values():
-                for tid in ("pvp_match", "pet_brawl"):
-                    if tid in cfg["options"]:
-                        cfg["options"][tid]["times"] = "old count"
+    def test_load_and_save_keep_data_as_is(self):
+        """读写原样：不在读写时顺手清理旧设置（调试阶段不留迁移代码）。"""
+        data = {"accounts": [{"username": "u", "saves": {"1": {"options": {"pvp_match": {"times": 3}, "pet_brawl": {"times": 1}}}}}],
+                "theme": "dark"}
         self.path.parent.mkdir(parents=True)
-        self.path.write_text(json.dumps(old), encoding="utf-8")
+        self.path.write_text(json.dumps(data), encoding="utf-8")
         s = store.Store(self.path)
-        self.assertEqual(s.data, expected)
+        self.assertEqual(s.data, data)
         s.save()
-        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), expected)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), data)
 
-    def test_save_never_persists_pvp_times(self):
-        s = store.Store(self.path)
-        s.accounts.append({"username": "u", "saves": {"1": {"options": {
-            "pvp_match": {"times": 0}, "pet_brawl": {"times": 1}, "ancient": {"times": 2}}}}})
-        s.save()
-        expected = {"pvp_match": {}, "pet_brawl": {}, "ancient": {"times": 2}}
-        self.assertEqual(s.accounts[0]["saves"]["1"]["options"], expected)
-        self.assertEqual(store.Store(self.path).accounts[0]["saves"]["1"]["options"], expected)
+    def test_locked_settings_file_is_not_read_as_empty(self):
+        """设置文件被别的程序占着读不了：多读几次，还不行就报错，不能拿空设置接着用（下次保存会盖掉全部账号）；没有文件 = 第一次用。"""
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps({"accounts": [{"username": "u"}]}), encoding="utf-8")
+        real = Path.read_bytes
+        tries = []
+
+        def locked(path):
+            if path == self.path:
+                tries.append(1)
+                raise PermissionError(32, "另一个程序正在使用此文件")
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", locked), mock.patch.object(store.time, "sleep"):
+            with self.assertRaises(store.StoreUnreadable):
+                store.Store(self.path)
+        self.assertEqual(len(tries), store.Store.READ_TRIES)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"accounts": [{"username": "u"}]})
+        flaky = iter([PermissionError(32, "占用"), None])
+
+        def once(path):
+            if path == self.path and (err := next(flaky, None)):
+                raise err
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", once), mock.patch.object(store.time, "sleep"):
+            self.assertEqual(store.Store(self.path).accounts, [{"username": "u"}])  # 短暂占用：再读一次就好
+        self.assertEqual(store.Store(self.path.with_name("none.json")).accounts, [])
 
 
 @unittest.skipUnless(sys.platform == "win32", "仅 Windows 有 DPAPI")
@@ -379,6 +398,10 @@ class TimerTests(unittest.TestCase):
             late = cfg("both")
             self.assertTrue(timeplan.due(W, late, sat(16, 0)))  # 中午关机没做：晚上做
             self.assertFalse(timeplan.due(W, late, sat(17, 0)))
+            lost = cfg("both")  # 2026-12-05：中午场排上队，一直没联网放弃了 → 晚上场照做
+            self.assertTrue(timeplan.due(W, lost, sat(12, 3)))
+            timeplan.gave_up(W, lost, sat(12, 3))
+            self.assertTrue(timeplan.due(W, lost, sat(15, 5)))
         self.assertEqual(timeplan.sessions("pvp_match", 0), (timeplan.windows("pvp_match", 0), False))  # 别的任务不劈
 
     def test_world_boss_needs_weekdays(self):
@@ -414,7 +437,8 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(timeplan.schedule_retry("pvp_match", cfg, key, datetime(2026, 10, 8, 19, 12)), "19:27")
         self.assertEqual(timeplan.schedule_retry("pvp_match", cfg, key, datetime(2026, 10, 8, 19, 28)), "19:58")
         self.assertIsNone(timeplan.schedule_retry("pvp_match", cfg, key, datetime(2026, 10, 8, 20, 0)))  # 三次用完
-        self.assertNotIn(key, cfg["retry"])
+        self.assertIsNone(cfg["retry"][key]["at"])  # 用完留着记录（不会到点）
+        self.assertIsNone(timeplan.schedule_retry("pvp_match", cfg, key, datetime(2026, 10, 8, 20, 1)))  # 同一时段再失败也不再约
         self.assertIsNone(timeplan.schedule_retry("pvp_match", cfg, key, datetime(2026, 10, 8, 20, 56)))  # 时段里来不及了
         self.assertEqual(globalcfg.split_key(globalcfg.retry_key("u#x", None)), ("u#x", None))  # 账号级没有存档
 
@@ -436,6 +460,209 @@ class RealDpapiTests(unittest.TestCase):
         store.Store.reset_save(acc, 1)
         store.Store.reset_save(acc, 5)  # 没有的存档：不创建
         self.assertEqual(acc["saves"], {"1": {}, "2": {"tasks": ["b"]}})  # 读取到的角色信息（羽毛、时光之舟等）也清掉
+
+
+def mentions(node, name):
+    """整个设置里提到这个登录名的地方（字典的键、字符串里），一处一行，找不到 = []。"""
+    found = []
+
+    def walk(x, where):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if isinstance(k, str) and name in k:
+                    found.append(f"{where}/键 {k}")
+                walk(v, f"{where}/{k}")
+        elif isinstance(x, list):
+            for i, v in enumerate(x):
+                walk(v, f"{where}[{i}]")
+        elif isinstance(x, str) and name in x:
+            found.append(f"{where} = {x}")
+    walk(node, "")
+    return found
+
+
+def every_table(s):
+    """LOGIN_TABLES 里每张表都放上 olduser 的记录（还有别的账号 bob 的，改名 / 删号不能动它们）。"""
+    s.accounts[:] = [
+        {"username": "olduser", "name": "甲", "cookie": "x", "saves": {"1": {
+            "options": {"teacher_trial_master": {"student": "bob|2"}}}}},
+        {"username": "bob", "name": "乙", "saves": {"1": {
+            "options": {"teacher_trial_master": {"student": "olduser|3"}}}}}]
+    s.data.update({
+        "wide": {"olduser": {"teacher_teach": {"on": True, "options": {"teacher_teach": {"student": "bob|1"}}}},
+                 "bob": {"teacher_teach": {"on": True, "options": {"teacher_teach": {"student": "olduser|5"}}}}},
+        "account_profiles": {"olduser": {"a": 1}, "bob": {"b": 1}},
+        "global": {
+            "daily_run": {"on": True, "accounts": {"olduser": {"slots": [1]}, "bob": {"slots": [2]}},
+                          "retry": {"olduser#1": {"n": 1}, "olduser#": {"n": 1}, "bob#2": {"n": 1}}},
+            "pvp_match": {"done": {"day": "d", "full": ["olduser#3", "bob#1"]}},
+            "rows": [["olduser", 4], ["bob", 2]]},
+        "timer_pending": [{"user": "olduser", "slot": 1, "tid": "x"}, {"user": "bob", "slot": 2, "tid": "y"}],
+        "dog_pool": {"members": [{"user": "olduser", "slot": 2, "hub": True}, {"user": "bob", "slot": 1, "hub": False}]},
+        "ui": {"account": "olduser", "slots": {"olduser": 3, "bob": 1}},
+        "phone_export": {"accounts": ["olduser", "bob"]},
+    })
+    return s
+
+
+class LoginTablesTests(unittest.TestCase):
+    """按登录名记的表只列一处（store.LOGIN_TABLES）：改名、删账号都按它走，整个设置里不留旧名字。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = every_table(store.Store(Path(self.tmp.name) / "settings.json"))
+        patcher = mock.patch.object(store, "dpapi", fake_dpapi)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_fixture_covers_every_table(self):
+        """新加的表也要放进上面的数据里，下面两条才测得到。"""
+        for what, path, _where, _form in store.LOGIN_TABLES:
+            self.assertTrue(list(store._spots(self.store.data, path)), what)
+
+    def test_rename_leaves_no_old_name_anywhere(self):
+        self.store.rename_login("olduser", "newuser")
+        self.assertEqual(mentions(self.store.data, "olduser"), [])
+        self.assertEqual(len(mentions(self.store.data, "newuser")), 15)  # 原来 olduser 的每一处都换成了 newuser，一处不少
+        self.assertEqual(self.store.data["ui"]["slots"], {"newuser": 3, "bob": 1})
+        self.assertEqual(self.store.data["global"]["daily_run"]["retry"], {"newuser#1": {"n": 1}, "newuser#": {"n": 1}, "bob#2": {"n": 1}})
+        self.assertEqual(self.store.data["wide"]["bob"]["teacher_teach"]["options"]["teacher_teach"]["student"], "newuser|5")
+
+    def test_delete_leaves_no_trace_and_keeps_others(self):
+        bob_before = mentions(self.store.data, "bob")
+        self.store.delete_account(self.store.accounts[0])
+        self.assertEqual(mentions(self.store.data, "olduser"), [])
+        self.assertEqual(len(mentions(self.store.data, "bob")), len(bob_before) - 2)  # 只少了删掉的号自己选 bob 当徒弟的 2 处，bob 自己的一条没少
+        self.assertEqual(self.store.data["dog_pool"]["members"], [{"user": "bob", "slot": 1, "hub": False}])
+        self.assertNotIn("account", self.store.data["ui"])
+        self.assertEqual(self.store.accounts[0]["saves"]["1"]["options"]["teacher_trial_master"], {})  # 选它当徒弟的清掉
+
+    def test_readding_same_login_starts_clean(self):
+        self.store.delete_account(self.store.accounts[0])
+        acc = self.store.new_account(["fulushou"])
+        self.assertIsNone(self.store.write_account(acc, {"username": "olduser"}))
+        self.assertNotIn("olduser", self.store.data["wide"])
+        self.assertNotIn("olduser", self.store.data["global"]["daily_run"]["accounts"])
+
+    def test_delete_keeps_records_while_another_entry_has_same_login(self):
+        twin = {"username": "olduser", "name": "甲2"}
+        self.store.accounts.append(twin)
+        self.store.delete_account(twin)
+        self.assertIn("olduser", self.store.data["wide"])
+        self.assertEqual(len(self.store.accounts), 2)
+        self.assertIsNot(self.store.accounts[0], twin)
+
+    def test_ui_slots_dict_changed_in_place(self):
+        """界面的 acc_slots 就是 ui.slots 这个字典本身：改名、删号后它跟着变。"""
+        slots = self.store.data["ui"]["slots"]
+        self.store.rename_login("olduser", "newuser")
+        self.assertIs(self.store.data["ui"]["slots"], slots)
+        self.assertEqual(slots, {"newuser": 3, "bob": 1})
+
+    def test_write_account_checks_everything_first(self):
+        acc = self.store.new_account(["fulushou"])
+        self.assertEqual(acc, {"saves": {"1": {"tasks": ["fulushou"]}}})
+        before = json.dumps(self.store.data, sort_keys=True)
+        for sets, word in (({"username": " "}, "请填写"), ({"username": "bob"}, "已经添加过"), ({"username": "c", "name": "乙"}, "重复"),
+                           ({"username": "c", "second_password": "1234567"}, "最多 6 位")):
+            self.assertIn(word, self.store.write_account(acc, sets))
+        self.assertEqual(json.dumps(self.store.data, sort_keys=True), before)  # 错了什么都不改、不加进列表
+        self.assertIsNone(self.store.write_account(acc, {"username": " c ", "password": "pw"}))
+        self.assertIs(self.store.accounts[-1], acc)
+        self.assertEqual((acc["username"], acc["name"], self.store.get_secret(acc, "password")), ("c", "c", "pw"))
+        self.assertIsNone(self.store.write_account(self.store.accounts[0], {"username": "newuser"}))  # 编辑：改登录名 = rename_login
+        self.assertEqual(mentions(self.store.data, "olduser"), [])
+        self.assertNotIn("cookie", self.store.accounts[0])
+
+    def test_login_key_forms_round_trip(self):
+        for form in ("#", "|", "pair", "dict"):
+            self.assertEqual(store.split_login(store.login_key("a#b", 3, form), form), ("a#b", 3))
+        self.assertEqual(store.login_key("u", None), "u#")
+        self.assertEqual(store.split_login("u#"), ("u", None))
+        self.assertEqual(store.split_login("no-sep"), ("", None))
+        self.assertEqual(store.split_login(["u", 9], "pair"), ("u", None))
+        self.assertEqual(globalcfg.split_key(globalcfg.retry_key("u", 2)), ("u", 2))
+
+
+class ValidateTests(unittest.TestCase):
+    """选项规则（taskdef.Choices.validate / TaskSpec.validate）：选择框和命令行共用，这里不开界面。"""
+
+    def setUp(self):
+        from zmxy import core
+        self.core = core
+        self.ch = core.Choices(lambda: [(1, "一"), (2, "二"), (3, "三")], "关", times=True, times_max=9, limit=2,
+                               toggles=(("fast", "快速"),),
+                               picks=(core.Pick("pct", "目标", lambda _c: [], number=(1, 50)),
+                                      core.Pick("n", "层数", lambda _c: [], number=(0, 5), integer=True),
+                                      core.Pick("who", "谁", lambda c: [(v, str(v)) for v in c.get("profile", {}).get("who", [])])),
+                               pick_total=0)
+
+    def test_messages_match_dialog(self):
+        v = self.ch.validate
+        self.assertIsNone(v({"levels": [1, 2], "times": 9, "pct": 2.5, "n": 3, "fast": True}, {}))
+        self.assertEqual(v({"times": 10}, {}), "每关次数请填 0–9 的整数（0 或留空不执行）")
+        self.assertEqual(v({"times": "abc"}, {}), "每关次数请填 0–9 的整数（0 或留空不执行）")
+        self.assertEqual(v({"pct": 60}, {}), "目标请填 1–50 的数字，或留空")
+        self.assertEqual(v({"n": 2.5}, {}), "层数请填 0–5 的整数，或留空")
+        self.assertEqual(v({"n": "x"}, {}), "层数请填 0–5 的整数，或留空")
+        self.assertIn("没有这个关", v({"levels": [7]}, {}))
+        self.assertEqual(v({"levels": [1, 2, 3]}, {}), "最多选 2 个")
+        self.assertIn("true / false", v({"fast": "yes"}, {}))
+        self.assertIsNone(v({"who": 5}, {}))  # 列表还没读到：说不清，不拦
+        self.assertIsNone(v({"who": 5}, {"profile": {"who": [5]}}))
+        self.assertIn("谁没有这一项：6", v({"who": 6}, {"profile": {"who": [5]}}))
+        self.assertIsNone(v({"pct": None, "n": "", "times": ""}, {}))  # 留空
+
+    def test_only_checks_written_keys(self):
+        self.assertIsNone(self.ch.validate({"times": 99, "levels": [1]}, {}, only={"levels"}))
+        self.assertIsNotNone(self.ch.validate({"times": 99, "levels": [1]}, {}, only={"times"}))
+
+    def test_pick_total_and_spec_rules(self):
+        core = self.core
+        boats = core.Choices(None, picks=tuple(core.Pick(k, k, lambda _c: [(i, str(i)) for i in range(6)], default=d, blank=False)
+                                               for k, d in (("a", 3), ("b", 1), ("c", 1))), pick_total=5)
+        self.assertIsNone(boats.validate({"a": 2}, {}))  # 没写的按默认值算：2+1+1
+        self.assertEqual(boats.validate({"a": 4}, {}), "三条船合计最多 5 次")
+        spec = core.TaskSpec("t", "测试", lambda ctx: None, modes=(("13", "13"), ("15", "15")), times_max=4)
+        self.assertIn("只能是 13 / 15", spec.validate({"mode": "20"}))
+        self.assertEqual(spec.validate({"times": 5}), "次数请填 0–4 的整数（0 或留空不执行）")
+        self.assertIsNone(spec.validate({"mode": "15", "times": 4}))
+
+
+class GlobalApplyTests(unittest.TestCase):
+    """定时页一行的设置（globalcfg.apply）：定时页和命令行 timer set 共用。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = store.Store(Path(self.tmp.name) / "settings.json")
+        self.now = datetime(2026, 11, 24, 10, 0)
+
+    def test_checks_all_then_writes_with_side_effects(self):
+        cfg = globalcfg.section(self.store, globalcfg.WEEKLY)
+        cfg.update(retry={"u#1": {}}, check={"day": "x"}, done="2026-11-24", skip="2026-11-24")  # 今天是跳过的，不是真做过
+        before = dict(cfg)
+        for changes, word in (({"on": True, "at": "25:00"}, "at 要写成"), ({"on": True, "x": 1}, "没有 x"), ({"session": "noon"}, "session"),
+                              ({"weekdays": [7]}, "weekdays"), ({"on": "yes"}, "true / false")):
+            with self.assertRaises(ValueError) as err:
+                globalcfg.apply(self.store, globalcfg.WEEKLY, changes, self.now)
+            self.assertIn(word, str(err.exception))
+        self.assertEqual(cfg, before)
+        got = globalcfg.apply(self.store, globalcfg.WEEKLY, {"on": True, "weekdays": [3, 1, 3], "at": "7:05"}, self.now)
+        self.assertEqual(got, {"on": True, "weekdays": [1, 3], "at": "07:05"})
+        self.assertNotIn("retry", cfg)
+        self.assertNotIn("check", cfg)
+        self.assertEqual(cfg["at"], "07:05")
+        self.assertNotIn("done", cfg)  # 改了时间：今天只是跳过的清掉，新时间今天没到就今天做（retime）
+
+    def test_same_time_is_not_retimed(self):
+        cfg = globalcfg.section(self.store, globalcfg.DAILY)
+        cfg.update(at="06:00", check={"day": "x"})
+        globalcfg.apply(self.store, globalcfg.DAILY, {"at": "06:00"}, self.now)
+        self.assertIn("check", cfg)
+        with self.assertRaises(ValueError):
+            globalcfg.apply(self.store, "pvp_match", {"at": "06:00"}, self.now)
 
 
 if __name__ == "__main__":
