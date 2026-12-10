@@ -408,6 +408,19 @@ class BackgroundTests(unittest.TestCase):
             self.win._run_timed(acc, None, "world_boss")
         self.assertEqual(launch.call_args.args[0][0].options["world_boss"]["times"], 2)
 
+    def test_run_now_is_logged_as_run_now_not_due(self):
+        """“立即执行”（不看开关）开始时日志写“立即执行”；真到点的照旧写“到点”（2026-12-10：关开关时点到旁边的立即执行，以为是关开关触发的）。"""
+        acc = self.store.accounts[0]
+        self.win._wide_cfg(acc, "world_boss").setdefault("options", {})["world_boss"] = {"levels": [1], "times": 2}
+        with mock.patch.object(self.win, "_item_due", return_value=[(acc, None, "world_boss")]), \
+                mock.patch.object(self.win, "_tick_timers"):
+            self.win._queue_now("world_boss")
+        with mock.patch.object(self.win, "_launch"), mock.patch.object(timerlog, "write") as write:
+            self.win._run_timed(acc, None, "world_boss")
+            self.win._run_timed(acc, None, "world_boss")  # 下一次是到点排的
+        self.assertIn("立即执行，开始执行", write.call_args_list[0].args[3])
+        self.assertIn("到点，开始执行", write.call_args_list[1].args[3])
+
     def test_timer_page_opens_after_background_registered(self):
         """后台定时已登记（真实程序启动后的常态）再点“定时”：页面要真的切过去（11-09 用户截图：标题变了、下面还是日常页）。"""
         self.win.current = 0

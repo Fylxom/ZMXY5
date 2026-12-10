@@ -387,6 +387,22 @@ class TimersMixin:
         self._tick_timers()
 
     # ---- 执行
+    def _queue_now(self, item: str) -> None:
+        """“立即执行”（定时页按钮、命令行 timer run）：不管开关和时间，现在就排进队列。
+        记下是手动的，开始时日志写“立即执行”而不是“到点”（2026-12-10：关开关时点到旁边的立即执行，日志写“到点”，以为是关开关触发的）。"""
+        due = self._item_due(item)
+        self._manual_timers = getattr(self, "_manual_timers", set()) | {(acc.get("username", ""), tid) for acc, _slot, tid in due}
+        self.timer_queue += due
+        self._tick_timers()
+
+    def _start_word(self, user: str, tid: str) -> str:
+        """开始执行时日志里的说法：手动排的 = “立即执行”（用掉这个记号），到点排的 = “到点”。"""
+        manual = getattr(self, "_manual_timers", set())
+        if (user, tid) in manual:
+            manual.discard((user, tid))
+            return "立即执行"
+        return "到点"
+
     def _run_timed(self, acc: dict[str, Any], slot: int | None, tid: str) -> bool:
         """到点执行一项，不弹任何框。返回 False = 账号正在执行，下次再试。"""
         name, title, user = self.store.label(acc), self._title(tid), acc.get("username", "")
@@ -430,13 +446,13 @@ class TimersMixin:
                 return False
             self.timed_inserted.add((accounts[0].key, tid))
             self.timed_items[accounts[0].key] = (acc, slot, tid)  # 结果回来时要知道是哪个存档（做满了没有）
-            self._timed_note(name, "info", f"「{title}」到点，已插入正在进行的执行")
+            self._timed_note(name, "info", f"「{title}」{self._start_word(user, tid)}，已插入正在进行的执行")
             return True
         if item is None:  # 登录时网络失败要知道是哪个定时，好约重试
             self.timed_items.update({a.key: (acc, slot, tid) for a in accounts})
         else:
             self.timed_items.update(clock_parts)
-        timerlog.write(name, "定时", STATUS_LABEL["info"], f"「{title}」到点，开始执行")
+        timerlog.write(name, "定时", STATUS_LABEL["info"], f"「{title}」{self._start_word(user, tid)}，开始执行")
         self._launch(accounts, f"定时「{title}」", stay=True, timed=frozenset(a.key for a in accounts))  # 不抢页面：留在用户正在看的那一页
         return True
 
@@ -527,7 +543,8 @@ class TimersMixin:
         names = frozenset([a.key for a in bases] + [a.key for a in plan.wides])
         self.timed_items.update(self._clock_parts(acc, bases + plan.wides, globalcfg.queue_id(globalcfg.WEEKLY)))
         self._add_log("—", "系统", "info", "定时「周常」执行开始")
-        timerlog.write(name, "定时", STATUS_LABEL["info"], "「周常」到点，先自动配置再执行")
+        word = self._start_word(user, globalcfg.queue_id(globalcfg.WEEKLY))
+        timerlog.write(name, "定时", STATUS_LABEL["info"], f"「周常」{word}，先自动配置再执行")
         self._jump_to_log(stay=True)
         self._spawn(lambda: self._weekly_work(plan, acc, growth, stop), {user}, stop, names)
         return True

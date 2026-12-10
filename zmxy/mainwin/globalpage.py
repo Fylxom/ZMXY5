@@ -449,5 +449,4 @@ class GlobalMixin:
             from ..widgets import notice
             notice(self, "提示", f"{globalcfg.TITLES[item]}还没有存档打勾")
             return
-        self.timer_queue += self._item_due(item)
-        self._tick_timers()
+        self._queue_now(item)

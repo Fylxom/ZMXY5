@@ -21,4 +21,7 @@ ZMXY5 程序发布
 | `zmxy/appupdate.py` | 从本仓库的 Releases 自动更新 |
 | `zmxy/tasks/` | 一个任务一个文件，`@task` 注册 |
 | `tests/` | 离线测试：用假连接代替游戏服务器，不联网就能检查任务对不对（登录、通讯、激活的测试没有放；数据表快照不在仓库里，需要自己生成） |
-| `docs/TASKS.md` | 给 AI 的交接文档：架构、规则、各模块进度 |
+| `zmxy/globalcfg.py`、`zmxy/mainwin/timers.py` | 定时页的设置和到点执行 |
+| `zmxy/data.py`、`zmxy/state.py`、`zmxy/dungeon.py` | 读游戏数据表、角色状态，副本怎么打 |
+| `zmxy/cli.py`、`zmxy/mainwin/control.py`、`skills/zmxy-cli/` | 给 AI 用的命令行：操作开着的主程序，以及给 AI 看的说明 |
+| `AGENTS.md` | 给 AI 的说明：怎么测试、哪些事要自己判断 |

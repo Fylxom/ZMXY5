@@ -547,8 +547,7 @@ class ControlMixin:
             return self._ctl_timer_tick(item, args)
         if not globalcfg.targets(self.store, item):
             raise CtlError(f"{globalcfg.TITLES[item]}还没有存档打勾")
-        self.timer_queue += self._item_due(item)
-        self._tick_timers()
+        self._queue_now(item)
         return {"result": f"{globalcfg.TITLES[item]}：已排进定时队列（和“立即执行”一样），进度用 watch / log 看"}
 
     def _ctl_timer_set(self, item: str, sets: Any) -> dict[str, Any]:
