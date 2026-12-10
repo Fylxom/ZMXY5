@@ -131,7 +131,7 @@ if ($null -eq $data.xml) {
 """.replace("__PAYLOAD__", payload)
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                            capture_output=True, timeout=25, creationflags=0x08000000)
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=25, creationflags=0x08000000)
     if result.returncode:
         detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
         raise OSError(f"Windows 任务计划程序登记失败：{detail[:500] or result.returncode}")
