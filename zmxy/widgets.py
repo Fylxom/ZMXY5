@@ -224,11 +224,15 @@ def scroll_page() -> tuple[QScrollArea, QVBoxLayout]:
 
 
 def clear_layout(lay: QLayout) -> None:
-    """把布局里的东西全部拆掉（控件销毁，子布局递归）。"""
+    """把布局里的东西全部拆掉（控件销毁，子布局递归）。
+
+    先 hide 再拆：控件刚加进显示着的布局时，Qt 排了一个“稍后显示”；还没轮到就 setParent(None)，
+    它会被当成独立窗口显示出来（桌面上冒出没有边框的小窗口，比如 UID 资料的“没有找到”）。"""
     while lay.count():
         item = lay.takeAt(0)
         w = item.widget()
         if w is not None:
+            w.hide()
             w.setParent(None)
             w.deleteLater()
         elif item.layout() is not None:
@@ -603,10 +607,13 @@ class Field(QLineEdit):
 
 class ClockField(Field):
     """“时:分”输入框：一直是 00:00 的样子，敲数字从右边推进来（00:00 → 00:01 → 00:12 → 01:23 → 12:34），退格往回退一位。
-    敲到一半不是个时间（如 00:78）照样显示，valid() 为假；这样离开输入框就回到上一个对的时间。"""
+    敲到一半不是个时间（如 00:78）照样显示，valid() 为假；这样离开输入框就回到上一个对的时间。
+    on_leave：离开输入框时调（敲完再判断范围，敲到一半的 00:19 不算错）。"""
 
-    def __init__(self, width: int = 64, height: int = 24, on_change: Callable[[], None] | None = None) -> None:
+    def __init__(self, width: int = 64, height: int = 24, on_change: Callable[[], None] | None = None,
+                 on_leave: Callable[[], None] | None = None) -> None:
         super().__init__("00:00", width, height, on_change=on_change)
+        self.on_leave = on_leave
         self.setReadOnly(True)  # 不让 Qt 自己改字（粘贴、拖放、输入法），按键都在 keyPressEvent 里处理
         self.good = "00:00"
 
@@ -632,6 +639,8 @@ class ClockField(Field):
         if not self.valid():
             self.set(self.good)
         super().focusOutEvent(e)
+        if self.on_leave:
+            self.on_leave()
 
 
 class LinkRow(_Hoverable):

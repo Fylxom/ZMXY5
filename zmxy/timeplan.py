@@ -7,6 +7,15 @@
   设置 {"session": noon/evening/both, "delay": 开场后几分钟, "weekdays"（只有世界Boss）}；“中午”= 当天第一个时段，“晚上”= 最后一个
   （只有一个时段的日子两个是同一个；世界Boss周末 9–21 点一整段按 15:00 劈成两场，见 sessions）。开场后 delay 分钟起、时段结束前 MARGIN 分钟内都算到点：关机错过了，开机还在时段里就补做。
   delay 填得比时段还长（如 2 小时的斗神大会填 115–120）就按最晚能开始的那一分钟算，不会整场都不做（见 begin_at）。
+* 斗宠擂台竞猜（CUP）：按日期不按星期，账号级。数据表 PetWorldCupGroupHelper 里每一轮（0～3）竞猜截止那天算比赛日，
+  时段 = 这一轮能竞猜的时间（Tips 1262“数据生成开始至 21 点”）：上一轮出结果、新一轮数据生成（resultTime，12:00）到竞猜截止
+  （jingcaiTime，21:00）。第一轮表里的 resultTime 是占位的 2021 年，数据几点生成没在真号上看过，这里按 0 点起算，
+  所以执行时间要在 12:00–20:59（CUP_AT）里，免得太早读到空对阵、当成没人猜跳过一整天。
+  14:00 前布阵全员可见，19:30 布阵截止（阵容不能再改，Tips 1262“此时竞猜结果更可预判”），越晚押的人越多、比例越准。
+  设置 {"at": "HH:MM"}（用户 2026-12-15：自己填执行时间，不固定等到 19:30）：比赛日到了这个时刻就做，
+  填的时间就是开始时间，不悄悄挪（用户 2026-12-15：设得不对不要自己改，说明超出范围、不执行就好）：范围外的照存，
+  但不到点（at_of），定时页时间说明后面红字“设定时间超出范围，不执行”（cup_note）；竞猜只发一个请求，所以截止前不留余量（MARGIN 0）。
+  没有中午 / 晚上、开场后几分钟；不是比赛日 = 不开，不登录。
 * 报名类（APPLY_TASKS）：竞技场 / 斗宠大会报名，报名期（ChallengeApply，周五 16:00–周日 22:00）里第一次看到就去报，不用填时间。
 
 做过的记在 cfg["done"] = {"day": 时段所在的日期, "windows": [时段序号]}（整个定时项一份，到点时选中的存档一起排队）；报名类的 day 是这一届报名期开始那天。
@@ -19,18 +28,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping
 
 DAILY = ("pvp_match", "pet_brawl")
 TONGTIAN = ("tongtian_hire", "tongtian_escort", "tongtian_consult")
 WORLD = "world_boss"
-SESSION_TASKS = DAILY + TONGTIAN + (WORLD,)
+CUP = "pet_cup_guess"
+CUP_ROUNDS = 4  # 能竞猜的轮次（group 0～3）
+CUP_AT = (12 * 60, 21 * 60 - 1)  # 竞猜执行时间只许 12:00–20:59（用户 2026-12-15）：新一轮数据 12 点生成，21 点截止
+SESSION_TASKS = DAILY + TONGTIAN + (WORLD, CUP)
 APPLY_TASKS = ("arena_apply", "pet_arena_apply")
 TIMER_IDS = frozenset(SESSION_TASKS + APPLY_TASKS)
 SESSIONS = (("noon", "中午"), ("evening", "晚上"), ("both", "都做"))
 DEFAULT_SESSION, DEFAULT_DELAY, MAX_DELAY = "evening", 5, 120
-MARGIN = {"tongtian_escort": 1, WORLD: 10}  # 时段结束前留多少分钟不再开始：护送能发一条是一条（发不完的任务自己停），其余 5 分钟
+MARGIN = {"tongtian_escort": 1, WORLD: 10, CUP: 0}  # 时段结束前留多少分钟不再开始：护送能发一条是一条（发不完的任务自己停），其余 5 分钟
 MARGIN_DEFAULT = 5
 SPLIT_AT = {WORLD: 15 * 60}  # 一整段跨过这个时刻（世界Boss周末 9–21 点）就按它劈成中午 / 晚上两场
 RETRY_AFTER = (5, 15, 30)  # 网络失败后过几分钟再试（第 1、2、3 次）
@@ -86,9 +98,38 @@ def _common(key: str) -> Any:
     return row.get(key) if isinstance(row, Mapping) else None
 
 
-def windows(tid: str, weekday: int) -> list[Window]:
-    """这个任务某个星期几（周一 = 0）的开放时段；不开或读不到 = []。"""
+def _stamp(text: Any) -> datetime | None:
+    try:
+        return datetime.strptime(str(text), "%Y/%m/%d-%H:%M:%S")
+    except ValueError:
+        return None
+
+
+def cup_days() -> dict[date, Window]:
+    """斗宠擂台竞猜：比赛日 → 当天能竞猜的时段（新一轮数据生成到竞猜截止；第一轮开始时间表里没有，按 0 点）。读不到 = {}。"""
+    from . import data, state
+    try:
+        rows = state.table_rows("PetWorldCupGroupHelper")
+    except data.DataError:
+        return {}
+    out = {}
+    for row in rows:
+        for g in range(CUP_ROUNDS):
+            begin, end = _stamp(row.get(f"resultTime_group{g}")), _stamp(row.get(f"jingcaiTime_group{g}"))
+            if begin is None or end is None or end <= begin:
+                continue
+            start = begin.hour * 60 + begin.minute if begin.date() == end.date() else 0
+            if end.hour * 60 + end.minute > start:
+                out[end.date()] = Window(start, end.hour * 60 + end.minute)
+    return out
+
+
+def windows(tid: str, weekday: int, day: date | None = None) -> list[Window]:
+    """这个任务某个星期几（周一 = 0）的开放时段；不开或读不到 = []。按日期开的（斗宠擂台竞猜）要给 day。"""
     from . import data
+    if tid == CUP:
+        win = cup_days().get(day) if day is not None else None
+        return [win] if win is not None else []
     if tid == "pvp_match":  # 任务本身按 PvpTime 判断，这里跟它一致
         row = data.row("PvpTime", _week(weekday))
         return parse_windows(row.get("time")) if isinstance(row, Mapping) else []
@@ -102,10 +143,10 @@ def windows(tid: str, weekday: int) -> list[Window]:
     return []
 
 
-def sessions(tid: str, weekday: int) -> tuple[list[Window], bool]:
+def sessions(tid: str, weekday: int, day: date | None = None) -> tuple[list[Window], bool]:
     """定时用的场次：(时段列表, 是不是从一整段劈开的)。世界Boss周末一整段 9–21 点按 15:00 劈成中午 9–15、晚上 15–21；
     劈开的日子“都做”= 中午场做了晚上场就不做，中午场没运行（关机等）才在晚上场做。开不开、说明照原来的整段。"""
-    wins, cut = windows(tid, weekday), SPLIT_AT.get(tid)
+    wins, cut = windows(tid, weekday, day), SPLIT_AT.get(tid)
     if cut is not None and len(wins) == 1 and wins[0].start < cut < wins[0].end:
         return [Window(wins[0].start, cut), Window(cut, wins[0].end)], True
     return wins, False
@@ -116,6 +157,13 @@ DAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日
 
 def describe(tid: str) -> str:
     """界面上的开放时间说明：同样时段的星期合在一起，如“周六、周日 12:00–15:00、19:00–22:00”。"""
+    if tid == CUP:
+        days = sorted(cup_days().items())
+        if not days:
+            return "读不到本届比赛日"
+        ends = {_hm(w.end) for _d, w in days}
+        span = f"{days[0][0].month}/{days[0][0].day}–{days[-1][0].month}/{days[-1][0].day}"
+        return f"{span}，{_hm(CUP_AT[0])}–{ends.pop()}" if len(ends) == 1 else "；".join(f"{d.month}/{d.day} {w.text()}" for d, w in days)
     if tid in APPLY_TASKS:
         span = apply_span(tid)
         if span is None:
@@ -166,9 +214,23 @@ def delay_of(cfg: Mapping[str, Any]) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_DELAY else DEFAULT_DELAY
 
 
+def at_of(cfg: Mapping[str, Any]) -> int | None:
+    """按时刻开始的（斗宠擂台竞猜）：执行时间是当天第几分钟；没填、写错或不在 CUP_AT 里 = None（不到点，不悄悄挪时间）。"""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(cfg.get("at") or ""))
+    at = int(m[1]) * 60 + int(m[2]) if m and int(m[2]) < 60 else None
+    return at if at is not None and CUP_AT[0] <= at <= CUP_AT[1] else None
+
+
+def cup_note(cfg: Mapping[str, Any]) -> str:
+    """竞猜执行时间填了但不在 CUP_AT 里：给定时页红字 / 命令行的说明；没问题 = ""。"""
+    return "设定时间超出范围，不执行" if cfg.get("at") and at_of(cfg) is None else ""
+
+
 def begin_at(start: int, last: int, cfg: Mapping[str, Any]) -> int:
-    """这一场从当天第几分钟起算到点：开场 + delay，但不晚于最后能开始的那一分钟（last 是时段结束前 MARGIN 的那一刻，不含）。"""
-    return min(start + delay_of(cfg), last - 1)
+    """这一场从当天第几分钟起算到点：开场 + delay（填了执行时间 at 的：这个时刻，早于开场就开场时），
+    但不晚于最后能开始的那一分钟（last 是时段结束前 MARGIN 的那一刻，不含）。"""
+    at = at_of(cfg)
+    return min(max(start, at) if at is not None else start + delay_of(cfg), last - 1)
 
 
 def weekdays_of(cfg: Mapping[str, Any]) -> tuple[int, ...]:
@@ -184,6 +246,8 @@ def valid(tid: str, cfg: Any) -> bool:
         return False
     if tid in APPLY_TASKS:
         return True
+    if tid == CUP:
+        return at_of(cfg) is not None
     return session_of(cfg) is not None and (tid != WORLD or bool(weekdays_of(cfg)))
 
 
@@ -224,7 +288,7 @@ def settle(tid: str, cfg: Any, now: datetime) -> None:
     if here is None:
         return
     day, window, last = here
-    wins, _split = sessions(tid, now.weekday())
+    wins, _split = sessions(tid, now.weekday(), now.date())
     if window not in _done(cfg, day) and now.hour * 60 + now.minute >= begin_at(wins[window].start, last, cfg):
         _mark(cfg, day, window, skip=True)
 
@@ -274,10 +338,10 @@ def current(tid: str, cfg: Mapping[str, Any], now: datetime) -> tuple[str, int, 
             return None
         begun = now - timedelta(minutes=(point - start) % (7 * 1440))
         return begun.strftime("%Y-%m-%d"), 0, 24 * 60  # 报名期跨天：结束由上面的判断管
-    session = session_of(cfg)
+    session = "noon" if tid == CUP else session_of(cfg)  # 竞猜每天只有一个时段
     if session is None or (tid == WORLD and now.weekday() not in weekdays_of(cfg)):
         return None
-    (wins, _split), minute = sessions(tid, now.weekday()), now.hour * 60 + now.minute
+    (wins, _split), minute = sessions(tid, now.weekday(), now.date()), now.hour * 60 + now.minute
     for i in _picked(session, len(wins)):
         last = wins[i].end - MARGIN.get(tid, MARGIN_DEFAULT)
         if wins[i].start <= minute < last:
@@ -298,7 +362,7 @@ def due(tid: str, cfg: Any, now: datetime) -> bool:
     if window in _done(cfg, day):
         return False
     if tid in SESSION_TASKS:
-        wins, split = sessions(tid, now.weekday())
+        wins, split = sessions(tid, now.weekday(), now.date())
         if minute < begin_at(wins[window].start, last, cfg):
             return False
         if split and window > 0 and set(_done(cfg, day)) - set(_list(cfg, day, "skip")):  # 劈开的一整段：中午场真运行过（不是跳过），晚上场不再做
@@ -355,7 +419,7 @@ def closed(tid: str, now: int | float | None) -> str | None:
     if now is None:
         return "读不到服务器时间，无法确认开放时间"
     here = datetime.fromtimestamp(now, _CN).replace(tzinfo=None)
-    wins, minute = windows(tid, here.weekday()), here.hour * 60 + here.minute
+    wins, minute = windows(tid, here.weekday(), here.date()), here.hour * 60 + here.minute
     if any(w.start <= minute < w.end for w in wins):
         return None
     return f"现在不在开放时间（{describe(tid)}）"
@@ -367,7 +431,7 @@ def open_until(tid: str, now: int | float | None) -> float | None:
         return None
     here = datetime.fromtimestamp(now, _CN)
     minute = here.hour * 60 + here.minute
-    for w in windows(tid, here.weekday()):
+    for w in windows(tid, here.weekday(), here.date()):
         if w.start <= minute < w.end:
             midnight = here.replace(hour=0, minute=0, second=0, microsecond=0)
             return (midnight + timedelta(minutes=w.end)).timestamp()

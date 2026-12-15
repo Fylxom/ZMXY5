@@ -23,7 +23,7 @@ GROUP_NOTES = {  # 组名旁边“说明”里的文字
 }
 WEEKLY_LAYOUT = (  # 周常那一块的摆放顺序（两个一行，同类挨着）：师徒 / 留次数的塔 / 副本 / 商店；摘要长的独占一行放最后
     "teacher_trial", "teacher_trial_student", "demon_tower", "ten_jue", "ancient_wilderness", "tree_king_nightmare",
-    "limited_time_shop", "fairy_flag_shop", "star_maze", "last_rewards", "world_boss")
+    "limited_time_shop", "speed_develop_gift", "fairy_flag_shop", "star_maze", "last_rewards", "world_boss")
 WEEKLY_WIDE = ("world_boss",)  # 摘要长（存档·档位·祖巫），半行放不下：独占一行；上届奖励的摘要缩短后和星斗幻境并排（autoconfig.short_reward）
 
 

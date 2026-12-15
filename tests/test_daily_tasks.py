@@ -471,7 +471,7 @@ class RegistryTests(unittest.TestCase):
     def test_weekly_page_tasks(self):
         weekly = [i for i, spec in load_tasks().items() if spec.group == "周常"]
         self.assertEqual(weekly, ["fairy_flag_shop", "ancient_wilderness", "demon_tower", "last_rewards", "tree_king_nightmare", "star_maze",
-                                  "time_boat", "limited_time_shop", "tongtian_consult", "tongtian_hire", "tongtian_escort", "ten_jue", "teacher_trial", "teacher_trial_student", "pet_brawl", "pvp_match", "star_seal", "pet_catch", "pet_gourd_buy", "pet_cultivation", "arena_apply", "pet_arena_apply", "garden", "union_boss", "world_boss", "uid_lookup"])
+                                  "time_boat", "limited_time_shop", "speed_develop_gift", "tongtian_consult", "tongtian_hire", "tongtian_escort", "ten_jue", "teacher_trial", "teacher_trial_student", "pet_brawl", "pvp_match", "star_seal", "pet_catch", "pet_gourd_buy", "pet_cultivation", "arena_apply", "pet_arena_apply", "garden", "union_boss", "world_boss", "uid_lookup"])
 
     def test_purchase_routes_are_declared_as_spends(self):
         from zmxy import guard

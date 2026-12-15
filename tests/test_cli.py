@@ -406,7 +406,7 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(ran, [])
             out = self.call("auto", {"account": "账号1", "slot": 2, "run": True})
         self.assertEqual(self.store.save_view(acc, 2)["options"]["ten_jue"]["times"], 2)
-        self.assertEqual([set(a.tasks) for a in ran], [{"ten_jue", "limited_time_shop"}])  # 星斗 0 次、上届奖励领过了：不做
+        self.assertEqual([set(a.tasks) for a in ran], [{"speed_develop_gift"}, {"ten_jue", "limited_time_shop"}])  # 星斗 0 次、上届奖励领过了：不做；账号级养成福利一直做
         self.assertEqual(out[-1]["result"], "执行结束")
 
     def test_boat_reads_then_shows_board(self):
@@ -459,6 +459,10 @@ class ControlTests(unittest.TestCase):
         sv = self.store.save_view(self.store.accounts[0], 2)
         self.assertEqual((sv["no_pickup"], sv["tidy"]), (["spirit", "exp"], {"on": True, "every": 3}))
         self.assertIn("每 3 个任务", out[-1]["result"])
+        out = self.call("slotcfg", {"account": "账号1", "slot": 2, "set": {"reopen": True}})  # 重新开放自动打开：按存档
+        self.assertEqual((self.store.reopen_on(self.store.accounts[0], 2), self.store.reopen_on(self.store.accounts[0], 3)), (True, False))
+        self.assertIn("重新开放自动打开（活动页）：开", out[-1]["result"])
+        self.assertIn("能改的", self.call("pref", {"set": {"reopen": True}})[-1]["error"])  # 不再是全局开关
 
     def test_account_add_edit_reset_delete(self):
         self.call("account", {"action": "add", "set": {"name": "小号", "username": "u2", "password": "pw"}})

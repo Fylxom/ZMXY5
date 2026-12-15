@@ -30,6 +30,8 @@ _SKIP_WAIT_STOPPED = "等待期间用户停止，本任务未执行"
 
 # 界面登记：执行任务时每次进角成功，在工作线程里收到服务器时间（秒）。活动页靠它在数据表更新后的第一次执行顺带识别结束活动。
 on_clock: Callable[[int], None] | None = None
+# 界面登记：执行任务时每次进角成功，在工作线程里收到 (登录名, 存档, 联盟Boss开打时间 或 None)。定时页的联盟Boss按它到点（unionplan）。
+on_union: Callable[[str, int, str | None], None] | None = None
 # run_batch 的 watch：每一步（前置步骤 / 本体 / 收尾 / 在线阶段）建好任务上下文、开始做之前，在工作线程里调用 watch(ctx, 任务, 选项来自的执行项)。
 # 调用方可以借它知道哪一项正在做、换掉 ctx.progress 盯着已完成次数（手机执行器的断点，见 run.py）。
 Watch = Callable[[TaskContext, TaskSpec, Account], None]
@@ -43,6 +45,17 @@ def _tell_clock(now: int | None) -> None:
         listener(int(now))
     except Exception:
         pass  # 只是顺带的识别，不能影响任务
+
+
+def _tell_union(account: Account, info: Any) -> None:
+    listener = on_union
+    if listener is None or not account.slot:
+        return
+    try:
+        from . import unionplan
+        listener(account.config.username, account.slot, unionplan.start_of(info))
+    except Exception:
+        pass  # 只是顺带记下，不能影响任务
 
 
 @contextmanager
@@ -620,6 +633,7 @@ def run_account(
                 day[0] = daycut.day_of(getattr(session, "now", None))
             session.day = day[0]
             _tell_clock(getattr(session, "now", None))
+            _tell_union(account, getattr(session, "info", None))
             if any(spec.hosts for spec in chosen):
                 with _RUNS_LOCK:
                     _RUNS[account.config.username], run.accepting = run, True

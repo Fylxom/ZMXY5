@@ -253,6 +253,55 @@ class AllianceTests(unittest.TestCase):
         self.assertEqual(ctx.refresh.call_count, 3)
         self.assertEqual(len(conn.bodies(p.ROUTE_DEVOTE)), 1)
 
+    def boss_info(self, count=0, status=-1, applied=0):
+        info = self.info(count)
+        info["league"]["bossCopyStatus"] = status
+        info["everyWeekSetting"] = {} if applied is None else {"leagueBossCopyCnt": applied}
+        return info
+
+    def test_applies_union_boss_after_contribution_when_open(self):
+        ctx, conn, _clock = self.context(self.boss_info(), responses={
+            p.ROUTE_DEVOTE: {"self": self.info(1)["league"]}, alliance.R_APPLY: {"everyWeekSetting": {"leagueBossCopyCnt": 1}}})
+        result = alliance.run(ctx)
+        self.assertEqual(result.status, core.SUBMITTED, result.detail)
+        self.assertEqual(conn.routes(), [p.ROUTE_DEVOTE, alliance.R_APPLY])
+        self.assertEqual(conn.bodies(alliance.R_APPLY), [{}])
+        self.assertIn("联盟Boss已应战", result.detail)
+        self.assertNotIn("Ticket", "".join(load_tasks()["alliance"].writes))  # 点券补齐人数不发
+
+    def test_applies_even_if_contribution_already_done(self):
+        ctx, conn, _clock = self.context(self.boss_info(count=1, applied=None))  # 本周记录里没有这个键 = 0（客户端同样）
+        result = alliance.run(ctx)
+        self.assertEqual(result.status, core.SUBMITTED, result.detail)
+        self.assertEqual(conn.routes(), [alliance.R_APPLY])
+
+    def test_no_apply_when_not_open_already_applied_or_sunday(self):
+        for kw, now in (({"applied": 1}, ts(2026, 10, 24)), ({"status": 0}, ts(2026, 10, 24)),
+                        ({"status": 1}, ts(2026, 10, 24)), ({}, ts(2026, 10, 25))):  # 10/25 是周日
+            with self.subTest(kw=kw, now=now):
+                ctx, conn, _clock = self.context(self.boss_info(**kw), now=now)
+                result = alliance.run(ctx)
+                self.assertEqual(result.status, core.SUBMITTED)
+                self.assertNotIn(alliance.R_APPLY, conn.routes())
+                self.assertNotIn("联盟Boss", result.detail)
+
+    def test_unreadable_boss_state_does_not_apply(self):
+        ctx, conn, _clock = self.context(self.boss_info(status=None))
+        ctx.session.info["league"].pop("bossCopyStatus")
+        result = alliance.run(ctx)
+        self.assertEqual(result.status, core.SUBMITTED)  # 贡献照常
+        self.assertNotIn(alliance.R_APPLY, conn.routes())
+        self.assertIn("读不到应战状态", result.detail)
+
+    def test_apply_refused_is_blocked_and_not_retried(self):
+        ctx, conn, _clock = self.context(self.boss_info(), responses={
+            p.ROUTE_DEVOTE: {"self": self.info(1)["league"]}, alliance.R_APPLY: {"code": 500, "error": "人数已满"}})
+        result = alliance.run(ctx)
+        self.assertEqual(result.status, core.BLOCKED)
+        self.assertEqual(conn.routes().count(alliance.R_APPLY), 1)
+        self.assertIn("贡献成功", result.detail)
+        self.assertIn("人数已满", result.detail)
+
     def test_negative_or_fractional_contribution_count_is_unknown(self):
         for count in (-1, 1.5):
             with self.subTest(count=count):

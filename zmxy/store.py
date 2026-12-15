@@ -363,20 +363,30 @@ class Store:
                 sv[self.ENDED_OFF] = sorted(set(self._ended_off(sv)) | closed)
 
     ENDED_OFF = "ended_off"  # 存档里：因活动结束被关掉开关的任务（switch_off 记，switch_on_reopened 用）
-    REOPEN_ON = "limited_reopen"  # 设置里：活动页“重新开放自动打开”开关（默认关）
+    REOPEN_ON = "limited_reopen"  # 存档里：活动页“重新开放自动打开”开关（默认关；按存档，用户 2026-12-15）
 
     @staticmethod
     def _ended_off(sv: Any) -> list[str]:
         got = sv.get(Store.ENDED_OFF) if isinstance(sv, dict) else None
         return [t for t in got if isinstance(t, str)] if isinstance(got, list) else []
 
-    def reopen_on(self) -> bool:
-        return self.data.get(self.REOPEN_ON) is True
+    def reopen_on(self, acc: dict[str, Any] | None, slot: int) -> bool:
+        return acc is not None and self.save_view(acc, slot).get(self.REOPEN_ON) is True
+
+    def set_reopen(self, acc: dict[str, Any], slot: int, on: bool) -> None:
+        sv = self.save_cfg(acc, slot)
+        if on:
+            sv[self.REOPEN_ON] = True
+        else:
+            sv.pop(self.REOPEN_ON, None)
 
     def switch_on_reopened(self, task_ids: Iterable[str], only: tuple[dict[str, Any], int] | None = None) -> list[str]:
-        """活动重新开放：把当初因结束被关掉的开关打开回来（只限 switch_off 记下的）。返回打开了哪些（去重）。"""
+        """活动重新开放：开了“重新开放自动打开”的存档，把当初因结束被关掉的开关打开回来（只限 switch_off 记下的）。
+        返回打开了哪些（去重）。"""
         back, opened = set(task_ids), set()
         for sv in self._saves_of(only):
+            if not isinstance(sv, dict) or sv.get(self.REOPEN_ON) is not True:
+                continue
             closed = set(self._ended_off(sv)) & back
             if not closed:
                 continue

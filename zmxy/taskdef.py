@@ -366,7 +366,7 @@ DISPLAY_ORDER = (
     "last_rewards", "tree_king_nightmare",
     "pet_brawl", "pvp_match", "pet_catch", "pet_cultivation", "garden",
     "union_boss", "world_boss", "uid_lookup",
-    "time_boat", "limited_time_shop", "fairy_flag_shop", "tongtian_consult",
+    "time_boat", "limited_time_shop", "speed_develop_gift", "fairy_flag_shop", "tongtian_consult",
     "tongtian_hire", "tongtian_escort",
     "shanfa_like", "alliance",              # 其他
     "teacher_teach", "teacher_learn",
@@ -374,7 +374,7 @@ DISPLAY_ORDER = (
     "group_signin",
     "double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "limited_quest", "login_gift",  # 活动页
     "cloud_ladder", "game_high_jump", "teacher_day", "three_hit", "mid_autumn_bobing",
-    "golden_autumn", "cyclic_trial", "dragon_treasure", "relic_treasure",
+    "golden_autumn", "cyclic_trial", "dragon_treasure", "relic_treasure", "danfang", "pet_cup_guess",
     "chapter_role",
     "bull_demon", "magic_dragon", "gm_spar",
 )

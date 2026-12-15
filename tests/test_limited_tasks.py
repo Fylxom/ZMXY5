@@ -329,7 +329,7 @@ class PairTests(unittest.TestCase):
 
     def test_registered_on_limited_page_in_order(self):
         limited = [i for i, spec in load_tasks().items() if spec.group == "活动"]
-        self.assertEqual(limited, ["double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "cloud_ladder", "mid_autumn_bobing", "golden_autumn", "bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian", "cyclic_trial", "game_high_jump", "teacher_day", "three_hit", "chapter_role", "login_gift", "limited_quest", "dragon_treasure", "relic_treasure"])
+        self.assertEqual(limited, ["double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "cloud_ladder", "mid_autumn_bobing", "golden_autumn", "bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian", "cyclic_trial", "game_high_jump", "teacher_day", "three_hit", "danfang", "pet_cup_guess", "chapter_role", "login_gift", "limited_quest", "dragon_treasure", "relic_treasure"])
         for tid in ("bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian"):
             spec = load_tasks()[tid]
             self.assertEqual((spec.modes, spec.default_mode, spec.choices), ((("普通", "普通"), ("噩梦", "噩梦")), "噩梦", None))

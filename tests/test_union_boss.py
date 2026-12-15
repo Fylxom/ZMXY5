@@ -131,6 +131,48 @@ class UnionBossTests(unittest.TestCase):
         self.assertEqual(res.status, "submitted", res.detail)
         self.assertTrue(HP * 0.075 < conn.mine <= HP * 0.1, conn.mine)
 
+    def test_late_entry_scales_target_to_remaining_hp(self):
+        """开战一半才进场：目标按剩下的血换算（10% → 5%），不补前面错过的，秒伤和准时进场差不多（用户 2026-12-15）。"""
+        def rate(conn):
+            return conn.mine / (conn.times[-1] - conn.times[0])
+
+        on_time, res = self.fight(damage=10, boss={"hpMax": HP})
+        self.assertEqual(res.status, "submitted", res.detail)
+        late, res = self.fight(damage=10, boss={"hpMax": HP}, wait=-115.0)
+        self.assertEqual(res.status, "submitted", res.detail)
+        self.assertTrue(HP * 0.1 * 0.40 < late.mine <= HP * 0.1 * 0.5, late.mine / HP)
+        self.assertLess(rate(late), rate(on_time) * 1.3, (rate(late), rate(on_time)))
+
+    def test_small_target_is_not_scaled_when_late(self):
+        """填的目标低于 0.2%：晚进场也不换算，照常补满。"""
+        late, res = self.fight(damage=0.15, boss={"hpMax": HP}, wait=-60.0)
+        self.assertEqual(res.status, "submitted", res.detail)
+        self.assertGreater(late.mine, HP * 0.0015 * 0.85)
+
+    def test_scaled_target_never_below_floor(self):
+        """填 0.3%、半血进场：换算是 0.15%，低于 0.2% 就按 0.2% 打。"""
+        late, res = self.fight(damage=0.3, boss={"hpMax": HP}, wait=-115.0)
+        self.assertEqual(res.status, "submitted", res.detail)
+        self.assertTrue(HP * 0.002 * 0.85 < late.mine <= HP * 0.002, late.mine / HP)
+
+    def test_late_entry_after_fight_ended_is_skipped(self):
+        """定时开打后 1 小时内补进去：这一场已经结束就跳过，不上报。"""
+        now = servertime.now()
+        conn = Boss(self)
+        conn.handler = lambda route, body: ({"startTime": (now - 1200) * 1000, "endTime": (now - 300) * 1000}
+                                            if route == u.R_ENTER else None)
+        res = run(u.ID, conn, LEAGUE, {u.KEY: 10})
+        self.assertEqual(res.status, "skipped", res.detail)
+        self.assertNotIn("attackBossCopy", conn.routes())
+        self.assertEqual(conn.routes()[-1], "exitLeagueCopy")
+
+    def test_late_entry_after_boss_died_is_skipped(self):
+        """还没到结束时间，但 Boss 已经被打死：不上报、不干等结算。"""
+        conn, res = self.fight(damage=10, wait=-600.0)
+        self.assertEqual(res.status, "skipped", res.detail)
+        self.assertEqual(conn.mine, 0)
+        self.assertEqual(conn.routes()[-1], "exitLeagueCopy")
+
     def test_summary(self):
         self.assertEqual(u.summary({u.KEY: 12.5}), "目标 12.5%")
         self.assertEqual(u.summary({u.KEY: 10}), "目标 10%")

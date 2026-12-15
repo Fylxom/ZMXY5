@@ -13,15 +13,16 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QGridLayout, QSizePolicy, QVBoxLayout, QWidget
 
-from .. import globalcfg, online, servertime, state, timeplan, timerlog
+from .. import globalcfg, online, servertime, state, timeplan, timerlog, unionplan
 from . import rules
 from ..store import WEEKDAYS, parse_clock
-from ..widgets import (SUB, Card, Check, Chip, ClockField, Field, RButton, Segmented, Select, Switch, clear_layout, elide_label, hbox, hint, label,
+from ..widgets import (SUB, WARN, Card, Check, Chip, ClockField, Field, RButton, Segmented, Select, Switch, clear_layout, elide_label, font, hbox, hint, label, measure,
                        set_tip, tip, vbox)
 
 NAME_WIDTH = 108  # 时间设置里定时项名字的宽度
-ROW_NAME_WIDTH = 150  # 表里“账号 · 存档 n”的宽度
-CELL = 46  # 表里每列的宽度
+ROW_NAME_MIN = 60  # 表里“账号 · 存档 n”那一列按最长的名字定宽，不留大片空白（用户 2026-12-15）
+ADD_ACCOUNT_WIDTH = 110  # 表下面“添加”的账号下拉框
+CELL = 40  # 表里每列的宽度：表头两个字（用户 2026-12-15 嫌太空）
 
 
 class GlobalMixin:
@@ -96,6 +97,8 @@ class GlobalMixin:
                  "  养成周开始那天游戏没更新就先不做，早上 8 点起每 30 分钟看一次，更新了再做。",
                  "· 有开放时间的：选中午场、晚上场或都做，开场后几分钟开始。“都做”时中午已做满（次数用完）的存档晚上不登录；"
                  "世界Boss周末 9–21 点按 15:00 分两场，中午做了晚上不做。",
+                 "· 联盟Boss：周六盟主定的整点开打，开打前 10 分钟起能进场。各联盟时间不同，程序在存档每次进游戏时记下它联盟的开打时间，"
+                 "到开打前几分钟进场（目标伤害照周常页的设置）。这周没进过游戏、或盟主之后又改了时间的存档会错过。",
                  "· 护送经书一条船 15 分钟：时段里能发几条发几条；发完或下一条回来时已关门就不等，经书留到下次领。",
                  "· 报名：报名期里开机联网就报，报过了跳过。",
                  "",
@@ -147,10 +150,23 @@ class GlobalMixin:
                 days.addSpacing(w) if isinstance(w, int) else days.addWidget(w)
             days.setSpacing(3)
             grid.addLayout(days, r, 1)
+        elif item == globalcfg.UNION:  # 各存档记下的开打时间
+            self.global_union = elide_label(self._union_text(), 9, SUB)
+            self.global_union.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            grid.addWidget(self.global_union, r, 1)
         elif item in timeplan.TIMER_IDS:
             when = elide_label(timeplan.describe(item), 9, SUB)  # 窗口窄时挤的是这段：放不下才省略、鼠标停上去看全文
             when.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            grid.addWidget(when, r, 1)
+            if item == timeplan.CUP:  # 红字跟在时间说明后面：放在这一列不把右边的执行时间往右顶
+                # 说明照别的行占满剩下的宽度（stretch 1），红字只占自己的字宽：两个平分宽度时说明被挤成省略号
+                err = self.global_errors[item] = label(timeplan.cup_note(cfg), 9, WARN)
+                err.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+                box = hbox(spacing=8)
+                box.addWidget(when, 1)
+                box.addWidget(err)
+                grid.addLayout(box, r, 1)
+            else:
+                grid.addWidget(when, r, 1)
         grid.addLayout(self._pack(self._item_controls(item, cfg), stretch_start=True), r, 2)
         grid.addWidget(Switch(cfg.get("on") is True, lambda k=item: self._toggle_global(k)), r, 3)
         grid.addWidget(RButton("立即执行", lambda k=item: self.run_global(k), "side", height=22, size=9, width=64), r, 4)
@@ -181,6 +197,15 @@ class GlobalMixin:
             clock.set(str(cfg.get("at")) if parse_clock(cfg.get("at")) is not None else globalcfg.DEFAULT_AT[item])
             self.global_clocks[item] = clock
             return [*growth, label("执行时间", 9, SUB), clock]
+        if item == timeplan.CUP:  # 比赛日到这个时刻就竞猜（不分中午 / 晚上）；有范围，离开输入框才保存、判断（用户 2026-12-15）
+            clock = ClockField(on_leave=lambda k=item: self._save_global_clock(k))
+            clock.set(str(cfg.get("at")) if parse_clock(cfg.get("at")) is not None else globalcfg.DEFAULT_AT[item])
+            self.global_clocks[item] = clock
+            return [label("执行时间", 9, SUB), clock]
+        if item == globalcfg.UNION:
+            box1: dict[str, Field] = {}
+            lead = box1["f"] = Field(str(unionplan.lead_of(cfg)), width=34, height=22, on_change=lambda k=item: self._save_lead(k, box1["f"].get()))
+            return [label("开打前", 9, SUB), lead, label("分钟", 9, SUB)]
         if item in timeplan.SESSION_TASKS:
             seg = Segmented([(text, key) for key, text in timeplan.SESSIONS], timeplan.session_of(cfg) or timeplan.DEFAULT_SESSION,
                             lambda: None, seg_width=38, height=22, size=9)
@@ -220,10 +245,12 @@ class GlobalMixin:
             grid.addWidget(btn, 0, c, Qt.AlignCenter)
             grid.setColumnMinimumWidth(c, CELL)
         rows = globalcfg.rows(self.store)
-        for r, (acc, slot) in enumerate(rows, start=1):
+        texts = [f"{self.store.label(acc)} · 存档 {slot}" for acc, slot in rows]
+        name_width = max([ROW_NAME_MIN, *(measure(font(10), t) + 14 for t in texts)])
+        for r, ((acc, slot), text) in enumerate(zip(rows, texts), start=1):
             user = acc["username"]
-            name = label(f"{self.store.label(acc)} · 存档 {slot}")
-            name.setFixedWidth(ROW_NAME_WIDTH)
+            name = label(text)
+            name.setFixedWidth(name_width)
             grid.addWidget(name, r, 0)
             for c, item in enumerate(globalcfg.COLUMNS, start=1):
                 chip = Check(False, lambda: None, width=CELL - 6, height=24)
@@ -243,7 +270,7 @@ class GlobalMixin:
         add = hbox(spacing=6, margins=(0, 8, 0, 2))
         add.addWidget(label("添加", 9, SUB))
         names = [self.store.label(a) for a in accounts]
-        self.row_account = Select(names, names[0], width=ROW_NAME_WIDTH - 40, height=24, size=9)
+        self.row_account = Select(names, names[0], width=ADD_ACCOUNT_WIDTH, height=24, size=9)
         add.addWidget(self.row_account)
         self.row_slot = Select([f"存档 {n}" for n in range(1, 9)], "存档 1", width=80, height=24, size=9)
         add.addWidget(self.row_slot)
@@ -359,16 +386,17 @@ class GlobalMixin:
                     timeplan.settle(item, cfg, now)
         self.remember_clocks()
 
-    def _apply_global(self, item: str, changes: dict[str, Any], typed: bool = False) -> None:
+    def _apply_global(self, item: str, changes: dict[str, Any], typed: bool = False) -> str | None:
         """改一行的设置：规则和连带动作（清重试 / 重看、改时间）都在 globalcfg.apply，命令行 timer set 也用它。写得不对先不存。
         typed：输入框改的（时间、场次、开场后几分钟），页面正在搭建时填进去的值不算改。"""
         if typed and self._loading_global:
             return
         try:
             globalcfg.apply(self.store, item, changes)
-        except ValueError:
-            return
+        except ValueError as exc:
+            return str(exc)
         self._global_changed()
+        return None
 
     def _save_global_clock(self, item: str) -> None:
         if self._loading_global or item not in self.global_clocks:  # 页面搭建时填时间也会回调，那时框还没登记
@@ -376,6 +404,8 @@ class GlobalMixin:
         at = parse_clock(self.global_clocks[item].get())
         if at is not None and globalcfg.section(self.store, item).get("at") != f"{at // 60:02d}:{at % 60:02d}":  # 没改不重存
             self._apply_global(item, {"at": self.global_clocks[item].get()}, typed=True)
+        if item in self.global_errors:  # 竞猜：超出范围照存，但说明不执行，不悄悄挪时间（用户 2026-12-15）
+            self.global_errors[item].setText(timeplan.cup_note(globalcfg.section(self.store, item)))
 
     def _save_session(self, item: str, value: str) -> None:
         self._apply_global(item, {"session": value}, typed=True)
@@ -384,6 +414,24 @@ class GlobalMixin:
         raw = raw.strip()
         if raw.isascii() and raw.isdigit():  # 写得不对（不是 0–120 的整数）先不存
             self._apply_global(item, {"delay": int(raw)}, typed=True)
+
+    def _save_lead(self, item: str, raw: str) -> None:
+        raw = raw.strip()
+        if raw.isascii() and raw.isdigit():  # 写得不对（不是 0–10 的整数）先不存
+            self._apply_global(item, {"lead": int(raw)}, typed=True)
+
+    def _union_text(self) -> str:
+        """联盟Boss那一行的说明：勾了的存档记下的开打时间（执行任务进角时记的）。"""
+        cfg = globalcfg.section(self.store, globalcfg.UNION)
+        names = {globalcfg.retry_key(acc["username"], slot): f"{self.store.label(acc)}·存档{slot}"
+                 for acc, slots in globalcfg.targets(self.store, globalcfg.UNION) for slot in slots}
+        found = unionplan.known(cfg, names, servertime.clock())
+        if not found:
+            return "周六盟主定的时间；还没记下开打时间（勾了的存档进一次游戏就记下）" if names else "周六盟主定的时间，各存档按自己联盟的"
+        groups: dict[str, list[str]] = {}
+        for key, start in found:
+            groups.setdefault(start[5:].replace("-", "/"), []).append(names[key])
+        return "；".join(f"{when} {'、'.join(who)}" for when, who in groups.items())
 
     def _toggle_global(self, item: str) -> None:
         self._apply_global(item, {"on": globalcfg.section(self.store, item).get("on") is not True})
@@ -401,6 +449,12 @@ class GlobalMixin:
         """时间设置下面的一行说明：按养成周时今天怎么做（不联网，用已经读过的线上版本）。"""
         if not self.global_view or self.global_status is None:
             return
+        union = getattr(self, "global_union", None)
+        if union is not None:
+            try:
+                union.setText(self._union_text())
+            except RuntimeError:  # 页面重建过，旧标签已经删了
+                self.global_union = None
         parts = [text for item in globalcfg.GROWTH_ITEMS if (text := self._growth_text(item))]
         self.global_status.setText("\n".join(parts))
         self.global_status.setVisible(bool(parts))

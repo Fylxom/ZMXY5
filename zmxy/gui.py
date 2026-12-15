@@ -109,6 +109,7 @@ class App(AccountsMixin, GlobalMixin, PagesMixin, LogPageMixin, LimitedMixin, Au
         self._net_noted = False  # 这一轮“还没联网”已经记过一条
         self.global_view = False  # 主区域正在显示定时页（账号栏最上面那一行）
         self.global_clocks: dict[str, ClockField] = {}
+        self.global_errors: dict[str, QLabel] = {}  # 执行时间框旁的红字：填的时间存不进去时说为什么
         self.global_status: QLabel | None = None
         self._loading_global = False
         self.todos: dict[tuple[tuple, str], tuple[str, str, str]] = {}  # (执行项的 Account.key, 任务 id) -> (显示名, 任务名, 待处理说明)：执行结束时在“结束”前各记一行

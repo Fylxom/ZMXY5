@@ -1,6 +1,8 @@
 """斗神大会（定时页）：开始匹配 → 遇到人机就直接结算，遇到真人就挂机，自动打到今日保护次数用完。
 
-开放时间读 ``PvpTime``（按星期），不在时段内不匹配。流程对照客户端 PvpMatchProxy / PvpMatchMediator / ExitBattleServerCmd：
+开放时间读 ``PvpTime``（按星期），不在时段内不匹配。
+结算回执里的 ``addPetBtlM`` 是乱斗币（客户端 GameOverView 斗神结算显示“乱斗币+”），和灵宠乱斗共用每日上限
+``everyDaySetting.addPetPvpM``（见 pet_brawl.KEY）：真机 2026-12-15 账号1 存档2 打了 3 场斗神后，乱斗开打前已有 12。流程对照客户端 PvpMatchProxy / PvpMatchMediator / ExitBattleServerCmd：
 
 * ``pvpHandler.matchStart {blacklist:0}``：响应里有 ``robot`` = 匹配到人机。客户端会本地打一场再
   ``pvpHandler.robotPVPFinish {win, name, entityId}``；这里不打，直接按赢结算（entityId 取响应里人机的）。

@@ -216,6 +216,8 @@ class AccountsMixin:
         for key, chip in self.pickup_chips.items():
             chip.set(key in sv.get("no_pickup", ()))
         self._load_tidy(sv)
+        if getattr(self, "reopen_var", None) is not None:  # 活动页“重新开放自动打开”按存档
+            self.reopen_var.set(sv.get(self.store.REOPEN_ON) is True)
         self._load_pet_filter(sv)
         self._load_pet_harvest(sv)
         self._load_uid(sv)

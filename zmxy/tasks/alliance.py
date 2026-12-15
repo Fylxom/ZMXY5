@@ -1,4 +1,9 @@
-"""联盟贡献：灵魂贡献 devoteId=1，每日 1 次。
+"""联盟贡献：灵魂贡献 devoteId=1，每日 1 次。贡献完顺带应战联盟Boss（用户 2026-12-15）。
+
+联盟Boss应战（客户端 v4850 UnionBossProxy.apply / UnionBossModule / ToolTopEffect 红点）：``applyBossCopy {}``，不花东西
+（花点券补齐人数的 ``applyBossCopyWithTicket`` 从不发）。能应战 = 盟主发起了挑战、在等人应战（进角信息 ``league.bossCopyStatus == -1``）
+且这个角色本周还没应战（``everyWeekSetting.leagueBossCopyCnt == 0``），周日不行（客户端：九灵元圣还在疗伤）。
+读不到这两个字段就不应战（结果里写明），不影响贡献。
 
 被顶号打断（recheck）：继续时重新进角读今日贡献次数，被打断的那次算了就是“今日已完成”，不会再贡献一次。"""
 
@@ -12,6 +17,7 @@ from .. import protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 
 ID = "alliance"
+R_APPLY = "scene.leagueHandler.applyBossCopy"
 READY_SECOND = 15 * 60 + 30  # 服务器 00:15 后再留 30 秒结算缓冲
 SETTLEMENT_WAIT = 30
 SETTLEMENT_LIMIT = 5 * 60
@@ -94,7 +100,32 @@ def _contribute(ctx: TaskContext, refreshed_day: datetime) -> TaskResult | None:
     return TaskResult(ID, SUBMITTED, f"贡献成功，今日 {new_count}/{cfg.daily_limit}")
 
 
-@task(ID, "联盟贡献", reads={p.ROUTE_LEAGUE_INFO}, writes={p.ROUTE_DEVOTE}, account_wide=True,
+def _boss_apply(ctx: TaskContext) -> tuple[str, bool]:
+    """能应战联盟Boss就应战一次。返回 (结果说明，空 = 没什么可说的；有没有被拒绝)。"""
+    league, weekly = state.league(ctx.info), state.weekly(ctx.info)
+    if league is None or not state.league_id(league) or ctx.stopped or ctx.winding:
+        return "", False
+    status = state.num(league.get("bossCopyStatus"))
+    applied = state.num(weekly.get("leagueBossCopyCnt", 0)) if isinstance(weekly, dict) else None
+    if status is None or applied is None or applied < 0:
+        return "联盟Boss：读不到应战状态，没有应战", False
+    if status != -1 or applied > 0:
+        return "", False  # 没发起挑战、已开打，或本周已应战
+    now = ctx.now
+    if now is None or datetime.fromtimestamp(now, state._CN).weekday() == 6:
+        return "", False
+    try:
+        reply = ctx.request(R_APPLY, {})
+    except p.AllianceError as exc:
+        return f"联盟Boss应战被拒绝：{exc}", True
+    week = reply.get("everyWeekSetting") if isinstance(reply, dict) else None
+    if isinstance(week, dict) and isinstance(ctx.info, dict):
+        ctx.info.setdefault("everyWeekSetting", {}).update(week)
+    ctx.log("联盟Boss已应战")
+    return "联盟Boss已应战", False
+
+
+@task(ID, "联盟贡献", reads={p.ROUTE_LEAGUE_INFO}, writes={p.ROUTE_DEVOTE, R_APPLY}, account_wide=True,
       defer_until=(0, 15), recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.config.devote_id != 1:
@@ -122,6 +153,10 @@ def run(ctx: TaskContext) -> TaskResult:
             result = _contribute(ctx, server)
             if result is None:
                 continue
+            note, refused = _boss_apply(ctx)
+            if note:
+                status = BLOCKED if refused else SUBMITTED if result.status == SKIPPED and note == "联盟Boss已应战" else result.status
+                result = replace(result, status=status, detail=f"{result.detail}；{note}")
             return replace(result, detail=f"{result.detail}；{clock}")
         except p.AllianceError as exc:
             if not _settling(exc):

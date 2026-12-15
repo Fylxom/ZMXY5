@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .. import core, results
 from ..taskdef import unpicked
-from ..tasks import boss_raid, fairy_flag_shop, last_rewards, limited_shop, pet_catch, time_boat, uid_lookup
+from ..tasks import boss_raid, fairy_flag_shop, last_rewards, limited_shop, pet_catch, speed_develop, time_boat, uid_lookup
 
 
 TITLE = "造梦西游5 日常助手"
@@ -43,13 +43,14 @@ def shown_name(account: Any) -> str:
 
 
 def weekly_auto_run_ids(weekly_run_ids: Iterable[str], counts: Mapping[str, str], reward_pending: bool) -> list[str]:
-    """自动配置后要执行的周常：次数大于 0、待领取上届奖励，以及按自身库存/余额判断的限时抢购和妖幡卷（没选商品就跳过）。"""
+    """自动配置后要执行的周常：次数大于 0、待领取上届奖励，以及按自身库存/余额判断的限时抢购和妖幡卷（没选商品就跳过）、
+    自己看领没领的养成福利。"""
     ids = []
     for tid in sorted(weekly_run_ids, key=core.display_rank):
         if tid == last_rewards.ID:
             if reward_pending:
                 ids.append(tid)
-        elif tid in (limited_shop.ID, fairy_flag_shop.ID):  # 不设次数框；任务内部按库存、账号限购和灵魂余额决定购买量
+        elif tid in (limited_shop.ID, fairy_flag_shop.ID, speed_develop.ID):  # 不设次数框；商店按库存、账号限购和灵魂余额决定购买量，福利看领没领
             ids.append(tid)
         elif tid in counts:
             text = counts[tid].strip()

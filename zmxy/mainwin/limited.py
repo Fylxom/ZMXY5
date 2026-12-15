@@ -45,7 +45,7 @@ class LimitedMixin:
         head.addWidget(self.exec_btns["limited:read"])
         head.addSpacing(8)
         head.addWidget(hint("按服务器时间和数据表档期，把过期的活动移到“已结束”并关掉开关（所有账号共用）；重新开放的移回上面，\n"
-                            "右边“重新开放自动打开”开着时，把当初因结束关掉的开关打开回来（关着就不动）。\n"
+                            "右边“重新开放自动打开”按存档设置：开着的存档把当初因结束关掉的开关打开回来（关着就不动）。\n"
                             "数据表换新版后，第一次执行有存档进角时顺带识别一次。\n"
                             "云梯、玄女战记、登录有礼、秋枫盛典（满级且奖励领完）按存档自己做没做完算，只关那个存档的开关。"))
         head.addSpacing(10)
@@ -55,7 +55,7 @@ class LimitedMixin:
         head.addWidget(self.limited_status, 1)
         head.addWidget(label("重新开放自动打开", 9))
         head.addSpacing(4)
-        self.reopen_var = Switch(self.store.reopen_on(), self._reopen_toggled)  # 默认关
+        self.reopen_var = Switch(self.store.reopen_on(self._acc(), self.slot), self._reopen_toggled)  # 按存档，默认关
         head.addWidget(self.reopen_var)
         page.addLayout(head)
         ended = self._limited_sig = self._ended_ids()
@@ -165,7 +165,7 @@ class LimitedMixin:
             self.store.switch_off(data.get("ended", ()))  # 档期已过的：开着的关掉（只在识别这一下，之后可以手动再打开）
             # 重新开放的移回“活动”块；开关默认不动（用户 2026-11-10），活动页开了“重新开放自动打开”才把当初因结束关掉的打开（用户 2026-12-08）
             reopened = before - set(data.get("ended", ()))
-            if reopened and self.store.reopen_on() and (opened := self.store.switch_on_reopened(reopened)):
+            if reopened and (opened := self.store.switch_on_reopened(reopened)):  # 只开了“重新开放自动打开”的存档
                 self._add_log("—", "系统", "info", "重新开放，已自动打开开关：" + "、".join(self.specs[t].title for t in opened if t in self.specs))
             self.store.save()
             self._build_limited()
@@ -182,10 +182,14 @@ class LimitedMixin:
                 self.store.save_cfg(acc, slot).setdefault("profile", {})[key] = flag
                 if flag:
                     self.store.switch_off([SAVE_END[key]], (acc, slot))  # 只关这个存档的开关，不锁定
-                elif self.store.reopen_on():  # 这个存档新一期又能做了：当初因做完关掉的打开回来
+                else:  # 这个存档新一期又能做了：它开了“重新开放自动打开”就把当初因做完关掉的打开回来
                     self.store.switch_on_reopened([SAVE_END[key]], (acc, slot))
         self.store.save()
 
     def _reopen_toggled(self) -> None:
-        self.store.data[self.store.REOPEN_ON] = self.reopen_var.get()
+        acc = self._acc()
+        if acc is None:
+            self.reopen_var.set(False)
+            return
+        self.store.set_reopen(acc, self.slot, self.reopen_var.get())
         self.store.save()

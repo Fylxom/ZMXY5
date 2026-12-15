@@ -45,11 +45,12 @@ python -m zmxy.cli [--raw] [--no-start] <命令> ...
 | `log [条数] --history` | 落盘的日志页记录（最近 3 天，含之前开过又关掉的几次程序；界面上日志页的“历史”）。程序重开过、要查之前发生了什么时用它；不能和 `--account/--task/--full` 一起用 |
 | `watch` | 持续推送新日志（会一直挂着，后台运行） |
 | `timer list` / `timer run 定时项` | 定时页各项（开关、设置、勾了哪些存档）/ 立即执行一项（等于定时页“立即执行”） |
-| `timer set 定时项 键=值…` | 定时页一行的设置：`on`、`at=07:30`（日常和活动、联盟贡献、上古蛮荒、周常）、`weekdays=[0,3]`（0=周一…6=周日，周常和世界Boss）、`growth`（按养成周）、`session=noon/evening/both`、`delay=分钟`（按开放时段的） |
+| `timer set 定时项 键=值…` | 定时页一行的设置：`on`、`at=07:30`（日常和活动、联盟贡献、上古蛮荒、周常、斗宠擂台竞猜）、`weekdays=[0,3]`（0=周一…6=周日，周常和世界Boss）、`growth`（按养成周）、`session=noon/evening/both`、`delay=分钟`（按开放时段的；斗宠擂台竞猜 `pet_cup_guess` 没有这两项，只填 at，要在 12:00–20:59，范围外照存但不执行，结果里会写“设定时间超出范围，不执行”） |
+| `timer set union_boss lead=分钟` | 联盟Boss定时只有这一项设置：开打前几分钟进场（0–10，开打前 10 分钟才能进场）；开打时间不用填，各存档进游戏时自动记下 |
 | `timer tick 定时项 账号 存档 on\|off` | “参加的存档”表里勾 / 取消一格（表里没有这一行会加上）；账号级定时项勾上 = 执行存档改成这个存档 |
 | `timer log [条数]` | 定时记录 |
-| `pref [键=值…]` | 全局开关：`reserve`（按养成周留次数）、`remind`（时光之舟次数提醒）、`jump`（执行后跳到日志）、`update_auto`（启动时检查更新）、`update_preview`（接收预览版）、`table_restart`（游戏更新后空闲时自动重启换新数据表，默认开）、`reopen`（活动页“重新开放自动打开”：识别到重新开放的活动，把当初因结束关掉的开关打开回来，默认关）；不写键 = 看现在的 |
-| `slot 账号 存档 [键=值…]` | 按存档的设置：`no_pickup=["spirit","exp"]`（不拾取，种类 spirit 灵魂 / exp 经验 / pet_exp 宠物经验 / potion 萝卜蓝瓶 / other 物品）、`tidy=true`、`tidy_every=N`（同物归库，0 = 全部做完后一次）；不写键 = 看现在的 |
+| `pref [键=值…]` | 全局开关：`reserve`（按养成周留次数）、`remind`（时光之舟次数提醒）、`jump`（执行后跳到日志）、`update_auto`（启动时检查更新）、`update_preview`（接收预览版）、`table_restart`（游戏更新后空闲时自动重启换新数据表，默认开）；不写键 = 看现在的 |
+| `slot 账号 存档 [键=值…]` | 按存档的设置：`no_pickup=["spirit","exp"]`（不拾取，种类 spirit 灵魂 / exp 经验 / pet_exp 宠物经验 / potion 萝卜蓝瓶 / other 物品）、`tidy=true`、`tidy_every=N`（同物归库，0 = 全部做完后一次）、`reopen=true`（活动页“重新开放自动打开”：这个存档识别到重新开放的活动，把当初因结束关掉的开关打开回来，默认关）；不写键 = 看现在的 |
 | `account add 键=值…` | 添加账号：`name`（备注名）、`username`（4399 账号）、`password`、`second_password`。这几个值原样当文字存（`password=1e5` 存的就是 `1e5`，不按 JSON 读）；清空写 `password=` |
 | `account edit 账号 键=值…` | 改账号资料（同上几个键） |
 | `account reset 账号 [存档] --yes` / `account delete 账号 --yes` | 重置设置（写存档 = 只重置这个存档）/ 删除账号：按这个 4399 账号记的设置（账号级任务、定时、狗卡名单、别的号选它当徒弟等）一起删掉，以后再添加回来是新的。不能撤销：先问用户，同意了才加 `--yes` |

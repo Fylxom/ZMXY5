@@ -11,7 +11,7 @@ from typing import Any
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from .. import core, globalcfg, netcheck, scheduling, servertime, timeplan, timerlog
+from .. import core, globalcfg, netcheck, runner, scheduling, servertime, timeplan, timerlog, unionplan
 from ..store import login_key, split_login
 from ..taskdef import unpicked
 from ..widgets import STATUS_LABEL, SUB, WARN, RButton, hbox, label, set_fg, set_tip, vbox
@@ -164,9 +164,18 @@ class TimersMixin:
     def _restore_pending(self) -> None:
         """启动后第一次看定时：把上次没开始的接回队列（还在同一场里的才要；账号被删了、过了这一场的丢掉）。"""
         self._pending_restored = True
+        runner.on_union = lambda user, slot, start: self.events.put(("union", (user, slot, start)))  # 进角时顺带记下联盟Boss开打时间
         names = self._requeue(self.store.data.get(self.PENDING))
         if names:
             self._timed_note("定时", "info", "上次程序关掉时还在排队的接着做：" + "、".join(names))
+
+    def _on_union(self, data: tuple[str, int, str | None]) -> None:
+        """执行任务时某个存档进角：记下它看到的联盟Boss开打时间（定时页“联盟Boss”按它到点，见 unionplan）。"""
+        user, slot, start = data
+        if unionplan.remember(globalcfg.section(self.store, globalcfg.UNION), globalcfg.retry_key(user, slot), start):
+            self.store.save()
+            if getattr(self, "global_view", False):
+                self.refresh_global_status()
 
     def _requeue(self, rows: Any) -> list[str]:
         if not isinstance(rows, list):
@@ -210,6 +219,7 @@ class TimersMixin:
         if self.timer_queue and not self._net_ready():
             self._save_pending()
             return  # 开机刚登录时网络常常还没连上：等联网再登录，不然必然失败、当天也不会再做
+        self.timer_queue.sort(key=lambda q: q[2] != globalcfg.UNION)  # 联盟Boss有时限：和别的定时一起排着时先做（用户 2026-12-15）
         waiting, started = [], set()
         for queued in self.timer_queue:
             acc, slot, tid = queued
@@ -227,6 +237,10 @@ class TimersMixin:
         """一个定时项到点：按时刻的每个账号排一项（同账号的几个存档在一次执行里依次做）；按开放时段的每个存档排一项（账号级每账号一项）。"""
         if item in globalcfg.CLOCK_ITEMS:
             return [(acc, None, globalcfg.queue_id(item)) for acc, _slots in globalcfg.targets(self.store, item)]
+        if item == globalcfg.UNION:  # 各存档各自的开打时间：只排到点的那几个
+            fire = set(globalcfg.union_fire(self.store))
+            return [(acc, slot, item) for acc, slots in globalcfg.targets(self.store, item) for slot in slots
+                    if globalcfg.retry_key(acc.get("username", ""), slot) in fire]
         full = timeplan.full(globalcfg.section(self.store, item), servertime.clock().strftime("%Y-%m-%d"))
         out, skipped = [], []
         for acc, slots in globalcfg.targets(self.store, item):

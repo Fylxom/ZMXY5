@@ -116,3 +116,14 @@ class PetBrawlPveTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RobotGateTests(unittest.TestCase):
+    def test_free_gate_lets_only_the_brawl_robot_copy_through_without_a_count(self):
+        """灵宠乱斗匹配到的人机局（PetBattleDungeonPve layerId -1）也走 enterPveWait：不吃万兽秘境次数，闸门放行；
+        别的关没读过次数照旧拦（免费次数用完再进会扣点券）。"""
+        rows = {"1000": {"id": 1000, "layerId": "-1"}, "2200101": {"id": 2200101, "layerId": 1}}
+        with mock.patch("zmxy.tasks.pet_brawl.data.row", side_effect=lambda name, key: rows.get(str(key))):
+            self.assertEqual(pve._free_gate({}, {"copyId": 1000}), pve.FIRST_CLEAR_FREE)
+            self.assertIsNone(pve._free_gate({}, {"copyId": 2200101}))
+

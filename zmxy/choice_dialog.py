@@ -299,6 +299,7 @@ class ChoiceDialog(ReadDialog):
         self.items = self._visible_items()
         self.picked = self._alias(self.picked, {v for v, _ in self.items})
         for chip in self.chips.values():
+            chip.hide()  # 先 hide：刚建的方块还没真正显示就拆，会变成桌面上的独立小窗口（见 widgets.clear_layout）
             chip.setParent(None)
             chip.deleteLater()
         self.chips = {v: self._chip(v, name) for v, name in self.items}
@@ -340,6 +341,7 @@ class ChoiceDialog(ReadDialog):
         self.items = self._visible_items()
         self.picked &= {v for v, _ in self.items}
         for chip in self.chips.values():
+            chip.hide()  # 先 hide：刚建的方块还没真正显示就拆，会变成桌面上的独立小窗口（见 widgets.clear_layout）
             chip.setParent(None)
             chip.deleteLater()
         self.chips = {v: self._chip(v, name) for v, name in self.items}

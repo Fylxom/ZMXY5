@@ -58,7 +58,7 @@ def save_result(store: Store, where: tuple[dict, int], result: TaskResult, regis
         if ended:
             store.switch_off(ended, where)  # 活动按存档完成：只关这个存档的开关，不锁定
         reopened = [tid for key, tid in SAVE_END.items() if result.profile.get(key) is False]
-        if reopened and store.reopen_on():  # 新一期又能做了：活动页开了“重新开放自动打开”就把当初关掉的打开
+        if reopened:  # 新一期又能做了：这个存档开了“重新开放自动打开”就把当初关掉的打开
             store.switch_on_reopened(reopened, where)
         changed = True
     return changed

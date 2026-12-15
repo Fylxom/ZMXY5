@@ -215,18 +215,38 @@ class BackgroundTests(unittest.TestCase):
         acc = self.store.accounts[0]
         self.store.save_cfg(acc, 2)["tasks"] = ["pet_elf", "cloud_ladder"]
         self.store.save_cfg(acc, 3)["tasks"] = ["pet_elf"]  # 用户自己没开
+        self.store.save_cfg(acc, 4)["tasks"] = ["cloud_ladder"]  # 这个存档没开“重新开放自动打开”
         self.store.data["limited"] = {"at": 0, "ended": []}
-        self.store.data[self.store.REOPEN_ON] = True
+        self.store.set_reopen(acc, 2, True)
+        self.store.set_reopen(acc, 3, True)
         with mock.patch.object(self.win, "_build_limited"), mock.patch.object(self.win, "on_select"):
             self.win._on_limited({"at": 1, "ended": ["cloud_ladder"]})
             self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf"])
             self.win._on_limited({"at": 2, "ended": []})  # 重新开放：开关开着 → 打开回来
         self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf", "cloud_ladder"])
         self.assertEqual(self.store.save_view(acc, 3)["tasks"], ["pet_elf"])
+        self.assertEqual(self.store.save_view(acc, 4)["tasks"], [])  # 按存档：没开的不动
+
+    def test_reopen_switch_follows_selected_save(self):
+        """活动页“重新开放自动打开”按存档：换存档时开关跟着变，点开关只改当前存档（用户 2026-12-15）。"""
+        acc = self.store.accounts[0]
+        self.win.current = 0
+        self.win.acc_slots[self.win._acc_key(acc)] = 2
+        self.win.on_select()
+        self.win.reopen_var.set(True)
+        self.win._reopen_toggled()
+        self.assertTrue(self.store.reopen_on(acc, 2))
+        self.assertFalse(self.store.reopen_on(acc, 3))
+        self.win.acc_slots[self.win._acc_key(acc)] = 3
+        self.win.on_select()
+        self.assertFalse(self.win.reopen_var.get())
+        self.win.acc_slots[self.win._acc_key(acc)] = 2
+        self.win.on_select()
+        self.assertTrue(self.win.reopen_var.get())
 
     def test_manually_reopened_switch_is_not_auto_reopened_later(self):
         tid = "double11_dog"
-        self.store.data[self.store.REOPEN_ON] = True
+        self.store.set_reopen(self.store.accounts[0], 2, True)
         self.win.current = 0
         self.win.acc_slots[self.win._acc_key(self.store.accounts[0])] = 2
         self.win.on_select()
@@ -245,8 +265,8 @@ class BackgroundTests(unittest.TestCase):
         acc = self.store.accounts[0]
         key = chapter_role.END
         task_id = rules.SAVE_END[key]
-        self.store.data[self.store.REOPEN_ON] = True
         self.store.save_cfg(acc, 2).update(tasks=[task_id], profile={})
+        self.store.set_reopen(acc, 2, True)
         self.win._on_save_end((acc, 2, {key: True}))
         self.assertEqual(self.store.save_view(acc, 2)["tasks"], [])
         self.win._on_save_end((acc, 2, {key: False}))
@@ -312,7 +332,19 @@ class BackgroundTests(unittest.TestCase):
         self.win.show_global()
         self.assertTrue(self.win.global_view)
         self.assertIs(self.win.stack.currentWidget(), self.win.pages["global"])
-        self.assertEqual(sorted(self.win.global_clocks), sorted(globalcfg.CLOCK_ITEMS))
+        self.assertEqual(sorted(self.win.global_clocks), sorted(globalcfg.AT_ITEMS))
+        cup, err = self.win.global_clocks["pet_cup_guess"], self.win.global_errors["pet_cup_guess"]
+        cup.set("09:00")  # 敲的时候不判断、不存
+        self.assertEqual(err.text(), "")
+        self.assertEqual(globalcfg.section(self.win.store, "pet_cup_guess")["at"], "20:00")
+        cup.on_leave()  # 离开输入框：照存，红字说明不执行
+        self.assertEqual(err.text(), "设定时间超出范围，不执行")
+        self.assertEqual(globalcfg.section(self.win.store, "pet_cup_guess")["at"], "09:00")
+        self.assertNotIn(err, [cup.parentWidget().layout().itemAt(i).widget() for i in range(cup.parentWidget().layout().count())]
+                         if cup.parentWidget() and cup.parentWidget().layout() else [])
+        cup.set("19:45")
+        cup.on_leave()
+        self.assertEqual(globalcfg.section(self.win.store, "pet_cup_guess")["at"], "19:45")
         self.win._save_session("pet_brawl", "noon")
         self.win._save_delay("pet_brawl", "abc")  # 写错的分钟数不覆盖
         self.win._save_delay("pet_brawl", "12")
@@ -391,7 +423,7 @@ class BackgroundTests(unittest.TestCase):
             field.set("3" if tid in ("ten_jue", "star_maze") else "0")
         with mock.patch.object(self.win, "_begin") as begin:
             self.win._run_weekly_all()
-        self.assertEqual([a.tasks for a in begin.call_args.args[0]], [("ten_jue",)])  # 星斗幻境有次数但没打开
+        self.assertEqual([a.tasks for a in begin.call_args.args[0]], [("speed_develop_gift",), ("ten_jue",)])  # 星斗幻境有次数但没打开；账号级养成福利没有开关
 
     def test_world_boss_growth_plan(self):
         """世界Boss定时开着“按养成周”：执行项选项里带 plan=growth、去掉次数框的次数；关着就照次数框。"""
@@ -755,8 +787,9 @@ class BackgroundTests(unittest.TestCase):
         self.assertNotIn(boss_raid.WORLD_ID, [s.id for s in reader.call_args.args[1]])
         self.assertFalse(reader.call_args.args[2])  # 没开按养成周：不留次数
         [accounts] = [c.args[0] for c in work.call_args_list]
-        self.assertEqual([(a.config.record_index + 1, a.tasks) for a in accounts], [(2, ("demon_tower", "fairy_flag_shop"))])  # 两个商店没有次数框，照手动规则每次都去
-        self.assertEqual(accounts[0].options["demon_tower"]["times"], 3)
+        self.assertEqual([(a.config.record_index + 1, a.tasks) for a in accounts],
+                         [(1, ("speed_develop_gift",)), (2, ("demon_tower", "fairy_flag_shop"))])  # 两个商店没有次数框，照手动规则每次都去；账号级养成福利在选的存档 1
+        self.assertEqual(accounts[1].options["demon_tower"]["times"], 3)
         self.assertEqual(self.store.accounts[0]["saves"]["2"]["options"]["star_maze"]["times"], 0)
 
     def _at(self, h, m):

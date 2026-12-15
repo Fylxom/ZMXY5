@@ -15,7 +15,8 @@
 * 不等：请求之间不加间隔、不模仿真人耗时（用户 2026-12-04：没明确要求等的都不等）；只有服务器明确拒绝“请勿频繁请求”
   （= 没执行）时隔 ``BUSY_WAIT`` 秒重发，最多 ``RETRIES`` 次。
   - 一次性的点（``receiveNum`` 1）领过就算通关；普通点（-1）有记录就算走过。
-* 顺序：在已解锁、没通关的点里先走消耗少的（普通 8 → 精英 16 → 牛金牛 24），同价按 id；残页不够下一个点就停。
+* 顺序（用户 2026-12-15 定）：先沿主路一直走到最后一关（消耗最多的点，现为牛金牛 24），再按 id 顺序走支路、打支路尽头的
+  精英（支路2 → 支路4 → 支路3）；残页不够下一个点就停，留着下次接着走，不拿去走别的点。
 * 全部通关后（说明“全部通关后可任意选取普通寻宝点消耗残页进行寻宝”）：一律用剩下的残页在普通点继续寻宝（每次随机得一个道具），
   直到不够一次（用户 2026-12-05：都是用完残页，不要选择）。
 * 每日寻宝任务（``RelicTask``，本期 activityId）：info.quest 里 status==2 的 ``commitQuest {qId}``（RelicTreasureMediator 直接 commit，
@@ -113,10 +114,23 @@ def unlocked(rows: Mapping[int, Mapping[str, Any]], progress: Mapping[int, Any])
     return out
 
 
+def boss_path(rows: Mapping[int, Mapping[str, Any]]) -> set[int]:
+    """最后一关（消耗最多的点，同价取 id 大的；现为主路噩梦·牛金牛）和通到它的整条路（顺着 prevId 往回找）。"""
+    if not rows:
+        return set()
+    cur: int | None = max(rows, key=lambda i: (state.num(rows[i].get("count")) or 0, i))
+    out: set[int] = set()
+    while cur in rows and cur not in out:
+        out.add(cur)
+        cur = state.num(rows[cur].get("prevId"))
+    return out
+
+
 def next_point(rows: Mapping[int, Mapping[str, Any]], progress: Mapping[int, Any]) -> int | None:
-    """下一个要走的点：已解锁、没通关的里面消耗最少的，同价按 id。全部通关 = None。"""
+    """下一个要走的点：已解锁、没通关的里面，先走通到最后一关那条路上的，其余按 id（支路依次走到精英）。全部通关 = None。"""
     todo = [i for i in unlocked(rows, progress) if not _done(rows[i], progress.get(i))]
-    return min(todo, key=lambda i: (state.num(rows[i].get("count")) or 0, i), default=None)
+    main = boss_path(rows)
+    return min(todo, key=lambda i: (i not in main, i), default=None)
 
 
 def all_cleared(rows: Mapping[int, Mapping[str, Any]], progress: Mapping[int, Any]) -> bool:

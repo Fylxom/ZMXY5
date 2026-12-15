@@ -34,20 +34,14 @@ class LimitedShopTests(unittest.TestCase):
         ]
         self.table = mock.patch.object(shop.state, "table_rows", return_value=self.rows)
         self.table.start()
-        self.welfare = mock.patch.object(shop.state, "row", return_value={"welfareId": 21})
-        self.welfare.start()
 
     def tearDown(self):
         self.table.stop()
-        self.welfare.stop()
 
     def test_buys_only_current_soul_offers_and_uses_client_protocol(self):
         balance = {"value": 50000}
 
         def server(route, body):
-            if route == shop.R_CLAIM_GIFT:
-                self.assertEqual(body, {"giftId": 21, "giftKey": "SpeedDevelop"})
-                return {"actFreeGifts": {"SpeedDevelop": {"21": 1}}}
             if route == shop.R_INFO:
                 self.assertEqual(body, {"shopIds": [9001, 9002]})
                 return {"data": {"9001": 5, "9002": 5}}
@@ -62,7 +56,7 @@ class LimitedShopTests(unittest.TestCase):
         self.assertEqual(conn.bodies("buyGlobalLimitShop"), [
             {"shopId": 9001, "count": 1}, {"shopId": 9002, "count": 1},
         ])
-        self.assertEqual(conn.bodies("getActFreeGift"), [{"giftId": 21, "giftKey": "SpeedDevelop"}])
+        self.assertFalse(conn.bodies("getActFreeGift"))  # 养成福利 12-15 拆成账号级任务 speed_develop_gift
         self.assertIn("法宝洗炼石×1", result.detail)
         self.assertIn("周年礼包×1", result.detail)
 
@@ -88,8 +82,6 @@ class LimitedShopTests(unittest.TestCase):
         rows = [offer(9001, "商品一", maximum=2), offer(9002, "商品二", maximum=1)]
         with mock.patch.object(shop.state, "table_rows", return_value=rows):
             def server(route, body):
-                if route == shop.R_CLAIM_GIFT:
-                    return {}
                 if route == shop.R_INFO:
                     return {"data": {"9001": 8, "9002": 8}}
                 return {"shopId": body["shopId"], "remain": 7}
@@ -105,8 +97,6 @@ class LimitedShopTests(unittest.TestCase):
 
     def test_missing_stock_blocks_that_item_without_guessing(self):
         def server(route, body):
-            if route == shop.R_CLAIM_GIFT:
-                return {}
             return {"data": {}} if route == shop.R_INFO else {}
 
         conn = Fake(server)
@@ -118,7 +108,7 @@ class LimitedShopTests(unittest.TestCase):
     def test_insufficient_spirit_skips_purchase(self):
         conn = Fake(lambda route, body: {"data": {"9001": 1, "9002": 1}} if route == shop.R_INFO else {})
         result = run("limited_time_shop", conn, {"spirit": 9999}, now=self.NOW)
-        self.assertEqual(result.status, "submitted", result.detail)
+        self.assertEqual(result.status, "skipped", result.detail)
         self.assertFalse(conn.bodies("buyGlobalLimitShop"))
         self.assertIn("灵魂不足", result.detail)
 
@@ -126,14 +116,11 @@ class LimitedShopTests(unittest.TestCase):
         conn = Fake()
         result = run("limited_time_shop", conn, {"spirit": 50000}, now=None)
         self.assertEqual(result.status, "blocked", result.detail)
-        self.assertEqual(conn.bodies("getActFreeGift"), [{"giftId": 21, "giftKey": "SpeedDevelop"}])
         self.assertFalse(conn.bodies("getLimitShopInfo"))
         self.assertFalse(conn.bodies("buyGlobalLimitShop"))
 
     def test_uncertain_purchase_is_not_retried(self):
         def server(route, body):
-            if route == shop.R_CLAIM_GIFT:
-                return {}
             if route == shop.R_INFO:
                 return {"data": {"9001": 1, "9002": 1}}
             raise TimeoutError("lost response")
@@ -147,8 +134,6 @@ class LimitedShopTests(unittest.TestCase):
         calls = []
 
         def server(route, body):
-            if route == shop.R_CLAIM_GIFT:
-                return {}
             if route == shop.R_INFO:
                 return {"data": {"9001": 1, "9002": 1}}
             calls.append(body["shopId"])
@@ -165,25 +150,8 @@ class LimitedShopTests(unittest.TestCase):
     def test_task_is_registered_as_a_weekly_purchase_with_guarded_route(self):
         spec = core.load_tasks()[shop.ID]
         self.assertEqual(spec.group, "周常")
-        self.assertEqual(spec.writes, frozenset({shop.R_BUY, shop.R_CLAIM_GIFT}))
+        self.assertEqual(spec.writes, frozenset({shop.R_BUY}))
         self.assertEqual(spec.spends, frozenset({shop.R_BUY}))
-
-    def test_claims_welfare_even_when_there_are_no_active_shop_offers(self):
-        with mock.patch.object(shop.state, "table_rows", return_value=[]):
-            conn = Fake(lambda route, body: {})
-            result = run("limited_time_shop", conn, {"spirit": 50000}, now=self.NOW)
-        self.assertEqual(result.status, "submitted", result.detail)
-        self.assertEqual(conn.bodies("getActFreeGift"), [{"giftId": 21, "giftKey": "SpeedDevelop"}])
-        self.assertFalse(conn.bodies("buyGlobalLimitShop"))
-
-    def test_does_not_claim_welfare_again_when_auth_record_says_claimed(self):
-        with mock.patch.object(shop.state, "table_rows", return_value=[]):
-            conn = Fake()
-            with mock.patch.object(shop, "_gift_claimed", return_value=True):
-                result = run("limited_time_shop", conn, {"spirit": 50000}, now=self.NOW)
-        self.assertEqual(result.status, "skipped", result.detail)
-        self.assertFalse(conn.bodies("getActFreeGift"))
-        self.assertIn("养成福利本周已领取", result.detail)
 
 
 if __name__ == "__main__":

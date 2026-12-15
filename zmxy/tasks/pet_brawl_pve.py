@@ -27,12 +27,10 @@ import random
 
 from .. import data, dungeon, guard, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
-from .pet_brawl import R_INFO  # getPetPVPInfo，PvE 带 type 2
+from .pet_brawl import R_INFO, is_robot  # getPetPVPInfo，PvE 带 type 2
+from .pet_brawl import R_PVE_END as R_END, R_PVE_ENTER as R_ENTER, R_PVE_START as R_START
 
 ID = "pet_brawl_pve"
-R_ENTER = "scene.petPvpHandler.enterPveWait"
-R_START = "scene.petPvpHandler.startPveBattle"
-R_END = "scene.petPvpHandler.endPveBattle"
 WIN = 5
 # 每局合计约 2–4 秒（用户 2026-11-19 定：原来 4–8 + 18–32 秒太慢；11-18、11-19 真机按原来的等待报赢都正常结算）。
 # 服务器要是嫌太快拒绝或结算不是胜，任务会停下（打输不扣次数），再把这两个调回去
@@ -98,6 +96,8 @@ def _free_gate(info, body) -> int | None:
     按任务刚读的 petPve 算剩几次；没读过 → None（闸门拒绝）。首通的关不吃次数，不拦。"""
     pve = info.get(INFO_KEY) if isinstance(info, dict) else None
     cid = body.get("copyId") if isinstance(body, dict) else None
+    if is_robot(cid):  # 灵宠乱斗匹配到的人机局（服务器配的）：不吃万兽秘境次数，客户端也不弹买次数
+        return FIRST_CLEAR_FREE
     if not isinstance(pve, dict) or state.num(cid) is None:
         return None
     if not passed(pve, cid):

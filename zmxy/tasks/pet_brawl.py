@@ -23,6 +23,7 @@ v4811 起斗神大会每场也给乱斗币（真机 +3），和灵宠乱斗共�
 
 from __future__ import annotations
 
+import random
 import sys
 import threading
 import time
@@ -44,12 +45,19 @@ R_SET_PET = "room.petPvpRoomHandler.setPetPvpWaitPet"  # 摆阵阶段换上阵�
 R_INFO = "scene.petPvpHandler.getPetPVPInfo"  # 客户端打开灵宠乱斗界面时先发，服务器据此初始化
 PREPARE, STAGE, FINISH = "onPrepareCreateOnlineCopy", "onPetPvpBtlChangeState", "onPetPVPFinish"
 MATCH_RESULT, EXIT, ABNORMAL = "onPVPMatchResult", "onPetPvpBtlExit", "onCopyAbnormal"
-ROUTES = (PREPARE, STAGE, FINISH, MATCH_RESULT, EXIT, ABNORMAL)
+ROBOT = "onPetPVPMatchRobot"  # v4850 起匹配会配到人机：推送（或 matchStart 响应）带 pvpRobot、copyId，客户端改走万兽秘境那套请求
+ROUTES = (PREPARE, STAGE, FINISH, MATCH_RESULT, EXIT, ABNORMAL, ROBOT)
+R_PVE_ENTER = "scene.petPvpHandler.enterPveWait"  # 人机局（和万兽秘境共用）：进场 {copyId}
+R_PVE_START = "scene.petPvpHandler.startPveBattle"  # 每局开打 {}
+R_PVE_END = "scene.petPvpHandler.endPveBattle"  # 每局上报 {btlResult, hps}；响应 finish 为真 = 整场结算
+ROBOT_LAYER = -1        # PetBattleDungeonPve 里人机局那一行（id 1000“PVP人机”）的 layerId
 # 排查“对手中途逃跑”有没有信号：客户端监听、可能跟房间进出有关的推送，收到只整条写日志、不处理（2026-11-17 加）
 JOIN = "onPlayerJoinWaitingRoom"  # 和匹配结果同时到：room.players 带双方全部出战宠物 btlPets（含战力），这时还没进房
 WATCH = ("onPlayerChangeStatus", "onPlayerLeaveWaitingRoom", JOIN, "onKickOutWaitingRoom", "onExitMap")
 PET_BRAWL_DUNGEONS = {2000101, 2000201}  # v4760 LevelConfigVO.isPetBrawl()
 KEY = "addPetPvpM"      # everyDaySetting：今日已得乱斗币
+# 斗神大会结算也给乱斗币（客户端 GameOverView 斗神那段显示“乱斗币+addPetBtlM”），和乱斗共用这个每日上限：
+# 真机 2026-12-15 账号1 存档2 先打了 3 场斗神，灵宠乱斗开打前这里已经是 12。所以乱斗开打前就可能离上限不远，甚至已满
 MATCH_WAIT = 300.0      # 匹配最长等待（用户指定）
 MATCH_RETRY_MAX = 2     # 每场匹配超时后最多重试次数（加上首次，最多匹配 3 次）
 MATCH_TOTAL = 1200.0    # 一场（含 5 回合）最长时间
@@ -84,6 +92,52 @@ class Escape(dungeon.Stop):
     def __init__(self, message: str, uid: str = "") -> None:
         super().__init__(message)
         self.uid = uid
+
+
+def is_robot(cid) -> bool:
+    """copyId 是不是灵宠乱斗的人机局（PetBattleDungeonPve 里 layerId -1 的那一行）。只进这一种：万兽秘境的关免费次数用完会扣点券。"""
+    try:
+        row = data.row("PetBattleDungeonPve", state.num(cid) if state.num(cid) is not None else "")
+    except data.DataError:
+        return False
+    return isinstance(row, dict) and state.num(row.get("layerId")) == ROBOT_LAYER
+
+
+def robot_match(ctx: TaskContext, msg) -> tuple[str, int | None]:
+    """匹配到人机（客户端 v4850 PetBrawlManager.enterPveRobot → enterPveWait(copyId, pvpRobot)）：和万兽秘境一样
+    enterPveWait {copyId} → 每局 startPveBattle / endPveBattle，人机没有对手客户端上报，每局直接报赢；
+    结算（finish）客户端当成 onPetPVPFinish 处理，里面有 addPetBtlM 和 everyDaySetting。返回同 one_match。
+    真机 2026-12-15（账号1 存档2，13:29，每局故意报输连打 5 场）：5 场全是人机，都在 matchStart 的响应里直接给
+    {'pvpRobot': 1, 'copyId': 1000, 'dungeonId': 2000201}（不等推送）；一场约 10 秒；人机局报输结算 winType 0、addScore 0
+    （积分不掉），乱斗币照给输的那份（+5，到上限后 +0），failProtect 每场减 1。连败是不是配人机的条件没测出来（第 1 场就是人机）。"""
+    from . import pet_brawl_pve as pve  # 万兽秘境的座位（hps 顺序）和每局等待，真机验证过报赢能结算
+    cid = state.num(state.find(msg, "copyId", depth=2))
+    if not is_robot(cid):
+        raise dungeon.Stop(f"匹配到人机，但 copyId={cid} 不是数据表里的人机局，未进入：{str(msg)[:200]}")
+    ctx.log(f"灵宠乱斗：匹配到人机（copyId {cid}），每局直接报赢")
+    ctx.engage(True)
+    try:
+        ctx.request(R_PVE_ENTER, {"copyId": cid})
+        for n in range(1, pve.ROUND_MAX + 1):
+            if not ctx.sleep(random.uniform(*pve.WAIT_DELAY), background=False) or ctx.stopped:
+                raise dungeon.Stop("已被用户停止")
+            start = ctx.request(R_PVE_START, {})
+            session = state.num(state.find(start, "session", depth=2))
+            if session is None or session <= 0:
+                raise dungeon.Stop(f"人机第 {n} 局开打响应里没有 session，认不出座位，未上报：{str(start)[:200]}")
+            if not ctx.sleep(random.uniform(*pve.FIGHT_DELAY), background=False) or ctx.stopped:
+                raise dungeon.Stop("已被用户停止")
+            body = {"btlResult": WIN, "hps": pve.hps(session, round(random.uniform(*pve.HP_LEFT), 3))}
+            reply = ctx.request(R_PVE_END, body)
+            ctx.log(f"灵宠乱斗：人机第 {n} 局（session {session}）报赢，响应 {str(reply)[:160]}")
+            if state.find(reply, "finish", depth=2):
+                win, add = state.num(state.find(reply, "winType", depth=2)), state.num(state.find(reply, "addPetBtlM", depth=2))
+                if win not in (1, 3):
+                    raise dungeon.Stop(f"人机局报赢后结算不是胜（winType={win}）：{str(reply)[:300]}")
+                return f"人机局打了 {n} 回合，乱斗币+{add if add is not None else '?'}", state.used(reply, KEY)
+        raise dungeon.Stop(f"人机局打满 {pve.ROUND_MAX} 局还没结算")
+    finally:
+        ctx.engage(False)
 
 
 def open_panel(ctx: TaskContext) -> dict:
@@ -345,6 +399,9 @@ class _Match:
                 uid = str(other.get("uid") or other.get("playerId") or "")
                 raise Escape(f"匹配到 {other.get('name') or ''}（UID {uid}）：{why}，开局前离开", uid)
             return None
+        if route == ROBOT and not self.matched:
+            self.matched = True  # 已经配上了：停下时不再发取消匹配
+            return robot_match(self.ctx, b)
         if route == MATCH_RESULT:  # 匹配成功（对手 UID 在 targetUid；整队在同时到的 JOIN 推送里，上面已经看过）
             return None
         if route == PREPARE:
@@ -476,6 +533,8 @@ def one_match(ctx: TaskContext, uid: str, blacklist: str = "") -> tuple[str, int
     body = {"blacklist": blacklist} if blacklist else {}  # 斗神客户端带上一个对手（PvpMatchProxy.blacklist）；乱斗真机 12-01 带了服务器照收、不报错，避不避开没法确认
     reply = match_start.start(ctx, R_START, body)  # 逃跑禁赛抛 Banned：交给执行器过几分钟再重跑
     ctx.log(f"灵宠乱斗：已发起匹配，响应 {str(reply)[:160]}，等待服务器推送…")
+    if isinstance(reply, dict) and reply.get("pvpRobot"):  # 客户端 startMatchpBack：响应里就带人机，直接进人机局
+        return robot_match(ctx, reply)
     start = time.monotonic()
     beat, done = [start], threading.Event()
     threading.Thread(target=watchdog, args=(ctx, threading.get_ident(), beat, done), daemon=True).start()
@@ -641,7 +700,7 @@ def _gate(ctx: TaskContext) -> tuple[int, int, int] | TaskResult:
     return cap, got, uid
 
 
-@task(ID, "灵宠乱斗", keys={"idle"}, reads={R_INFO}, writes={R_START, R_CANCEL, R_READY, R_LOADED, R_RESULT, R_SET_PET}, group="周常", long_running=True, recheck=True,
+@task(ID, "灵宠乱斗", keys={"idle"}, reads={R_INFO}, writes={R_START, R_CANCEL, R_READY, R_LOADED, R_RESULT, R_SET_PET, R_PVE_ENTER, R_PVE_START, R_PVE_END}, group="周常", long_running=True, recheck=True,
       force_warning="正在进行的这一场不会结算，服务器可能把它当成中途退出。")
 def run(ctx: TaskContext) -> TaskResult:
     gate = _gate(ctx)

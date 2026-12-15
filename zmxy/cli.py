@@ -29,7 +29,7 @@
   recognize 账号 存档             活动页“识别结束活动”
   choices 账号 存档 任务 [--read] 选择框里能选什么（值和名字）、开关、现在选的；--read 先登录读角色信息
   pref    [键=值…]                全局开关：reserve、remind、jump、update_auto、update_preview、table_restart
-  slot    账号 存档 [键=值…]      按存档的设置：no_pickup（不拾取）、tidy、tidy_every（同物归库）
+  slot    账号 存档 [键=值…]      按存档的设置：no_pickup（不拾取）、tidy、tidy_every（同物归库）、reopen（重新开放自动打开）
   account add 键=值… | edit 账号 键=值… | delete 账号 --yes | reset 账号 [存档] --yes
                                   键：name、username、password、second_password（值原样当文字，不按 JSON 读；清空写 键=）
   phone   [账号…] [--dir 文件夹]  导出手机技能（不写 = 全部账号；默认放“下载”，--dir 换位置并记住）

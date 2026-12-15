@@ -20,7 +20,7 @@ from typing import Any, Callable
 from PySide6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
 from PySide6.QtWidgets import QApplication
 
-from .. import core, cli, globalcfg
+from .. import core, cli, globalcfg, timeplan
 from ..widgets import STATUS_LABEL
 from .parts import bring_front
 from .rules import Job, apply_sets, has_weekly_switch, run_items, shown_name, task_on, weekly_items, weekly_plan, weekly_reads
@@ -561,7 +561,8 @@ class ControlMixin:
             raise CtlError(str(exc))
         said = [f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in sets.items()]
         self._ctl_timer_saved()
-        return {"result": f"{globalcfg.TITLES[item]}：" + "、".join(said), "timer": self._ctl_timer_row(item)}
+        note = timeplan.cup_note(globalcfg.section(self.store, item)) if item == timeplan.CUP else ""
+        return {"result": f"{globalcfg.TITLES[item]}：" + "、".join(said) + (f"（{note}）" if note else ""), "timer": self._ctl_timer_row(item)}
 
     def _ctl_timer_tick(self, item: str, args: dict[str, Any]) -> dict[str, Any]:
         """“参加的存档”表里勾 / 取消一格（表里没有这一行就加上）。账号级的勾 = 开着 + 执行存档改成这一格的存档。"""
@@ -761,7 +762,7 @@ class ControlMixin:
         """limited._on_limited 调：识别的结果回给等着的客户端。"""
         if isinstance(data, dict):
             ended = [self._title(t) for t in data.get("ended", ())]
-            self._ctl_notify(("recognize",), {"result": "已结束的活动：" + ("、".join(ended) or "无") + "（开着的已关掉；重新开放的" + ("已把当初关掉的打开" if self.store.reopen_on() else "不会自动打开，可用 pref reopen=true") + "）"})
+            self._ctl_notify(("recognize",), {"result": "已结束的活动：" + ("、".join(ended) or "无") + "（开着的已关掉；重新开放的：开了“重新开放自动打开”的存档已把当初关掉的打开，其余不动，按存档用 slot 账号 存档 reopen=true）"})
         else:
             self._ctl_notify(("recognize",), {"error": f"识别失败：{data}"})
 
@@ -854,8 +855,7 @@ class ControlMixin:
 
     # ---- 全局开关、存档设置
     PREFS = {"reserve": "按养成周留次数（周常页）", "remind": "时光之舟次数提醒", "jump": "执行后跳到日志",
-             "update_auto": "启动时自动检查更新", "update_preview": "接收预览版", "table_restart": "游戏更新后自动重启",
-             "reopen": "活动重新开放自动打开开关（活动页）"}
+             "update_auto": "启动时自动检查更新", "update_preview": "接收预览版", "table_restart": "游戏更新后自动重启"}
     UPDATE_PREFS = {"update_auto": ("auto", True), "update_preview": ("preview", False),
                     "table_restart": ("table_restart", True)}  # 存在设置的 update 里：键、没存过时的值
 
@@ -869,10 +869,6 @@ class ControlMixin:
         for k, v in sets.items():
             if k in switches:
                 switches[k].set(v)
-            elif k == "reopen":
-                self.store.data[self.store.REOPEN_ON] = v
-                if hasattr(self, "reopen_var"):
-                    self.reopen_var.set(v)
             else:
                 self._update_cfg()[self.UPDATE_PREFS[k][0]] = v
         if sets:
@@ -880,13 +876,13 @@ class ControlMixin:
             self.refresh_reserve()
             self.refresh_boat()
         now = {k: switches[k].get() for k in switches}
-        now["reopen"] = self.store.reopen_on()
         for k, (key, default) in self.UPDATE_PREFS.items():
             now[k] = self._update_cfg().get(key, default) is True
         return {"result": "\n".join(f"{k} = {'开' if now[k] else '关'}  {t}" for k, t in self.PREFS.items())}
 
     def _ctl_slotcfg(self, args: dict[str, Any], sock: QTcpSocket) -> dict[str, Any]:
-        """按存档的两项：不拾取（no_pickup=[种类…]）、同物归库（tidy=true/false，tidy_every=每几个任务归一次，0 = 做完后一次）。"""
+        """按存档的：不拾取（no_pickup=[种类…]）、同物归库（tidy=true/false，tidy_every=每几个任务归一次，0 = 做完后一次）、
+        活动页“重新开放自动打开”（reopen=true/false）。"""
         from .. import pickup
         acc, slot = self._ctl_acc(args), self._ctl_slot(args)
         sets = args.get("set") or {}
@@ -897,14 +893,14 @@ class ControlMixin:
             if k == "no_pickup":
                 if not isinstance(v, list) or not all(x in kinds for x in v):
                     raise CtlError("no_pickup 要写成 [\"spirit\",\"exp\"]，种类：" + "、".join(f"{k}（{t}）" for k, t in pickup.OPTIONS))
-            elif k == "tidy":
+            elif k in ("tidy", "reopen"):
                 if not isinstance(v, bool):
-                    raise CtlError("tidy 要是 true / false")
+                    raise CtlError(f"{k} 要是 true / false")
             elif k == "tidy_every":
                 if not isinstance(v, int) or isinstance(v, bool) or v < 0:
                     raise CtlError("tidy_every 是 0 以上的整数（0 = 全部做完后归一次）")
             else:
-                raise CtlError("能改的：no_pickup、tidy、tidy_every")
+                raise CtlError("能改的：no_pickup、tidy、tidy_every、reopen")
         if sets:  # 只是查看就不建这个存档的设置
             sv = self.store.save_cfg(acc, slot)
             tidy = dict(sv.get("tidy") if isinstance(sv.get("tidy"), dict) else {"on": False, "every": 0})
@@ -916,12 +912,15 @@ class ControlMixin:
                 tidy["every"] = sets["tidy_every"]
             if "tidy" in sets or "tidy_every" in sets:
                 sv["tidy"] = tidy
+            if "reopen" in sets:
+                self.store.set_reopen(acc, slot, sets["reopen"])
             self._ctl_changed(acc)
         sv = self.store.save_view(acc, slot)
         picked = [kinds[x] for x in sv.get("no_pickup", ()) if x in kinds]
         t = sv.get("tidy") if isinstance(sv.get("tidy"), dict) else {}
         return {"result": f"{self.store.label(acc)} · 存档 {slot}\n不拾取：{'、'.join(picked) or '无'}\n"
-                          f"同物归库：{'开' if t.get('on') else '关'}（每 {t.get('every', 0)} 个任务一次，0 = 全部做完后）"}
+                          f"同物归库：{'开' if t.get('on') else '关'}（每 {t.get('every', 0)} 个任务一次，0 = 全部做完后）\n"
+                          f"重新开放自动打开（活动页）：{'开' if sv.get(self.store.REOPEN_ON) is True else '关'}"}
 
     # ---- 账号
     def _ctl_account(self, args: dict[str, Any], sock: QTcpSocket) -> dict[str, Any]:

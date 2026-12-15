@@ -150,8 +150,11 @@ class StoreTests(unittest.TestCase):
         s.accounts.append(a)
         s.save_cfg(a, 1).update(tasks=["cloud_ladder", "pet_elf"])
         s.save_cfg(a, 2).update(tasks=["pet_elf"])  # 用户自己关的云梯
-        self.assertFalse(s.reopen_on())  # 默认关
+        self.assertFalse(s.reopen_on(a, 1))  # 默认关
         s.switch_off(["cloud_ladder"])
+        self.assertEqual(s.switch_on_reopened(["cloud_ladder"]), [])  # 没开“重新开放自动打开”的存档不动
+        s.set_reopen(a, 1, True)
+        s.set_reopen(a, 2, True)
         self.assertEqual(s.switch_on_reopened(["cloud_ladder", "mid_autumn_bobing"]), ["cloud_ladder"])
         self.assertEqual([s.save_view(a, 1)["tasks"], s.save_view(a, 2)["tasks"]], [["pet_elf", "cloud_ladder"], ["pet_elf"]])
         self.assertNotIn(s.ENDED_OFF, s.save_view(a, 1))

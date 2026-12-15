@@ -9,8 +9,9 @@
   当天过了时刻、今天还没到过点就到点（关机错过当天开机补做）；"done" = 日期。刚打开 / 改时间时已经过了的不补做（settle）。
   登录时网络失败：当天过 CLOCK_RETRY 分钟再试，按 “登录名#存档” 各记各的（"retry"），只重做失败的那个存档（存档空着 = 这个账号的账号级部分）。
   2026-11-16 00:15 联盟贡献 12 个号同时连不上 4399，原来按时刻的不重试，当天就没做。
-* 按开放时段（timeplan.TIMER_IDS）：斗神大会、灵宠乱斗、通天河三项、世界Boss、两个报名。时间设置 = "session"、"delay"
+* 按开放时段（timeplan.TIMER_IDS）：斗神大会、灵宠乱斗、通天河三项、世界Boss、斗宠擂台竞猜、两个报名。时间设置 = "session"、"delay"
   （世界Boss另有 "weekdays"），到点规则见 timeplan；"done" = {"day", "windows"}；登录时网络失败按 “登录名#存档” 各自约重试（"retry"）。
+* 联盟Boss（unionplan.ID）：各存档按自己联盟的开打时间（执行任务进角时记下的），开打前 "lead" 分钟进场，见 unionplan。
 账号级任务（联盟贡献、通天河、世界Boss）每个账号做一次，存档就是页面上它自己“选存档”选的：表里勾在哪个存档那一行，
 界面就把页面上的选存档改成那个存档（只有一处设置），所以这里只存 {"on"}。
 上古蛮荒单独定时（小号常常只做联盟贡献和它）：关卡用周常页选的，次数进角后现算（ancient 的 plan）；“周常”定时跳过它接管的存档（covers）。
@@ -25,7 +26,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
-from . import servertime, state, timeplan
+from . import servertime, state, timeplan, unionplan
 from .store import Store, login_key, parse_clock, split_login
 
 DAILY, ALLIANCE, ANCIENT, WEEKLY = "daily_run", "alliance", "ancient_wilderness", "weekly_run"
@@ -33,16 +34,18 @@ ANCIENT_WEEK = 1  # 上古蛮荒的次数留给装备宝石养成周（state.GRO
 WORLD_WEEK = 4  # 世界Boss的次数留给翅膀光环养成周（同 boss_raid.RESERVE_WEEK）
 CLOCK_ITEMS = (DAILY, ALLIANCE, ANCIENT, WEEKLY)
 GROWTH_ITEMS = (ANCIENT, WEEKLY, timeplan.WORLD)  # 有“按养成周”开关的（世界Boss按开放时段到点，不等更新：开始那天没更新这一场就不打）
-ITEMS = (DAILY, ALLIANCE, ANCIENT, WEEKLY, timeplan.WORLD, "pvp_match", "pet_brawl", *timeplan.TONGTIAN, *timeplan.APPLY_TASKS)  # 页面上的顺序
+UNION = unionplan.ID
+ITEMS = (DAILY, ALLIANCE, ANCIENT, WEEKLY, timeplan.WORLD, UNION, "pvp_match", "pet_brawl", *timeplan.TONGTIAN, timeplan.CUP, *timeplan.APPLY_TASKS)  # 页面上的顺序
 COLUMNS = (DAILY, WEEKLY, ALLIANCE, ANCIENT, *(i for i in ITEMS if i not in (DAILY, WEEKLY, ALLIANCE, ANCIENT)))  # “参加的存档”表的列：日常、周常挨着
-WIDE_ITEMS = (ALLIANCE, timeplan.WORLD, *timeplan.TONGTIAN)  # 账号级：只选账号
+WIDE_ITEMS = (ALLIANCE, timeplan.WORLD, *timeplan.TONGTIAN, timeplan.CUP)  # 账号级：只选账号
 TITLES = {DAILY: "日常和活动", ALLIANCE: "联盟贡献", ANCIENT: "上古蛮荒", WEEKLY: "周常", "pvp_match": "斗神大会", "pet_brawl": "灵宠乱斗",
-          timeplan.WORLD: "世界Boss", "tongtian_hire": "通天河·报名雇佣", "tongtian_escort": "通天河·护送经书",
-          "tongtian_consult": "通天河·请教", "arena_apply": "竞技场报名", "pet_arena_apply": "斗宠大会报名"}
+          timeplan.WORLD: "世界Boss", UNION: "联盟Boss", "tongtian_hire": "通天河·报名雇佣", "tongtian_escort": "通天河·护送经书",
+          "tongtian_consult": "通天河·请教", timeplan.CUP: "斗宠擂台竞猜", "arena_apply": "竞技场报名", "pet_arena_apply": "斗宠大会报名"}
 SHORT = {DAILY: "日常", ALLIANCE: "贡献", ANCIENT: "蛮荒", WEEKLY: "周常", "pvp_match": "斗神", "pet_brawl": "乱斗",
-         timeplan.WORLD: "Boss", "tongtian_hire": "雇佣", "tongtian_escort": "护送", "tongtian_consult": "请教",
-         "arena_apply": "竞技", "pet_arena_apply": "斗宠"}  # 表头（鼠标停上去看全名）
-DEFAULT_AT = {DAILY: "06:00", ALLIANCE: "00:20", ANCIENT: "12:00", WEEKLY: "06:00"}
+         timeplan.WORLD: "世界", UNION: "联盟", "tongtian_hire": "雇佣", "tongtian_escort": "护送", "tongtian_consult": "请教",
+         timeplan.CUP: "竞猜", "arena_apply": "竞技", "pet_arena_apply": "斗宠"}  # 表头（鼠标停上去看全名）
+DEFAULT_AT = {DAILY: "06:00", ALLIANCE: "00:20", ANCIENT: "12:00", WEEKLY: "06:00", timeplan.CUP: "20:00"}
+AT_ITEMS = (*CLOCK_ITEMS, timeplan.CUP)  # 有“执行时间”的（竞猜按比赛日的时段到点，见 timeplan）
 PREFIX = "global:"  # 定时队列里按时刻的定时项：global:daily_run 等；按开放时段的直接用任务 id
 RETRY_MINUTES = 30
 CLOCK_RETRY = (5, 15, 30, 60, 120)  # 按时刻的定时项登录时网络失败：过几分钟再试（第 1–5 次），不跨天
@@ -65,9 +68,13 @@ def section(store: Store, item: str) -> dict[str, Any]:
     if not isinstance(root, dict):
         root = store.data["global"] = {}
     cfg = root.get(item)
+    if item == UNION and not isinstance(cfg, dict):
+        cfg = root[item] = {"on": False, "lead": unionplan.DEFAULT_LEAD}
     if not isinstance(cfg, dict):
-        cfg = root[item] = ({"on": False, "at": DEFAULT_AT[item]} if item in CLOCK_ITEMS
+        cfg = root[item] = ({"on": False, "at": DEFAULT_AT[item]} if item in AT_ITEMS
                             else {"on": False, "session": timeplan.DEFAULT_SESSION, "delay": timeplan.DEFAULT_DELAY})
+    if item in AT_ITEMS and "at" not in cfg:
+        cfg["at"] = DEFAULT_AT[item]  # 竞猜以前按场次存（没有 at）：不补上定时永远不到点，界面却显示 20:00
     return cfg
 
 
@@ -137,7 +144,7 @@ def armed(store: Store, item: str) -> bool:
         return False
     if item in CLOCK_ITEMS:
         return parse_clock(cfg.get("at")) is not None and (item != WEEKLY or bool(weekdays(cfg)) or cfg.get("growth") is True)
-    return timeplan.valid(item, cfg)
+    return item == UNION or timeplan.valid(item, cfg)
 
 
 def enabled(store: Store) -> bool:
@@ -194,6 +201,12 @@ def due(store: Store, now: datetime | None = None) -> list[str]:
         if not armed(store, item):
             continue
         cfg = section(store, item)
+        if item == UNION:  # 各存档各自的开打时间：到点的键记在 "fire"，界面排队时取走（union_fire）
+            keys = unionplan.due_keys(cfg, [retry_key(acc["username"], slot) for acc, slots in targets(store, item) for slot in slots], now)
+            if keys:
+                cfg["fire"] = sorted({*(k for k in cfg.get("fire") or () if isinstance(k, str)), *keys})
+                out.append(item)
+            continue
         if item not in CLOCK_ITEMS:
             if timeplan.due(item, cfg, now):
                 out.append(item)
@@ -221,8 +234,10 @@ def clock_key(store: Store, item: str, now: datetime | None = None) -> tuple[Any
     第一项是 armed；按时刻的第三项是今天在不在选的星期里。"""
     now = now or servertime.clock()
     cfg = _cfg(store, item) or {}
+    if item == UNION:
+        return armed(store, item), cfg.get("lead")
     if item not in CLOCK_ITEMS:
-        return armed(store, item), cfg.get("session"), cfg.get("delay"), tuple(timeplan.weekdays_of(cfg))
+        return armed(store, item), cfg.get("session"), cfg.get("delay"), tuple(timeplan.weekdays_of(cfg)), cfg.get("at")
     return armed(store, item), cfg.get("at"), item != WEEKLY or _weekly_today(cfg, now)
 
 
@@ -253,7 +268,7 @@ def retime(store: Store, item: str, clock: str, now: datetime | None = None) -> 
     cfg["at"] = clock
 
 
-SETTING_KEYS = ("on", "at", "weekdays", "growth", "session", "delay")
+SETTING_KEYS = ("on", "at", "weekdays", "growth", "session", "delay", "lead")
 
 
 def apply(store: Store, item: str, changes: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
@@ -267,7 +282,7 @@ def apply(store: Store, item: str, changes: dict[str, Any], now: datetime | None
             if not isinstance(value, bool):
                 raise ValueError("on 要是 true / false")
         elif key == "at":
-            if item not in CLOCK_ITEMS:
+            if item not in AT_ITEMS:
                 raise ValueError(f"{TITLES[item]}按开放时段，没有执行时间（用 session / delay）")
             at = parse_clock(str(value))
             if at is None:
@@ -283,17 +298,20 @@ def apply(store: Store, item: str, changes: dict[str, Any], now: datetime | None
             if item not in GROWTH_ITEMS or not isinstance(value, bool):
                 raise ValueError("growth（按养成周）只有上古蛮荒、周常、世界Boss 有，值是 true / false")
         elif key == "session":
-            if item not in timeplan.SESSION_TASKS or value not in dict(timeplan.SESSIONS):
+            if item not in timeplan.SESSION_TASKS or item == timeplan.CUP or value not in dict(timeplan.SESSIONS):
                 raise ValueError("session 只有按开放时段的定时项有：" + " / ".join(f"{k}（{t}）" for k, t in timeplan.SESSIONS))
         elif key == "delay":
-            if item not in timeplan.SESSION_TASKS or not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= timeplan.MAX_DELAY:
+            if item not in timeplan.SESSION_TASKS or item == timeplan.CUP or not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= timeplan.MAX_DELAY:
                 raise ValueError(f"delay（开场后几分钟）是 0-{timeplan.MAX_DELAY} 的整数，只有按开放时段的定时项有")
+        elif key == "lead":
+            if item != UNION or not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= unionplan.LEAD_MAX:
+                raise ValueError(f"lead（开打前几分钟进场）是 0-{unionplan.LEAD_MAX} 的整数，只有联盟Boss有（开打前 10 分钟才能进场）")
         else:
             raise ValueError(f"定时项没有 {key}（有 {'、'.join(SETTING_KEYS)}）")
         good[key] = value
     cfg = section(store, item)
     for key, value in good.items():
-        if key == "at":
+        if key == "at" and item in CLOCK_ITEMS:
             if cfg.get("at") != value:
                 retime(store, item, value, now or servertime.clock())
             continue
@@ -362,6 +380,13 @@ def schedule_check(store: Store, item: str, now: datetime | None = None) -> str 
 
 def retry_key(user: str, slot: int | None) -> str:
     return login_key(user, slot)
+
+
+def union_fire(store: Store) -> list[str]:
+    """联盟Boss刚到点的 “登录名#存档”（due 记下的），取走（调用方负责 save）。"""
+    cfg = section(store, UNION)
+    fire = cfg.pop("fire", None)
+    return [k for k in fire if isinstance(k, str)] if isinstance(fire, list) else []
 
 
 def split_key(key: str) -> tuple[str, int | None]:

@@ -59,6 +59,17 @@ class UidProfileGuiTests(unittest.TestCase):
         dlg.select(1)
         self.assertEqual(dlg.search.get(), "")
 
+    def test_rebuild_before_shown_leaves_no_stray_windows(self):
+        """搜索没结果马上点分类：刚加进去、还没轮到显示的“没有找到”被拆掉时，不能变成桌面上的独立小窗口（用户 2026-12-15 报）。"""
+        dlg = self.open(sample())
+        before = {id(w) for w in QApplication.topLevelWidgets() if w.isVisible()}
+        dlg.search.set("找不到的东西")
+        dlg.refresh()
+        dlg.select(1)  # 同一轮里重建，中间没处理事件
+        self.app.processEvents()
+        stray = [w for w in QApplication.topLevelWidgets() if w.isVisible() and id(w) not in before]
+        self.assertEqual(stray, [])
+
     def test_big_group_shows_first_batch_then_rest(self):
         dlg = self.open(sample(ui.FIRST + 5))
         dlg.select(2)

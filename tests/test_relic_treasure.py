@@ -138,8 +138,15 @@ class RelicTreasureTests(unittest.TestCase):
         rows = rt.points()
         self.assertEqual(rt.unlocked(rows, {}), {101})
         self.assertEqual(rt.unlocked(rows, {101: {}, 102: {}}), {101, 102, 103, 221})
-        # 先便宜后贵：主路普通点走在支路精英前面
+        # 用户 12-15 定：先沿主路走到牛金牛，再按 id 走支路打精英
+        self.assertEqual(rt.boss_path(rows), set(range(101, 113)))
         self.assertEqual(rt.next_point(rows, {101: {}, 102: {}}), 103)
+        walked, beaten = {}, []
+        for _ in rows:
+            ident = rt.next_point(rows, walked)
+            beaten.append(ident)
+            walked[ident] = {"win": 1, "rewardCnt": 1}
+        self.assertEqual(beaten, [*range(101, 113), 221, 222, 241, 242, 271, 272])
         done = {i: {"win": 1, "rewardCnt": 1} for i in rows}
         self.assertIsNone(rt.next_point(rows, done))
         self.assertTrue(rt.all_cleared(rows, done))
@@ -197,7 +204,7 @@ class RelicTreasureTests(unittest.TestCase):
 
     def test_fight_point_creates_copy_waits_then_wins(self):
         rows = rt.points()
-        progress = {i: {"win": 1, "rewardCnt": 1} for i in rows if i not in (222, 242, 272, 112)}
+        progress = {i: {"win": 1, "rewardCnt": 1} for i in rows if i not in (222, 242, 272)}
         w = World(pages=16, progress=progress)
         r = w.go()
         self.assertEqual(w.conn.routes(), ["beginRelicTreasure", "createSinglePlayerCopy", "endRelicTreasure"])
@@ -206,9 +213,22 @@ class RelicTreasureTests(unittest.TestCase):
         self.assertEqual(w.waits, [])  # 不等：建完副本直接交
         self.assertEqual(r.status, "submitted", r.detail)
 
+    def test_boss_first_and_pages_kept_for_it(self):
+        """主路走完先打牛金牛（24 个残页）；残页不够就停，不拿去打支路精英（16 个）。"""
+        progress = {i: {} for i in range(101, 112)}
+        short = World(pages=16, progress=progress)
+        r = short.go()
+        self.assertEqual(short.conn.bodies("beginRelicTreasure"), [])
+        self.assertEqual(short.pages, 16)
+        self.assertEqual(r.status, "skipped", r.detail)
+        w = World(pages=24, progress=progress)
+        w.go()
+        self.assertEqual(w.conn.bodies("beginRelicTreasure"), [{"id": 112}])
+        self.assertEqual(w.conn.bodies("createSinglePlayerCopy")[0]["mid"], 1700103)  # 挑战牛金牛
+
     def test_guess_point_waits_and_answers_without_copy(self):
         rows = rt.points()
-        progress = {i: {"win": 1, "rewardCnt": 1} for i in rows if i not in (242, 272, 112)}
+        progress = {i: {"win": 1, "rewardCnt": 1} for i in rows if i not in (242, 272)}
         w = World(pages=16, progress=progress)
         w.go()
         self.assertEqual(w.conn.routes(), ["beginRelicTreasure", "endRelicTreasure"])
