@@ -26,6 +26,8 @@ def _trace_crashes() -> None:
         _crash_file.write(f"\n==== {datetime.now():%Y-%m-%d %H:%M:%S} 启动 {' '.join(sys.argv[1:])}\n")
         _crash_file.flush()
         faulthandler.enable(_crash_file, all_threads=True)
+        if sys.stderr is None:  # pythonw 打开（没有黑色命令行窗口）：报错没地方显示，一起记进这个文件
+            sys.stderr = _crash_file
     except OSError:
         pass  # 写不了就算了，不影响运行
 

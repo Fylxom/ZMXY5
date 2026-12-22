@@ -2,7 +2,7 @@
 
 所有控件都画在主窗口自己的画面上，不向系统另要子窗口：最小化后恢复、切页都是一次画完。
 尺寸一律写逻辑像素，高分屏的缩放交给 Qt。外观（颜色、圆角、间距）照原来的 Tk 版。
-弹窗显示/曝光/恢复时，在 Qt 事件处理后完整重画并提交缓存，防止系统窗口残留背后画面。
+独立窗口建好时都要调 repaint_after_show：系统会不打招呼地把背后的画面写进刚显示的窗口。
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QRegularExpression, QSize, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPalette, QPen, QRegion,
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPalette, QPen,
                            QRegularExpressionValidator)
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QScrollArea, QVBoxLayout, QWidget
 
@@ -281,6 +281,7 @@ class _TipPop(QWidget):
 
     def __init__(self, text: str) -> None:
         super().__init__(None, Qt.ToolTip | Qt.FramelessWindowHint)
+        repaint_after_show(self)
         self.f = font(10)
         fm = QFontMetrics(self.f)
         self.lines: list[str] = []
@@ -323,6 +324,48 @@ def hint(text: str) -> QLabel:
     w.setCursor(Qt.WhatsThisCursor)
     tip(w, text)
     return w
+
+
+# ---- 窗口刚显示时的补画
+class _Repainter(QObject):
+    """窗口刚显示、切回来的头几秒里，把整个窗口多画几遍（一遍几毫秒，画完就停）。
+
+    治的是“弹窗打开后里面是背后的画面，只有鼠标碰过的控件是好的”。2026-12-22 查实的原因：安全软件的弹窗拦截会给每个新窗口拍照
+    （火绒 PopBlkEng.dll：GetDCEx + BitBlt(CAPTUREBLT)，约半秒扫一轮），拍的那一刻窗口要是还没画完第一遍，Windows 就把当时屏幕上的样子
+    （打开动画的半路：缩小、半透明的弹窗叠在背后的画面上）写进这个窗口，盖掉刚画好的内容，而且不发重画消息。
+    出事那次火绒存下的快照里弹窗就已经是坏的；照它的拍法在独立窗口上能造出来：显示后 3 毫秒内开始拍 16 次坏 9 次，8 毫秒以后开始拍 32 次没坏过
+    （所以平时少见，刚打开程序、第一遍画得慢时才容易碰上）。关掉打开动画、改成分层窗口、只在显示那一刻补画，都挡不住。
+    写坏的时候程序收不到任何通知；读自己窗口的画面来比，用的是同一种拍法，会再惹出同样的事，所以只能过一会儿再画。
+    """
+
+    AT = (40, 100, 180, 300, 500, 800, 1200, 2000, 3000)  # 显示后第几毫秒画；拍照多在半秒内，电脑忙时会拖得更久
+
+    def __init__(self, win: QWidget) -> None:
+        super().__init__(win)
+        self.step = 0
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self._paint)
+        win.installEventFilter(self)
+
+    def eventFilter(self, obj: QObject, e: QEvent) -> bool:
+        if e.type() in (QEvent.Show, QEvent.WindowActivate, QEvent.WindowStateChange):
+            self.step = 0
+            self.timer.start(self.AT[0])
+        elif e.type() == QEvent.Hide:
+            self.timer.stop()
+        return False
+
+    def _paint(self) -> None:
+        self.parent().update()  # 界面正在重建（禁止刷新）时不起作用，恢复刷新时 Qt 自己会整窗画
+        self.step += 1
+        if self.step < len(self.AT):
+            self.timer.start(self.AT[self.step] - self.AT[self.step - 1])
+
+
+def repaint_after_show(win: QWidget) -> None:
+    """每个独立窗口（主窗口、弹窗、日志窗口、菜单、说明浮层）建好时都要调一次。"""
+    _Repainter(win)
 
 
 # ---- 自绘控件
@@ -921,6 +964,7 @@ class _Popup(QWidget):
 
     def __init__(self, parent: QWidget, w: int, h: int) -> None:
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+        repaint_after_show(self)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setMouseTracking(True)
         self.setFixedSize(w, h)
@@ -1178,17 +1222,11 @@ def center_on(win: QWidget, master: QWidget | None) -> None:
 
 
 class Dialog(QDialog):
-    """白底固定布局弹窗；显示/重新曝光后完整提交画面。子类把内容放进 self.body。
-
-    Qt 的内部缓存正确不等于系统窗口已经完整显示：只更新鼠标经过的小块无法修复其余残影。
-    只响应 Qt 显示事件，合并成一次带 QObject 生命周期的延后刷新；不截屏、不轮询、不拦系统消息。
-    """
+    """白底固定布局弹窗。子类把内容放进 self.body。"""
 
     def __init__(self, master: QWidget | None, title: str, margins: tuple[int, int, int, int] = (24, 18, 24, 18)) -> None:
         super().__init__(master)
-        self._surface_window = None
-        self._surface_refresh_pending = False
-        self._surface_refresh_needed = False
+        repaint_after_show(self)
         pal = self.palette()
         pal.setColor(QPalette.Window, QColor(BG))
         self.setPalette(pal)
@@ -1197,48 +1235,6 @@ class Dialog(QDialog):
         self.body = vbox(self, margins=margins)
         self.body.setSizeConstraint(QLayout.SetFixedSize)
         self.on_return: Callable[[], None] | None = None
-
-    def showEvent(self, e: Any) -> None:
-        super().showEvent(e)
-        window = self.windowHandle()
-        if window is not None and window is not self._surface_window:
-            self._surface_window = window
-            window.installEventFilter(self)  # Expose 发给 QWindow，不会传成 QWidget.paintEvent。
-        self._queue_surface_refresh()
-
-    def event(self, e: QEvent) -> bool:
-        result = super().event(e)
-        if hasattr(self, "_surface_refresh_needed"):
-            if e.type() in (QEvent.WindowActivate, QEvent.WindowStateChange):
-                self._queue_surface_refresh()
-            elif e.type() == QEvent.UpdateRequest and self._surface_refresh_needed:
-                self._queue_surface_refresh()  # 重建期间禁止刷新时，等恢复后的首次 update 再提交。
-        return result
-
-    def eventFilter(self, obj: QObject, e: QEvent) -> bool:
-        if obj is self._surface_window and e.type() == QEvent.Expose:
-            self._queue_surface_refresh()
-        return super().eventFilter(obj, e)
-
-    def _queue_surface_refresh(self) -> None:
-        self._surface_refresh_needed = True
-        if not self._surface_refresh_pending:
-            self._surface_refresh_pending = True
-            QTimer.singleShot(0, self, self._refresh_surface)
-
-    def _refresh_surface(self) -> None:
-        self._surface_refresh_pending = False
-        if not self.isVisible() or self.isMinimized():
-            self._surface_refresh_needed = False
-            return
-        window = self.windowHandle()
-        if not self.updatesEnabled() or window is None or not window.isExposed():
-            return  # 不绕过重建时的暂停；下一次 update/Expose 会补上，不用定时重试。
-        self._surface_refresh_needed = False
-        self.repaint()  # 先完成整窗和子控件绘制，再把完整缓存交给系统，不能仅依赖局部脏区。
-        backing = self.backingStore()
-        if backing is not None and not backing.size().isEmpty():
-            backing.flush(QRegion(self.rect()), window)
 
     def keyPressEvent(self, e: Any) -> None:
         if e.key() in (Qt.Key_Return, Qt.Key_Enter):

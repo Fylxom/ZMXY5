@@ -134,7 +134,9 @@ class StartTests(unittest.TestCase):
             self.assertIn("pythonw", line)
             self.assertTrue(line.endswith("-m zmxy.entry --control-run"), line)
             self.assertIn("窗口", cli.launch(window=True))
-            self.assertTrue(run.call_args.kwargs["env"]["ZR_LINE"].endswith('run_gui.bat"'))
+            line = run.call_args.kwargs["env"]["ZR_LINE"]  # 打开窗口也用 pythonw：不弹黑色命令行窗口
+            self.assertIn("pythonw", line)
+            self.assertTrue(line.endswith("-m zmxy.entry"), line)
 
     def test_exe_cli_argument_runs_the_client_not_the_gui(self):
         from zmxy import entry

@@ -1,4 +1,4 @@
-# 弹窗显示、曝光、恢复和暂停重建后的完整画面提交回归。
+# 独立窗口显示后的整窗补画（系统会把背后的画面写进刚显示的窗口，见 widgets._Repainter），以及几个弹窗的重建回归。
 
 import os
 import unittest
@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 try:
-    from PySide6.QtCore import QCoreApplication, QEvent, QRect, Qt
-    from PySide6.QtGui import QColor, QExposeEvent, QPalette, QRegion
+    from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt
+    from PySide6.QtGui import QColor, QPalette, QRegion
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QWidget
     from shiboken6 import isValid
@@ -19,29 +19,18 @@ except ImportError:
 
 
 if QApplication is not None:
-    class RecordedDialog(widgets.Dialog):
-        def __init__(self, parent):
-            self.uploads = []
-            self.refreshes = []
-            super().__init__(parent, "绘制测试")
-            self.body.addWidget(widgets.label("测试弹窗"))
-            self.chip = widgets.Chip("测试选项", False, lambda: None)
-            self.body.addWidget(self.chip)
+    class FullPaints(QObject):
+        """数一个窗口整窗画了几遍。"""
 
-        def backingStore(self):
-            backing = super().backingStore()
-            if backing is None:
-                return None
+        def __init__(self, win):
+            super().__init__(win)
+            self.count = 0
+            win.installEventFilter(self)
 
-            def flush(region, window):
-                self.uploads.append(region)
-                backing.flush(region, window)
-
-            return SimpleNamespace(size=backing.size, flush=flush)
-
-        def _refresh_surface(self):
-            self.refreshes.append(True)
-            super()._refresh_surface()
+        def eventFilter(self, obj, e):
+            if e.type() == QEvent.Paint and e.region() == QRegion(obj.rect()):
+                self.count += 1
+            return False
 
 
 @unittest.skipIf(QApplication is None, "未安装 PySide6")
@@ -58,27 +47,37 @@ class DialogPaintTests(unittest.TestCase):
         self.parent.show()
         self.addCleanup(self.parent.deleteLater)
         self.addCleanup(self.parent.close)
-        self.dlg = RecordedDialog(self.parent)
+        self.dlg = widgets.Dialog(self.parent, "绘制测试")
+        self.dlg.body.addWidget(widgets.label("测试弹窗"))
+        self.chip = widgets.Chip("测试选项", False, lambda: None)
+        self.dlg.body.addWidget(self.chip)
         self.addCleanup(self.dlg.deleteLater)
         self.addCleanup(self.dlg.close)
+        self.real_at = widgets._Repainter.AT
+        quick = mock.patch.object(widgets._Repainter, "AT", (10, 25, 45, 70))  # 正式的要画 3 秒，测试里缩短
+        quick.start()
+        self.addCleanup(quick.stop)
 
     def drain(self):
         for _ in range(3):
             self.app.processEvents()
 
-    def show(self):
-        self.dlg.show()
+    def settle(self):
+        """等补画全部做完（只等到它停，不按固定时间算，电脑忙时也稳）。"""
+        repainter = self.dlg.findChild(widgets._Repainter)
+        for _ in range(500):
+            if not repainter.timer.isActive():
+                break
+            QTest.qWait(10)
+        self.assertFalse(repainter.timer.isActive())
         self.drain()
-        self.dlg.uploads.clear()
-        self.dlg.refreshes.clear()
+        return repainter
 
-    def expose(self):
-        event = QExposeEvent(QRegion(QRect(0, 0, 2, 2)))
-        self.app.sendEvent(self.dlg.windowHandle(), event)
-
-    def assert_full_upload(self):
-        self.assertTrue(self.dlg.uploads)
-        self.assertTrue(all(region == QRegion(self.dlg.rect()) for region in self.dlg.uploads))
+    def show_settled(self):
+        """显示弹窗并等补画做完，返回之后开始数的计数器。"""
+        self.dlg.show()
+        self.settle()
+        return FullPaints(self.dlg)
 
     def test_fabao_selection_key_survives_advance(self):
         old = fabao_key({"entity": "weapon-1", "id": 130080001})
@@ -94,111 +93,82 @@ class DialogPaintTests(unittest.TestCase):
         self.assertEqual(self.dlg.grab().toImage().pixelColor(2, 2).name(), widgets.BG.lower())
         self.assertFalse(self.dlg.testAttribute(Qt.WA_TranslucentBackground))
 
-    def test_show_submits_a_complete_frame(self):
+    def test_whole_window_is_repainted_several_times_after_show_then_stops(self):
+        paints = FullPaints(self.dlg)
         self.dlg.show()
-        self.drain()
-        self.assert_full_upload()
-        self.assertTrue(self.dlg.chip.isVisible())
+        self.assertEqual(self.settle().step, 4)
+        self.assertGreaterEqual(paints.count, 3)  # 电脑忙时相邻两遍可能并成一遍
+        done = paints.count
+        QTest.qWait(100)
+        self.assertEqual(paints.count, done)  # 画完就停，不一直画
 
-    def test_small_exposure_submits_entire_frame_after_event_processing(self):
-        self.show()
-        native = None
-        if self.app.platformName() == "windows":
-            # 原生窗口模式额外验证实际屏幕像素；只在独立测试中用 GDI 污染画面，
-            # 保留 Qt 内部缓存，模拟系统画面失效而 Qt 只知道局部脏区的情形。
-            import ctypes
-            from ctypes import wintypes
+    def test_schedule_covers_the_popup_scan_and_slow_machines(self):
+        at = self.real_at
+        self.assertLessEqual(at[0], 50)  # 头一遍要快，免得看见错乱的画面
+        self.assertGreaterEqual(at[-1], 2000)  # 火绒约半秒扫一轮；电脑忙时拍照本身会拖
+        self.assertEqual(list(at), sorted(set(at)))
 
-            QTest.qWait(180)  # 等 Windows 显示动画结束，否则抓到的是上一窗口的过渡画面。
-            screen = widgets.hold(self.dlg.screen())
-            hwnd = int(self.dlg.winId())
+    def test_coming_back_to_the_window_repaints_again(self):
+        for kind in (QEvent.WindowActivate, QEvent.WindowStateChange):
+            paints = self.show_settled()
+            self.app.sendEvent(self.dlg, QEvent(kind))
+            self.assertEqual(self.settle().step, 4)
+            self.assertGreaterEqual(paints.count, 3, kind)
+
+    def test_content_overwritten_by_system_without_notice_comes_back(self):
+        """真窗口（QT_QPA_PLATFORM=windows）才测得了：显示后用 GDI 把画面涂坏，Qt 不知道，补画要把它盖回来。"""
+        if self.app.platformName() != "windows":
+            self.skipTest("离屏模式没有系统窗口")
+        import ctypes
+        from ctypes import wintypes
+        user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+        user32.GetDC.argtypes, user32.GetDC.restype = [wintypes.HWND], wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+        gdi32.CreateSolidBrush.argtypes, gdi32.CreateSolidBrush.restype = [wintypes.DWORD], wintypes.HBRUSH
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        with mock.patch.object(widgets._Repainter, "AT", (400, 500)):
+            self.dlg.show()
+            QTest.qWait(250)  # 等系统的打开动画过去，不然读到的是动画半路的画面
+            screen, hwnd = widgets.hold(self.dlg.screen()), int(self.dlg.winId())
             before = screen.grabWindow(hwnd).toImage()
-            self.assertFalse(before.isNull())
-            user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
-            user32.GetDC.argtypes = [wintypes.HWND]
-            user32.GetDC.restype = wintypes.HDC
-            user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-            user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
-            gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
-            gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
-            gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-            dc = user32.GetDC(hwnd)
-            brush = gdi32.CreateSolidBrush(0x00FF00FF)
-            self.assertTrue(dc)
-            self.assertTrue(brush)
-            try:
-                rect = wintypes.RECT(0, 0, before.width(), before.height())
-                self.assertTrue(user32.FillRect(dc, ctypes.byref(rect), brush))
-            finally:
-                user32.ReleaseDC(hwnd, dc)
-                gdi32.DeleteObject(brush)
+            dc, brush = user32.GetDC(hwnd), gdi32.CreateSolidBrush(0x00FF00FF)
+            user32.FillRect(dc, ctypes.byref(wintypes.RECT(0, 0, before.width(), before.height())), brush)
+            user32.ReleaseDC(hwnd, dc)
+            gdi32.DeleteObject(brush)
             self.assertEqual(screen.grabWindow(hwnd).toImage().pixelColor(4, 4).name(), "#ff00ff")
-            native = screen, hwnd, before
-            self.dlg.uploads.clear()
-        self.expose()
-        self.assertEqual(self.dlg.uploads, [])
-        self.drain()
-        self.assert_full_upload()
-        if native is not None:
-            screen, hwnd, before = native
-            QTest.qWait(30)
+            QTest.qWait(400)
             self.assertEqual(screen.grabWindow(hwnd).toImage(), before)
 
-    def test_exposure_burst_is_coalesced_and_idle_does_not_poll(self):
-        self.show()
-        for _ in range(20):
-            self.expose()
-        self.drain()
-        self.assertEqual(len(self.dlg.uploads), 1)
-        self.assertEqual(len(self.dlg.refreshes), 1)
-        QTest.qWait(40)
-        self.assertEqual(len(self.dlg.refreshes), 1)
-
-    def test_disabled_updates_defer_submission_until_reenabled(self):
-        self.show()
+    def test_rebuilding_dialog_is_painted_once_updates_resume(self):
+        paints = self.show_settled()
         self.dlg.setUpdatesEnabled(False)
-        self.expose()
-        self.drain()
-        self.assertEqual(self.dlg.uploads, [])
+        self.app.sendEvent(self.dlg, QEvent(QEvent.WindowActivate))
+        self.settle()
+        self.assertEqual(paints.count, 0)
         self.dlg.setUpdatesEnabled(True)
         self.drain()
-        self.assert_full_upload()
+        self.assertEqual(paints.count, 1)
 
-    def test_close_before_queued_refresh_does_not_submit(self):
-        self.show()
-        self.expose()
+    def test_closed_or_deleted_window_stops_repainting(self):
+        self.dlg.show()
         self.dlg.close()
-        self.drain()
-        self.assertEqual(self.dlg.uploads, [])
-
-    def test_deleted_dialog_cancels_queued_refresh(self):
-        dlg = RecordedDialog(None)
-        calls = dlg.refreshes
-        dlg.show()
-        dlg.deleteLater()
+        paints = FullPaints(self.dlg)
+        self.assertFalse(self.dlg.findChild(widgets._Repainter).timer.isActive())
+        QTest.qWait(100)
+        self.assertEqual(paints.count, 0)
+        gone = widgets.Dialog(None, "马上删掉")
+        gone.show()
+        gone.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        self.drain()
-        self.assertFalse(isValid(dlg))
-        self.assertEqual(calls, [])
+        QTest.qWait(150)
+        self.assertFalse(isValid(gone))
 
-    def test_hover_only_repaints_child_without_full_submission(self):
-        self.show()
-        self.app.sendEvent(self.dlg.chip, QEvent(QEvent.Enter))
+    def test_hover_only_repaints_the_control(self):
+        paints = self.show_settled()
+        self.app.sendEvent(self.chip, QEvent(QEvent.Enter))
         self.drain()
-        self.assertEqual(self.dlg.uploads, [])
-        self.assertEqual(self.dlg.refreshes, [])
-
-    def test_activation_and_minimize_restore_submit_complete_frames(self):
-        self.show()
-        self.app.sendEvent(self.dlg, QEvent(QEvent.WindowActivate))
-        self.drain()
-        self.assert_full_upload()
-        self.dlg.showMinimized()
-        self.drain()
-        self.dlg.uploads.clear()
-        self.dlg.showNormal()
-        self.drain()
-        self.assert_full_upload()
+        self.assertEqual(paints.count, 0)
 
     def test_world_boss_choice_search_selection_and_reopen(self):
         spec = core.load_tasks()["world_boss"]
@@ -233,6 +203,22 @@ class DialogPaintTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 dlg.pages["feather"]._pick_wing()
         self.assertTrue(dlg.updatesEnabled())
+
+    def test_refine_formation_heart_needs_cap(self):
+        """阵法：开了“消耗魄心”必须填每次最多花多少；填了才存。"""
+        cfg = {}
+        dlg = RefineDialog(self.parent, {}, 1, cfg)
+        self.addCleanup(dlg.deleteLater)
+        self.addCleanup(dlg.close)
+        page = dlg.pages["formation"]
+        dlg.on["formation"].set(True)
+        page.heart.set(True)
+        with mock.patch("zmxy.refine_dialog.notice") as said:
+            dlg.save()
+        self.assertIn("最多花多少魄心", said.call_args.args[2])
+        page.cap.set("3000")
+        dlg.save()
+        self.assertEqual(cfg["options"]["refine"]["formation"], {"on": True, "heart": True, "heart_max": 3000})
 
     def test_refine_nested_rebuild_preserves_outer_update_pause(self):
         dlg = RefineDialog(self.parent, {}, 1, {})

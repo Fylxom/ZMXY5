@@ -36,13 +36,14 @@ from .mainwin.settings import SettingsMixin
 from .mainwin.timers import TimersMixin
 from .store import Store
 from .tasks import teacher_trial
-from .widgets import STATUS_LABEL, Chip, ClockField, Field, RButton, Segmented, Switch, apply_theme, hbox, notice
+from .widgets import STATUS_LABEL, Chip, ClockField, Field, RButton, Segmented, Switch, apply_theme, hbox, notice, repaint_after_show
 
 
 class App(AccountsMixin, GlobalMixin, PagesMixin, LogPageMixin, LimitedMixin, AutoConfigMixin, TimersMixin, ChoicesMixin, BoatMixin, PetCardMixin, UidCardMixin,
           ControlMixin, RunningMixin, SettingsMixin, PhoneMixin, EventsMixin, QWidget):
     def __init__(self, *, background: bool = False) -> None:
         super().__init__()
+        repaint_after_show(self)
         self.background = background
         self._system_timers = False  # main 开启；离屏构造窗口时不改系统任务
         self._schedule_busy = False
@@ -131,6 +132,11 @@ class App(AccountsMixin, GlobalMixin, PagesMixin, LogPageMixin, LimitedMixin, Au
         self._version_reading = False  # 后台正在重读线上版本
         self._week_tried: str | None = None  # 已经去读过养成周的那个线上新版本（读不到也不每分钟重试，等缓存过期）
         self._outdated: str | None = None  # 已经提醒过“游戏已更新，请重启”的那个线上版本
+        self._code_checked = 0.0  # 上次看代码改过没有的时刻（time.monotonic）
+        self._code_seen: dict | None = None  # 看到的改过的代码（None = 没改过）
+        self._code_since = 0.0  # 从什么时候起没再变
+        self._code_ok: bool | None = None  # 这份代码能不能载入（None = 还没试完）
+        self._code_testing = False
         self._update_busy = False  # 程序更新：正在检查或下载（mainwin/settings.py）
         self.settings_dlg: Any = None  # 打开着的设置窗口
 

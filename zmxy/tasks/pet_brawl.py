@@ -105,7 +105,8 @@ def is_robot(cid) -> bool:
 
 def robot_match(ctx: TaskContext, msg) -> tuple[str, int | None]:
     """匹配到人机（客户端 v4850 PetBrawlManager.enterPveRobot → enterPveWait(copyId, pvpRobot)）：和万兽秘境一样
-    enterPveWait {copyId} → 每局 startPveBattle / endPveBattle，人机没有对手客户端上报，每局直接报赢；
+    enterPveWait {copyId} → 每局 startPveBattle / endPveBattle，人机没有对手客户端上报，**每局直接报输**
+（用户 2026-12-16：原来报赢，人机局全胜胜率涨得不自然；报输不掉积分、乱斗币照给输的那份，见下面真机）；
     结算（finish）客户端当成 onPetPVPFinish 处理，里面有 addPetBtlM 和 everyDaySetting。返回同 one_match。
     真机 2026-12-15（账号1 存档2，13:29，每局故意报输连打 5 场）：5 场全是人机，都在 matchStart 的响应里直接给
     {'pvpRobot': 1, 'copyId': 1000, 'dungeonId': 2000201}（不等推送）；一场约 10 秒；人机局报输结算 winType 0、addScore 0
@@ -114,7 +115,7 @@ def robot_match(ctx: TaskContext, msg) -> tuple[str, int | None]:
     cid = state.num(state.find(msg, "copyId", depth=2))
     if not is_robot(cid):
         raise dungeon.Stop(f"匹配到人机，但 copyId={cid} 不是数据表里的人机局，未进入：{str(msg)[:200]}")
-    ctx.log(f"灵宠乱斗：匹配到人机（copyId {cid}），每局直接报赢")
+    ctx.log(f"灵宠乱斗：匹配到人机（copyId {cid}），每局直接报输")
     ctx.engage(True)
     try:
         ctx.request(R_PVE_ENTER, {"copyId": cid})
@@ -127,14 +128,14 @@ def robot_match(ctx: TaskContext, msg) -> tuple[str, int | None]:
                 raise dungeon.Stop(f"人机第 {n} 局开打响应里没有 session，认不出座位，未上报：{str(start)[:200]}")
             if not ctx.sleep(random.uniform(*pve.FIGHT_DELAY), background=False) or ctx.stopped:
                 raise dungeon.Stop("已被用户停止")
-            body = {"btlResult": WIN, "hps": pve.hps(session, round(random.uniform(*pve.HP_LEFT), 3))}
+            body = {"btlResult": LOSE, "hps": pve.hps(session, round(random.uniform(*pve.HP_LEFT), 3))[::-1]}  # 自己 0，人机剩血
             reply = ctx.request(R_PVE_END, body)
-            ctx.log(f"灵宠乱斗：人机第 {n} 局（session {session}）报赢，响应 {str(reply)[:160]}")
+            ctx.log(f"灵宠乱斗：人机第 {n} 局（session {session}）报输，响应 {str(reply)[:160]}")
             if state.find(reply, "finish", depth=2):
                 win, add = state.num(state.find(reply, "winType", depth=2)), state.num(state.find(reply, "addPetBtlM", depth=2))
-                if win not in (1, 3):
-                    raise dungeon.Stop(f"人机局报赢后结算不是胜（winType={win}）：{str(reply)[:300]}")
-                return f"人机局打了 {n} 回合，乱斗币+{add if add is not None else '?'}", state.used(reply, KEY)
+                if win != 0:  # 真机 2026-12-15 报输结算 winType 0
+                    raise dungeon.Stop(f"人机局报输后结算不是输（winType={win}）：{str(reply)[:300]}")
+                return f"人机局（报输）打了 {n} 回合，乱斗币+{add if add is not None else '?'}", state.used(reply, KEY)
         raise dungeon.Stop(f"人机局打满 {pve.ROUND_MAX} 局还没结算")
     finally:
         ctx.engage(False)

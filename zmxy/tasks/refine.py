@@ -1,14 +1,14 @@
-"""自动洗练（日常页，点“选择”进去分三块）：法宝、羽毛、阵法（精魄），各洗各的，洗到达标或今天的免费次数用完为止。
-阵法暂未开放（2026-10-12）：设置页只显示提示，旧配置也不执行；以下精魄协议和实现保留供后续开放。
+"""自动洗练（日常页，点“选择”进去分三块）：法宝、羽毛、阵法（精魄 + 阵眼），各洗各的。
+法宝、羽毛洗到达标或今天的免费次数用完为止；阵法（2026-12-19 开放）目标全满、按战力提升挑着洗，可选消耗魄心，见 run_formation。
 每次执行前先重新读一次角色状态（``ctx.refresh``），不用登录时的快照；读不到就停止，什么都不发。
 
-**只用每天的免费洗炼次数，不耗材料**（2026-10-08 起；下面各段里“耗羽枝 / 魄心 / 洗炼石”的说法是材料那一档的协议，留作对照）：
+**法宝、羽毛只用每天的免费洗炼次数，不耗材料**（2026-10-08 起；阵法可选耗魄心，见 run_formation；下面各段里“耗羽枝 / 魄心 / 洗炼石”的说法是材料那一档的协议，留作对照）：
 今天还剩几次 = VIP 表的每日次数 − ``everyDaySetting`` 里今天已用的（``free_left``；羽毛 ``featherResetNum``：VIP 0–5 每天 1 次、6 起 3 次；
 精魄 ``formationResetNum``：VIP 7 起 1 次），读不到就不洗。**羽毛每天自动把免费次数用完**（2026-10-11 起，设置里没有次数框，开着就洗到达标或免费次数用完）；
-法宝也一样（2026-10-11 起）；阵法的次数上限和协议实现保留，当前不执行。
+法宝也一样（2026-10-11 起）。阵眼的免费次数另算（``formation2ResetNum``，也是 VIP 7 起 1 次）。
 羽毛免费走另一条路由 ``wingHandler.featherVIPRest {entityId, lock, index:0}``（``WingProxy.featherRest``）：响应带 ``needReplace`` 才接着发
 ``featherSureRest`` 选留新 / 留旧（VIP 表 ``isFeatherResetKeep``，只有 VIP 8）；否则**洗出来直接覆盖**，所以这时达标的属性不管“自动锁定”开没开都锁上，
-锁着的洗完变了就立刻停。精魄免费还是 ``formationFlagRest``，``index`` 发 2（``ForWashView.param``），照样先试再选。
+锁着的洗完变了就立刻停。精魄 / 阵眼免费还是 ``formationFlagRest``，``index`` 发 2（``ForWashView.param``），照样先试再选。
 **法宝**（2026-10-11 起洗）：免费洗炼 ``magicWeaponHandler.tryResetAttrFreeVIP {entityId, attr:3}``（``MagicWeaponProxy.resetVip``，每天 ``amuletResetNum`` 次：VIP 4 起 1 次、5 起 2 次，
 今天用了几次在 ``everyDaySetting.amuletResetCnt``）把**成长值和祝福一起重洗、洗出来直接覆盖**，不能只洗一半、不能保留旧的 → 只有“洗到满足条件就停”这一种控制。
 设置里先选角色和一件法宝（``options["fabao"]["pick"] = {"entity": entityId, "id": 当前编号}``，以 ``entity`` 识别实体，阶数变化后的 ``id`` 仅作当前类型信息；装备着的、背包里的都行，清单由“读取”/ 任务写进 profile 的 ``fabaos``），
@@ -30,7 +30,6 @@
 羽毛 ``wingHandler.featherRest {entityId, lock, index:1}`` → ``feather`` → ``featherSureRest {entityId, replace}``，耗羽枝；
 精魄 ``formationHandler.formationFlagRest {entityId, lock, index:0}`` → ``formationFlag`` → ``formationFlagSureRest {entityId, replace}``，耗魄心。
 一次耗 ``washNum × (1 + 锁定的条数)``；不能把属性全锁上。
-精魄的筛选是每个属性一个百分数：这条属性至少洗到上限（表里该物品这一项范围的上限）的百分之几，留空 = 不要这条。
 **羽毛的筛选直接填数值**（和游戏里看到的一样）：这条属性至少洗到多少，留空 = 不要这条；填的数超过这种羽毛这一项的上限 → 这种羽毛不洗（到不了）。
 游戏里属性值按大小标颜色（``QualityColor`` 表，只看属性和数值，和哪种羽毛无关）：白 / 绿 / 蓝 / 紫 / 黄 / 红 / 橙，
 ``bands`` 给出某种羽毛某条属性的范围和范围内各颜色从哪个数起，设置界面标在输入框旁边。
@@ -41,8 +40,7 @@
 界面先选翅膀，再照游戏的洗炼界面把它上面的羽毛一根根列出来，点哪根就设它那一种的条件：
 先在 12 种属性里点选要的（最多这种羽毛的词条数 ``feather_slots`` 那么多），选满了才列出这几种的数值框；数值框一选上就填好默认值 = 这种羽毛自己的品质色从几起（``top_band``，赤乌 = 橙色起），有这条就行填 1。
 羽毛 12 种属性都可能出，条数有限：要的属性里达标的条数 = min(要的种数, 这根羽毛的条数) 就算洗好；
-精魄只算它出得了的那几种（``FormationFlag.attributes``）。达标的条数更多（一样多就看离目标更近）才留新的。
-“锁定已达标的属性”开着时，达标的那几条锁上再洗（贵，但洗好的不会丢）。
+达标的条数更多（一样多就看离目标更近）才留新的。
 羽毛还能**手动锁定**（和游戏里点属性旁边的小锁一样，按“翅膀 + 孔位”记，``feather_locks``）：锁着的每次洗都带上、永远不动；
 要的属性只能出在没锁的那几条上，目标条数跟着减；一根的属性全锁着就不洗。
 
@@ -72,17 +70,18 @@ ATTRS = (("hpMax", "生命"), ("mpMax", "魔法"), ("atk", "攻击"), ("phyDef",
 ATTR_NAMES = dict(ATTRS)
 BEASTS = ((1, "白虎"), (2, "青龙"), (3, "玄武"), (4, "朱雀"), (5, "黄麟"))  # 祝福编号（ItemVo.fiveElementNames）
 MODULES = (("fabao", "法宝"), ("feather", "羽毛"), ("formation", "阵法"))
-UNAVAILABLE = ("formation",)  # 暂未开放：界面只显示提示，旧配置不执行
 COLORS = ("白", "绿", "蓝", "紫", "黄", "红", "橙")  # 属性值的颜色，从低到高（PropColor.getColorByQuality：< v1 白，≥ v6 橙）
-TIMES_MAX = 9999  # 每块一次最多洗几次
-UNCAPPED = ("fabao", "feather")  # 设置里没有“最多洗几次”的：开着就每天把免费次数用完
 LIVE = True  # False = 不真洗：所有洗练请求都在 _try 这一处拦下，只报告本来要怎么洗。用户 2026-10-11 说关掉保护，改成 True
 GAP = 0.6  # 两次洗练之间隔多久：客户端点太快会提示“请勿点击过快”
 R_FEATHER_FREE = "scene.wingHandler.featherVIPRest"  # 羽毛的免费洗炼是另一条路由（WingProxy.featherRest：index 0）
-FEATHER_INDEX, FLAG_INDEX = 0, 2  # 免费次数的那一档（羽毛 0；精魄界面第一个页签发 2。另外两档是耗材料、点券，不用）
+FEATHER_INDEX, FLAG_INDEX = 0, 2  # 免费次数的那一档（羽毛 0；精魄 / 阵眼界面第一个页签发 2）
+HEART_INDEX, HEART = 0, 101026004  # 阵法第二个页签：耗魄心（ForWashView.param 页签 [免费, 魄心, 魄晶/魄玉] → index [2, 0, 1]；第三档不用）
+POOLS = {"flag": "formation", "yan": "formation2"}  # 精魄、阵眼的免费次数分开算（VIP 表 formationResetNum / formation2ResetNum）
+WASH_POOL = {1: "flag", 2: "yan"}  # FormationFlag.isWash：1 = 精魄，2 = 阵眼；0 = 洗不了
+FORMATION_FULL = "身上的精魄和阵眼都已全满"
 # 每块：(VIP 表里每天几次, everyDaySetting 里今天用了几次)。法宝两边名字不一样（VipModelManager.magicFreeResetCount）
 FREE_FIELD = {"fabao": ("amuletResetNum", "amuletResetCnt"), "feather": ("featherResetNum", "featherResetNum"),
-              "formation": ("formationResetNum", "formationResetNum")}
+              "formation": ("formationResetNum", "formationResetNum"), "formation2": ("formation2ResetNum", "formation2ResetNum")}
 ALL_LOCKED = "属性全锁着，没法洗"  # 手动锁的 + 达标的把这件的属性占满了
 IDLE = "refine_idle"  # 存档 profile：法宝已达标，或其他块达标 / 全锁且还有免费次数；界面把任务名标红，没有就是 ""
 
@@ -133,9 +132,9 @@ def _name(table: str, item: Mapping[str, Any]) -> str:
 class _Budget:
     """一块的次数：设置的次数或今天的免费次数用完就不再洗。"""
 
-    def __init__(self, ctx: TaskContext, times: int, free: int) -> None:
-        self.ctx, self.left, self.done = ctx, min(times, free), 0
-        self.free, self.first, self.times = free, True, times
+    def __init__(self, ctx: TaskContext, free: int) -> None:
+        self.ctx, self.left, self.done = ctx, free, 0
+        self.free, self.first, self.unsure = free, True, False  # unsure：有东西没读到（阵法读不到魄心），结果算被拦下
         self.last: Mapping[str, Any] = {}  # 上一次洗炼的整个响应
 
     def pay(self) -> None:
@@ -175,11 +174,11 @@ def _try(ctx: TaskContext, budget: _Budget, route: str, body: dict, sure: str, k
     """用免费次数试一次，返回新物品；读不到就按留旧的发掉再停。
     choose(响应) → 这次洗出来的要不要再选留新 / 留旧（羽毛的免费洗炼 VIP 不够时直接覆盖，没有这一步）。"""
     if budget.left <= 0:
-        raise _Out("免费次数用完" if budget.done >= budget.free else f"设置的次数用完（最多洗 {budget.times} 次）")
+        raise _Out("免费次数用完")
     lock = body.get("lock")
     locked = f"，锁定 {'、'.join(ATTR_NAMES[a] for a in lock)}" if lock else ""
     if not LIVE:
-        raise _Dry(f"要洗，用免费次数（今天还剩 {budget.free - budget.done} 次）{locked}")
+        raise _Dry(f"要洗，用免费次数（今天还剩 {budget.free - budget.done} 次）{locked}" if route != R_FLAG else "没有发请求")
     if not budget.pause():
         if ctx.stopped:
             raise _UserStop("已被用户停止")
@@ -351,16 +350,6 @@ def run_fabao(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, notes: 
 
 
 # ---------------------------------------------------------------- 羽毛 / 精魄
-
-def wants(opt: Mapping[str, Any]) -> dict[str, float]:
-    """设置里填了的属性 → 百分数（1–100）。"""
-    out = {}
-    for attr, _ in ATTRS:
-        pct = state.real((opt.get("attrs") or {}).get(attr))
-        if pct is not None and 0 < pct <= 100:
-            out[attr] = pct
-    return out
-
 
 def values(opt: Mapping[str, Any]) -> dict[str, float]:
     """羽毛：设置里填了的属性 → 至少要的数值。"""
@@ -644,37 +633,168 @@ def run_feather(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, notes
 
 
 def run_formation(ctx: TaskContext, opt: Mapping[str, Any], budget: _Budget, notes: list[str]) -> None:
-    want = wants(opt)
-    if not want:
-        return notes.append("没设要洗的属性")
-    run_attrs(ctx, opt, budget, "FormationFlag", R_FLAG, R_FLAG_SURE, "formationFlag", FLAG_INDEX,  # 免费那一档也是先试、再选留新留旧
-              lambda row: str(row.get("attributes", "")).split(";"), "阵眼里没有精魄", notes, lambda item, tops: {a: tops[a] * pct / 100 for a, pct in want.items() if a in tops},
-              owned(ctx.info, "FormationFlag"))
+    """阵法：身上的精魄和阵眼一起洗，目标全满，按战力提升挑（用户 2026-12-19：不要死磕一件）。
+    每次先用免费次数（精魄、阵眼各一个池子），挑期望战力提升最大的那件和锁法；免费用完、开了“消耗魄心”就按
+    期望战力提升 ÷ 这次要花的魄心挑（锁得多一次就贵：washNum ×（1 + 锁的条数），ForWashView.updateText），
+    魄心花到设置的上限或背包里不够这一次为止。洗出来战力更高才留新的，锁着的必须原样还在。"""
+    weights = power_weights()
+    if weights is None:
+        raise _Stop("读不到战力系数表（PowerAttribute），不洗")
+    pools = {pool: free_left(ctx.info, pool) for pool in POOLS.values()}
+    if None in pools.values():
+        raise _Stop("读不到 VIP 等级或今天的阵法免费洗炼次数，不洗")
+    heart = 0
+    if opt.get("heart"):
+        cap, have = state.num(opt.get("heart_max")), state.bag_count(ctx.info, HEART)
+        if have is None:
+            notes.append("读不到背包里的魄心，这次不用魄心")
+            budget.unsure = True
+        elif cap is not None and cap > 0:
+            heart = min(cap, have)
+    plans: dict[Any, tuple[str, Mapping[str, Any], Mapping[str, Any]]] = {}  # entityId → (名字, 数据表行, 现在的样子)
+    for item in owned(ctx.info, "FormationFlag"):
+        row = state.row("FormationFlag", item.get("id")) or {}
+        if row.get("isWash") in WASH_POOL and flag_ranges(row) is not None:
+            plans[item["entityId"]] = (_name("FormationFlag", item), row, item)
+    if not plans:
+        return notes.append("身上没有洗得了的精魄 / 阵眼")
+    start = {eid: flag_power(item, weights) for eid, (_n, _r, item) in plans.items()}
+    spent = washes = 0
+    while True:
+        if ctx.stopped:
+            raise _UserStop("已被用户停止")
+        free_pick = heart_pick = None
+        for eid, (name, row, item) in plans.items():
+            pool = POOLS[WASH_POOL[row["isWash"]]]
+            for lock, gain in lock_choices(item, flag_ranges(row), weights):
+                if gain <= 1e-9:
+                    continue
+                if pools[pool] > 0 and (free_pick is None or gain > free_pick[0] + 1e-9):
+                    free_pick = (gain, eid, lock)
+                cost = (state.num(row.get("washNum")) or 0) * (1 + len(lock))
+                if 0 < cost <= heart - spent and (heart_pick is None or gain / cost > heart_pick[0] + 1e-12):
+                    heart_pick = (gain / cost, eid, lock, cost)
+        if free_pick is not None:
+            eid, lock, index, cost = free_pick[1], free_pick[2], FLAG_INDEX, 0
+        elif heart_pick is not None:
+            eid, lock, index, cost = heart_pick[1], heart_pick[2], HEART_INDEX, heart_pick[3]
+        else:
+            break
+        name, row, cur = plans[eid]
+        pay = "免费" if not cost else f"{cost} 魄心"
+        try:
+            new = _try(ctx, budget, R_FLAG, {"entityId": eid, "lock": lock, "index": index},
+                       R_FLAG_SURE, {"entityId": eid, "replace": False}, "formationFlag", name)
+        except _Dry as dry:
+            notes.append(f"{name} {_show(cur)} 要洗（{pay}{'，锁定 ' + '、'.join(ATTR_NAMES[a] for a in lock) if lock else ''}）{dry}")
+            break
+        washes += 1
+        if cost:
+            spent += cost
+        else:
+            pools[POOLS[WASH_POOL[row["isWash"]]]] -= 1
+        held = all((state.real(new.get(a)) or 0) == (state.real(cur.get(a)) or 0) for a in lock)
+        old_power, new_power = flag_power(cur, weights), flag_power(new, weights)
+        keep = held and new_power > old_power
+        _sure(ctx, R_FLAG_SURE, {"entityId": eid, "replace": keep})
+        budget.note(f"{name}（{pay}）：{_diff(cur, new)}，战力 {new_power - old_power:+g}，{'替换' if keep else '保留'}")
+        if not held:
+            raise _Stop(f"{name} 锁定的 {'、'.join(ATTR_NAMES[a] for a in lock)} 洗完变了（{_show(new)}），已保留原属性并停止，请到游戏里核对")
+        plans[eid] = (name, row, _reread(ctx, eid, name, new if keep else cur))
+    gain = sum(flag_power(item, weights) for _n, _r, item in plans.values()) - sum(start.values())
+    full = [name for name, row, item in plans.values() if flag_full(item, flag_ranges(row))]
+    parts = [f"共洗 {washes} 次（花魄心 {spent}）" if spent else f"共洗 {washes} 次", f"阵法战力 {gain:+g}",
+             f"全满 {len(full)}/{len(plans)} 件"]
+    if len(full) == len(plans):
+        parts.append(FORMATION_FULL)
+    elif not any(pools.values()) and heart - spent <= 0 and opt.get("heart"):
+        parts.append("魄心到了这次的上限" if heart else "魄心没填上限或背包里没有")
+    notes.append("，".join(parts))
+
+
+def power_weights() -> dict[str, int] | None:
+    """战力系数：FightPowerManager.getFightPowerByItemVo 用 PowerAttribute 第 1 行（每条属性 × 系数相加）。读不到或不是整数 → None。"""
+    row = state.row("PowerAttribute", 1)
+    if not row:
+        return None
+    out = {}
+    for attr, _ in ATTRS:
+        v = state.real(row.get(attr))
+        if v is None or v < 0 or v != int(v):
+            return None
+        out[attr] = int(v)
+    return out
+
+
+def flag_ranges(row: Mapping[str, Any]) -> dict[str, tuple[int, int]] | None:
+    """这件精魄 / 阵眼出得了的属性 → (下限, 上限)：免费和魄心洗都按普通范围（_VIP 那一套是魄晶 / 魄玉洗的，BasicViewWash.attrVips）。
+    读不懂 → None（不洗）。"""
+    out = {}
+    for attr in str(row.get("attributes") or "").split(";"):
+        lo, _, hi = str(row.get(attr, "")).partition(";")
+        lo_n, hi_n = state.num(lo), state.num(hi)
+        if attr not in ATTR_NAMES or lo_n is None or hi_n is None or not 0 <= lo_n <= hi_n:
+            return None
+        out[attr] = (lo_n, hi_n)
+    return out or None
+
+
+def flag_power(item: Mapping[str, Any], weights: Mapping[str, int]) -> float:
+    return sum(w * (state.real(item.get(a)) or 0) for a, w in weights.items())
+
+
+def flag_full(item: Mapping[str, Any], ranges: Mapping[str, tuple[int, int]] | None) -> bool:
+    return bool(ranges) and all((state.real(item.get(a)) or 0) >= hi for a, (_lo, hi) in ranges.items())
+
+
+def _add_uniform(dist: list[float], step: int, size: int) -> list[float]:
+    """分布（下标 = 值）加上 step × 均匀分布 {0..size-1}（每个整数一样可能，游戏说明 Tips 740）。"""
+    span = step * size
+    out_len = len(dist) + step * (size - 1)
+    acc = [0.0] * out_len
+    for k in range(out_len):
+        acc[k] = (dist[k] if k < len(dist) else 0.0) + (acc[k - step] if k >= step else 0.0)
+    return [(acc[k] - (acc[k - span] if k >= span else 0.0)) / size for k in range(out_len)]
+
+
+def lock_choices(item: Mapping[str, Any], ranges: Mapping[str, tuple[int, int]] | None,
+                 weights: Mapping[str, int]) -> list[tuple[list[str], float]]:
+    """这件这次洗的几种锁法和各自的期望战力提升（洗出来更高才留新：E[max(0, 新 − 旧)]）。
+    锁法只看“离上限最近的先锁”的前 k 条（k = 0…条数−1，游戏不让全锁）；满了的永远排最前。"""
+    if not ranges:
+        return []
+    cur = {a: state.real(item.get(a)) or 0 for a in ranges}
+    order = sorted(ranges, key=lambda a: (-(cur[a] >= ranges[a][1]),
+                                          -((cur[a] - ranges[a][0]) / (ranges[a][1] - ranges[a][0]) if ranges[a][1] > ranges[a][0] else 1.0),
+                                          list(ATTR_NAMES).index(a)))
+    out, dist, base, now = [], [1.0], 0, 0.0
+    for k in range(len(order) - 1, -1, -1):  # 从后往前加：没锁的是 order[k:]
+        a = order[k]
+        lo, hi = ranges[a]
+        w = weights.get(a, 0)
+        if w:
+            dist = _add_uniform(dist, w, hi - lo + 1)
+            base += w * lo
+            now += w * cur[a]
+        gain = sum(pr * (base + i - now) for i, pr in enumerate(dist) if base + i > now)
+        out.append((order[:k], gain))
+    return out[::-1]
 
 
 RUNNERS = {"fabao": run_fabao, "feather": run_feather, "formation": run_formation}
 
 
-def times_of(opt: Mapping[str, Any], key: str = "") -> int:
-    """这一块最多洗几次；羽毛不设上限（每天自动把免费次数用完）。"""
-    if key in UNAVAILABLE:
-        return 0
-    if key in UNCAPPED:
-        return TIMES_MAX
-    n = state.num(opt.get("times"))
-    return n if n is not None and 0 < n <= TIMES_MAX else 0
-
-
 def summary(options: Mapping[str, Any]) -> str:
     """任务行上的摘要：开着的几块。"""
-    on = [text for key, text in MODULES if (options.get(key) or {}).get("on") and times_of(options.get(key) or {}, key)]
+    on = [text + ("（耗魄心）" if key == "formation" and (options.get(key) or {}).get("heart") else "")
+          for key, text in MODULES if (options.get(key) or {}).get("on")]
     return "、".join(on) if on else "未设置"
 
 
-@task(ID, "自动洗练", keys={"fabao", "feather", "formation"}, writes=(R_FABAO_FREE, R_FEATHER_FREE, R_FEATHER_SURE, R_FLAG, R_FLAG_SURE))
+@task(ID, "自动洗练", keys={"fabao", "feather", "formation"}, writes=(R_FABAO_FREE, R_FEATHER_FREE, R_FEATHER_SURE, R_FLAG, R_FLAG_SURE))  # 阵法的魄心洗也走 R_FLAG
 def run(ctx: TaskContext) -> TaskResult:
     parts, washed, failed, user_stopped, idle, spare = [], 0, False, False, [], []
-    todo = [(key, text, opt) for key, text in MODULES if (opt := ctx.options.get(key) or {}).get("on") and times_of(opt, key)]
+    todo = [(key, text, opt) for key, text in MODULES if (opt := ctx.options.get(key) or {}).get("on")]
     if todo:  # 登录快照可能过时（前面的任务、游戏里手动换过羽毛 / 洗过）：每次洗之前重新读一次，按最新的属性和材料来
         ctx.log("读取角色状态（法宝、翅膀羽毛、精魄、材料）")
         try:
@@ -685,12 +805,12 @@ def run(ctx: TaskContext) -> TaskResult:
         if ctx.stopped:
             user_stopped = True
             break
-        free = free_left(ctx.info, key)
+        free = 10 ** 6 if key == "formation" else free_left(ctx.info, key)  # 阵法两个免费池 + 魄心自己算（run_formation）
         if free is None:
             parts.append(f"{text}：读不到 VIP 等级或今天的免费洗炼次数，不洗")
             failed = True
             continue
-        budget, notes, clean = _Budget(ctx, times_of(opt, key), free), [], True
+        budget, notes, clean = _Budget(ctx, free), [], True
         try:
             RUNNERS[key](ctx, opt, budget, notes)
         except _UserStop as exc:
@@ -702,6 +822,12 @@ def run(ctx: TaskContext) -> TaskResult:
             clean = False
             failed = failed or not isinstance(exc, _Out)
         washed += budget.done
+        failed = failed or budget.unsure
+        if key == "formation":
+            parts.append(f"{text}：{'；'.join(notes)}")
+            if clean and any(n.endswith(FORMATION_FULL) for n in notes):
+                idle.append(text)
+            continue
         rest = free - budget.done
         parts.append(f"{text}洗 {budget.done} 次（今天的免费次数还剩 {rest}）：{'；'.join(notes)}")
         if clean and notes and all(n.endswith(("已达标", ALL_LOCKED)) for n in notes):
@@ -718,9 +844,8 @@ def run(ctx: TaskContext) -> TaskResult:
     if user_stopped and not any("已被用户停止" in part for part in parts):
         parts.append("已被用户停止" if washed else "已被用户停止，未洗练")
     profile = {**feather_profile(ctx.info), **fabao_profile(ctx.info), IDLE: "、".join(idle)}  # 翅膀羽毛、法宝清单：设置里照它列；IDLE：界面把任务名标红
-    parts.extend(f"{text}：暂未开放" for key, text in MODULES if key in UNAVAILABLE and (ctx.options.get(key) or {}).get("on"))
     if not parts:
-        return TaskResult(ID, SKIPPED, "三块都没开（点“选择”打开要洗的，填上次数和条件）", profile=profile)
+        return TaskResult(ID, SKIPPED, "三块都没开（点“选择”打开要洗的，设好条件）", profile=profile)
     if not LIVE:
         return TaskResult(ID, SKIPPED, "洗练还没开启，没有发出任何洗练请求，下面只是识别到的情况：\n" + "\n".join(parts), profile=profile)
     status = BLOCKED if failed else SUBMITTED if washed else SKIPPED

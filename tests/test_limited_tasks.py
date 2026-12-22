@@ -329,8 +329,8 @@ class PairTests(unittest.TestCase):
 
     def test_registered_on_limited_page_in_order(self):
         limited = [i for i, spec in load_tasks().items() if spec.group == "活动"]
-        self.assertEqual(limited, ["double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "cloud_ladder", "mid_autumn_bobing", "golden_autumn", "bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian", "cyclic_trial", "game_high_jump", "teacher_day", "three_hit", "danfang", "pet_cup_guess", "chapter_role", "login_gift", "limited_quest", "dragon_treasure", "relic_treasure"])
-        for tid in ("bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian"):
+        self.assertEqual(limited, ["double_drop", "online_welfare", "festival", "hallowmas", "double11_dog", "cloud_ladder", "mid_autumn_bobing", "golden_autumn", "bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian", "christmas", "cyclic_trial", "game_high_jump", "teacher_day", "three_hit", "danfang", "pet_cup_guess", "chapter_role", "login_gift", "limited_quest", "dragon_treasure", "relic_treasure"])
+        for tid in ("bull_demon", "magic_dragon", "gm_spar", "challenge_gm", "xing_tian", "christmas"):
             spec = load_tasks()[tid]
             self.assertEqual((spec.modes, spec.default_mode, spec.choices), ((("普通", "普通"), ("噩梦", "噩梦")), "噩梦", None))
 
@@ -390,6 +390,30 @@ class GmSparTests(PairTests):
 
     def test_registered_on_limited_page_in_order(self):
         pass  # 页面顺序已在 PairTests 里查
+
+    def test_closed_activity_or_unknown_time_does_not_create(self):
+        for tid, normal, nightmare in self.CASES:
+            conn = self.conn()
+            self.assertEqual(self.go(tid, conn, self.info(normal, nightmare), now=self.LATER).status, "skipped")
+            self.assertEqual(self.go(tid, conn, self.info(normal, nightmare), now=None).status, "blocked")
+            self.assertEqual(conn.sent, [])
+
+
+class ChristmasTests(PairTests):
+    """拯救圣诞（500101 圣诞魔人普通 / 500130 噩梦）：数据表快照（9/28）里是上一期（活动 1841：2025/12/15 ~ 2026/1/11），用那一期的日期测。"""
+
+    CASES = (("christmas", 500101, 500130),)
+    OPEN = int(datetime(2025, 12, 20, 12, tzinfo=timezone(timedelta(hours=8))).timestamp())
+    LATER = int(datetime(2026, 1, 12, 12, tzinfo=timezone(timedelta(hours=8))).timestamp())
+
+    def go(self, tid, conn, info, mode=None, now=OPEN):
+        return super().go(tid, conn, info, mode, now)
+
+    def test_registered_on_limited_page_in_order(self):
+        spec = load_tasks()["christmas"]  # 页面顺序已在 PairTests 里查
+        self.assertEqual(spec.title, "拯救圣诞")
+        self.assertTrue(spec.window(self.OPEN))
+        self.assertFalse(spec.window(self.LATER))
 
     def test_closed_activity_or_unknown_time_does_not_create(self):
         for tid, normal, nightmare in self.CASES:

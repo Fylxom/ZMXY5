@@ -108,7 +108,9 @@ class ScheduleTests(unittest.TestCase):
 
     def test_due_preflight_passes_background_flag_without_saving_done(self):
         fake = mock.Mock()
+        # _trace_crashes 会写真实设置目录的 crash_log.txt，测试里不能真跑
         with mock.patch.object(sys, "argv", ["program", scheduling.FLAG]), mock.patch.object(store, "Store") as cls, \
+                mock.patch.object(entry, "_trace_crashes"), \
                 mock.patch.dict(sys.modules, {"zmxy.gui": types.SimpleNamespace(main=fake)}):
             self.enterContext(mock.patch.object(globalcfg_mod(), "due", return_value=["pvp_match"]))
             entry.main()
@@ -981,6 +983,18 @@ class BackgroundTests(unittest.TestCase):
     def test_idle_background_instance_exits_after_queue_is_empty(self):
         self.win._timer_checked = time.monotonic()
         with mock.patch.object(self.win, "_tick_timers"), mock.patch.object(self.app, "quit") as quit_:
+            self.win._pump()
+        quit_.assert_called_once_with()
+
+    def test_background_instance_waits_for_script_export_before_exiting(self):
+        """2026-12-22：后台定时几秒就退出，导出被打断 5 次，新版脚本一直没有。"""
+        from zmxy import scriptsync
+        self.win._timer_checked = time.monotonic()
+        with mock.patch.object(self.win, "_tick_timers"), mock.patch.object(self.app, "quit") as quit_, \
+                mock.patch.object(scriptsync, "exporting", return_value=True) as exporting:
+            self.win._pump()
+            quit_.assert_not_called()
+            exporting.return_value = False
             self.win._pump()
         quit_.assert_called_once_with()
 

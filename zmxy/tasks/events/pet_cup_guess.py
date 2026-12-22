@@ -147,11 +147,22 @@ def run(ctx: TaskContext) -> TaskResult:
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "用户停止，未竞猜")
     ctx.log(text)
+    if area == 0:
+        # 照手动的顺序：客户端只能先点开选手所在的赛区标签（getPetWorldCupAreaData）再点他竞猜。原来读完 16 个赛区直接猜，
+        # 最后打开的是第 16 赛区：12-16～12-18 程序押的人都晋级了、服务器也记着竞猜，却一次奖励都没发；
+        # 只有手动猜的 12-15 有（用户 2026-12-19）。疑服务器按最后打开的赛区记这次竞猜，所以猜前重开一次这个赛区
+        users = round_users(ctx.request(R_AREA, {"area": best["_area"]}), group)
+        if users is None or not any(u.get("rid") == best["rid"] for u in users):
+            return TaskResult(ID, BLOCKED, f"{text}；重开{where}时对阵里没有这个人，未竞猜")
     try:
         reply = ctx.request(R_GUESS, {"rid": best["rid"]})
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"{text}；服务器拒绝：{exc}")
+    ctx.log(f"斗宠擂台竞猜：服务器回复 {reply}")
+    # 客户端 guessBack → PwcManager.updateGuess 就用这条回复里的 guess（"阶段_轮" → rid）当已竞猜记录：这里也拿它核对记上了没有
     mine = reply.get("guess") if isinstance(reply, Mapping) else None
-    if isinstance(mine, Mapping) and mine.get(f"{area}_{group}") not in (None, best["rid"]):
-        return TaskResult(ID, BLOCKED, f"{text}；回复里记的竞猜对象不是这个人，请登录游戏核对")
-    return TaskResult(ID, SUBMITTED, text)
+    got = mine.get(f"{area}_{group}") if isinstance(mine, Mapping) else None
+    if got != best["rid"]:
+        why = "回复里没有这一轮的竞猜记录" if got is None else f"回复里记的竞猜对象是 {got}，不是这个人"
+        return TaskResult(ID, BLOCKED, f"{text}；{why}，请登录游戏核对")
+    return TaskResult(ID, SUBMITTED, text + "；服务器已记下")

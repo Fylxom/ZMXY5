@@ -4,8 +4,12 @@
 开打前 10 分钟起能进场、但还不能打（UnionBossModule 调试窗口：可进时间 = bossCopyBeginTime − 600000 毫秒）。
 所以“开打前几分钟”最多填 LEAD_MAX = 10（用户 2026-12-15）。
 
-各联盟开打时间不一样，不登录不知道：每次执行任务进角时（runner.on_union），记下这个存档在进角信息里看到的开打时间
-（联盟对象的 bossCopyBeginTime，毫秒；客户端 MyUnionVo 从同一个联盟对象读它）。没有（-1 = 这周没约）就不记，
+各联盟开打时间不一样，不登录不知道：每次执行任务进角时（runner.on_union），记下这个存档的开打时间
+（联盟对象的 bossCopyBeginTime，毫秒；客户端 MyUnionVo 从同一个联盟对象读它）。进角信息里的联盟对象不带这个字段
+（客户端只在打开联盟面板时 getLeagueInfo 拿到，UnionProxy → UnionManager.initMyUnion）：原来只看进角信息，
+一次都没记下过，定时从没到点、“立即执行”也没反应（用户 2026-12-19）。用户定：联盟贡献顺带应战联盟Boss时看——
+应战回复带整个联盟对象（客户端 applyBack → initMyUnion），从里面取（alliance._boss_apply，不另发请求）。
+所以只有程序应战过的存档能记下；手动应战的、应战以后盟主又改时间的赶不上（“立即执行”不受影响）。没有（-1 = 这周没约）就不记，
 已经记下的旧时间不删：过了就不会再到点。字段是照客户端推断的，**未真机验证**。
 盟主在记下以后又改了时间、或这个存档这周没进过游戏，定时会错过这一场（用户 2026-12-15 选的“程序自己记”，知道这个限制）。
 
@@ -40,6 +44,18 @@ def start_of(info: Any) -> str | None:
         return servertime.clock(raw / 1000).strftime(_FMT)
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def report(username: str, slot: int | None, start: str | None) -> None:
+    """任务里读到的开打时间交给界面记下（和进角时同一个登记 runner.on_union）；没登记 / 出错都不影响任务。"""
+    from . import runner
+    listener = runner.on_union
+    if listener is None or not slot or start is None:
+        return
+    try:
+        listener(username, slot, start)
+    except Exception:
+        pass
 
 
 def lead_of(cfg: Mapping[str, Any]) -> int:

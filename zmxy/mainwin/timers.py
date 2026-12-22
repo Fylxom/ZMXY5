@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 from .. import core, globalcfg, netcheck, runner, scheduling, servertime, timeplan, timerlog, unionplan
 from ..store import login_key, split_login
 from ..taskdef import unpicked
-from ..widgets import STATUS_LABEL, SUB, WARN, RButton, hbox, label, set_fg, set_tip, vbox
+from ..widgets import STATUS_LABEL, SUB, WARN, RButton, hbox, label, repaint_after_show, set_fg, set_tip, vbox
 from .parts import bring_front, copy_all_button, text_view
 from .rules import WeeklyPlan, is_daily_task, weekly_items, weekly_on, weekly_plan, weekly_run_ids
 from .running import read_error
@@ -92,6 +92,7 @@ class TimersMixin:
         win = self.timer_log_win
         if win is None:
             win = self.timer_log_win = QWidget(self, Qt.Window)
+            repaint_after_show(win)
             win.setWindowTitle(f"定时记录 · 最近 {timerlog.KEEP_DAYS} 天")
             win.resize(820, 500)
             col = vbox(win)
@@ -233,14 +234,16 @@ class TimersMixin:
         self.timer_queue = waiting
         self._save_pending()
 
-    def _item_due(self, item: str) -> list[Queued]:
-        """一个定时项到点：按时刻的每个账号排一项（同账号的几个存档在一次执行里依次做）；按开放时段的每个存档排一项（账号级每账号一项）。"""
+    def _item_due(self, item: str, manual: bool = False) -> list[Queued]:
+        """一个定时项到点：按时刻的每个账号排一项（同账号的几个存档在一次执行里依次做）；按开放时段的每个存档排一项（账号级每账号一项）。
+        manual：“立即执行”，联盟Boss不看各存档到没到开打时间，打了勾的都排（任务进场自己看这一场在不在）。"""
         if item in globalcfg.CLOCK_ITEMS:
             return [(acc, None, globalcfg.queue_id(item)) for acc, _slots in globalcfg.targets(self.store, item)]
         if item == globalcfg.UNION:  # 各存档各自的开打时间：只排到点的那几个
-            fire = set(globalcfg.union_fire(self.store))
+            # “立即执行”原来也走这里：没到开打时间的存档一个都排不上，点了什么都不发生，日志也没有（用户 2026-12-19）
+            fire = None if manual else set(globalcfg.union_fire(self.store))
             return [(acc, slot, item) for acc, slots in globalcfg.targets(self.store, item) for slot in slots
-                    if globalcfg.retry_key(acc.get("username", ""), slot) in fire]
+                    if fire is None or globalcfg.retry_key(acc.get("username", ""), slot) in fire]
         full = timeplan.full(globalcfg.section(self.store, item), servertime.clock().strftime("%Y-%m-%d"))
         out, skipped = [], []
         for acc, slots in globalcfg.targets(self.store, item):
@@ -404,7 +407,7 @@ class TimersMixin:
     def _queue_now(self, item: str) -> None:
         """“立即执行”（定时页按钮、命令行 timer run）：不管开关和时间，现在就排进队列。
         记下是手动的，开始时日志写“立即执行”而不是“到点”（2026-12-10：关开关时点到旁边的立即执行，日志写“到点”，以为是关开关触发的）。"""
-        due = self._item_due(item)
+        due = self._item_due(item, manual=True)
         self._manual_timers = getattr(self, "_manual_timers", set()) | {(acc.get("username", ""), tid) for acc, _slot, tid in due}
         self.timer_queue += due
         self._tick_timers()

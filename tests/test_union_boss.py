@@ -132,16 +132,12 @@ class UnionBossTests(unittest.TestCase):
         self.assertTrue(HP * 0.075 < conn.mine <= HP * 0.1, conn.mine)
 
     def test_late_entry_scales_target_to_remaining_hp(self):
-        """开战一半才进场：目标按剩下的血换算（10% → 5%），不补前面错过的，秒伤和准时进场差不多（用户 2026-12-15）。"""
-        def rate(conn):
-            return conn.mine / (conn.times[-1] - conn.times[0])
-
-        on_time, res = self.fight(damage=10, boss={"hpMax": HP})
-        self.assertEqual(res.status, "submitted", res.detail)
+        """开战一半才进场：目标按剩下的血换算（10% → 5%），不补前面错过的（用户 2026-12-15）。
+        Boss 剩下的一半时间里只打 5%，平均秒伤就和准时进场一样；改前要在这一半时间里补满 10%（顶着 3 倍上限打）。
+        不直接比两场的秒伤：单场节拍忽高忽低，比值约 1 成会超过 1.3 倍（2026-12-16 连跑 40 次查出的偶发失败）。"""
         late, res = self.fight(damage=10, boss={"hpMax": HP}, wait=-115.0)
         self.assertEqual(res.status, "submitted", res.detail)
         self.assertTrue(HP * 0.1 * 0.40 < late.mine <= HP * 0.1 * 0.5, late.mine / HP)
-        self.assertLess(rate(late), rate(on_time) * 1.3, (rate(late), rate(on_time)))
 
     def test_small_target_is_not_scaled_when_late(self):
         """填的目标低于 0.2%：晚进场也不换算，照常补满。"""

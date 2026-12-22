@@ -114,17 +114,12 @@ def launch(window: bool = False) -> str:
         return "不是 Windows，没法自动打开"
     from .entry import CONTROL
     from .scheduling import FLAG, launch_command
-    from .tablesync import frozen
-    if not window or frozen():
-        try:
-            cmd, cwd = launch_command()  # 和定时任务后台运行同一个程序（源码 = pythonw，打包 = 外层 exe）
-        except OSError as exc:
-            return f"打开主程序失败：{exc}"
-        cmd = [CONTROL if x == FLAG else x for x in cmd] if not window else [x for x in cmd if x != FLAG]
-        line = subprocess.list2cmdline(cmd)
-    else:
-        root = Path(__file__).resolve().parents[1]
-        line, cwd = f'cmd.exe /c "{root / "run_gui.bat"}"', root
+    try:
+        cmd, cwd = launch_command()  # 和定时任务后台运行同一个程序（源码 = pythonw，不弹黑色命令行窗口；打包 = 外层 exe）
+    except OSError as exc:
+        return f"打开主程序失败：{exc}"
+    cmd = [CONTROL if x == FLAG else x for x in cmd] if not window else [x for x in cmd if x != FLAG]
+    line = subprocess.list2cmdline(cmd)
     script = ("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$env:ZR_LINE; CurrentDirectory=$env:ZR_CWD};"
               " exit $r.ReturnValue")
     try:

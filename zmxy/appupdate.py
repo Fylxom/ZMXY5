@@ -329,11 +329,39 @@ def install(new: Path) -> None:
 
 
 def relaunch_command() -> tuple[list[str], str]:
-    """重开本程序用的命令行和工作目录：打包版 = 那个 exe；源码运行 = 照这次的命令行（python -m zmxy.entry）。"""
+    """重开本程序用的命令行和工作目录：打包版 = 那个 exe；源码运行 = 照这次的命令行（python -m zmxy.entry）。
+    去掉后台参数：后台唤起、后来被用户叫出窗口的，照原样重开会因为没到点马上退出，窗口就没了。"""
+    from .entry import CONTROL
+    from .scheduling import FLAG
     if current_version() is not None:
         target = exe_path()
         return [str(target)], str(target.parent)
-    return [sys.executable, *sys.orig_argv[1:]], os.getcwd()
+    return [sys.executable, *(a for a in sys.orig_argv[1:] if a not in (FLAG, CONTROL))], os.getcwd()
+
+
+def source_state() -> dict[str, tuple[int, int]]:
+    """源码运行：zmxy/ 下每个 .py 的（修改时间, 大小），用来看程序开着时代码改过没有。打包版 = 空。"""
+    if current_version() is not None:
+        return {}
+    root = Path(__file__).resolve().parent
+    out = {}
+    for path in root.rglob("*.py"):
+        try:
+            info = path.stat()
+        except OSError:  # 正在被替换：下次再看
+            continue
+        out[path.relative_to(root).as_posix()] = (info.st_mtime_ns, info.st_size)
+    return out
+
+
+def source_loads() -> bool:
+    """现在的代码能不能正常载入（另开一个进程试，不开窗口、不登录）：改到一半的代码不能拿来重启，不然程序就起不来了。"""
+    try:
+        return subprocess.run([sys.executable, "-B", "-c", "from zmxy import core, gui; core.load_tasks()"],
+                              cwd=Path(__file__).resolve().parents[1], timeout=120, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def restart_after_exit() -> None:

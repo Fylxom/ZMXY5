@@ -107,6 +107,25 @@ class RunnerHookTests(unittest.TestCase):
             runner._tell_union(acc, {})
         self.assertEqual(got, [("u", 2, "2026-12-19 19:00"), ("u", 2, None)])
 
+    def test_boss_apply_reply_gives_start(self):
+        """进角信息里没有开打时间（真机 12-19：seen 一直空）：联盟贡献顺带应战时，从应战回复的联盟对象里取（用户 2026-12-19），不另发请求。"""
+        from tests.support import FakeConn, new_session
+        from zmxy import protocol as p
+        from zmxy.core import TaskContext, load_tasks
+        from zmxy.tasks import alliance
+        for reply, want in (({"league": {"leagueId": 7, "bossCopyBeginTime": START * 1000}, "everyWeekSetting": {"leagueBossCopyCnt": 1}},
+                             [("u", 1, "2026-12-19 19:00")]), ({}, [])):
+            with self.subTest(reply=reply):
+                got = []
+                conn = FakeConn({alliance.R_APPLY: reply})
+                info = {"league": {"leagueId": 7, "bossCopyStatus": -1}, "everyWeekSetting": {"leagueBossCopyCnt": 0}}
+                session = new_session(conn, info, now=ts(2026, 12, 17))
+                session.bind(load_tasks()[alliance.ID])
+                with mock.patch.object(runner, "on_union", lambda *a: got.append(a)):
+                    self.assertEqual(alliance._boss_apply(TaskContext(session)), ("联盟Boss已应战", False))
+                self.assertEqual(got, want)
+                self.assertEqual(conn.routes(), [alliance.R_APPLY])
+
     def test_listener_error_never_breaks_task(self):
         acc = mock.Mock(slot=2)
         acc.config.username = "u"
@@ -154,6 +173,13 @@ class UnionTimerGuiTests(unittest.TestCase):
         with mock.patch.object(self.win, "_run_timed", side_effect=lambda acc, slot, tid: ran.append((slot, tid)) or True), \
                 mock.patch.object(globalcfg.servertime, "clock", return_value=at(18, 57)):
             self.win._tick_timers()
+        self.assertEqual(ran, [(2, globalcfg.UNION)])
+
+    def test_run_now_queues_ticked_saves_without_waiting_for_start(self):
+        """定时页“立即执行”：不管到没到开打时间、记没记下开打时间，打了勾的存档都做（12-19 点了什么都不发生）。"""
+        ran = []
+        with mock.patch.object(self.win, "_run_timed", side_effect=lambda acc, slot, tid: ran.append((slot, tid)) or True),                 mock.patch.object(globalcfg.servertime, "clock", return_value=at(12, 0)):
+            self.win.run_global(globalcfg.UNION)
         self.assertEqual(ran, [(2, globalcfg.UNION)])
 
     def test_union_boss_goes_before_other_queued_timers(self):

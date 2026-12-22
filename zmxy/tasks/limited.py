@@ -1,4 +1,4 @@
-"""活动页：云梯夺宝、中秋博饼、金秋送福、决战牛魔、挑战GM与挑战刑天。
+"""活动页：云梯夺宝、中秋博饼、金秋送福、决战牛魔、挑战GM、挑战刑天与拯救圣诞。
 
 * 云梯夺宝 / 中秋博饼：次数 = 表里的每日免费次数 - ``everyDaySetting`` 的已用计数（``cloudLadderCount`` / ``boCakeCnt``）。
   表值不是正整数、已用数读不到都阻止；发出请求就先记一次（本连接内不会重复用同一份次数），响应缺字段不重发。
@@ -7,10 +7,10 @@
 * 中秋博饼免费次数用完后接着用背包里的骰子（``MidAutumn.midAutumnPropId``，每次 ``midAutumnPropNum`` 个，``midBoCake {type:1}``，
   客户端 MidAutumnModule.update 同一顺序：免费 → 骰子）；**不发 type 2（点券）**；全天合计不超过 ``dayMaxNum``（已博次数 ``boCakeCnt``）。骰子是日常任务 / 限时任务的奖励，
   所以这个任务排在它们后面（``last``），用之前重新读一次背包。
-* 决战牛魔（组类型 9）、挑战魔龙（组类型 7）、挑战GM（组类型 12）、挑战刑天（组类型 10）：两个单人关卡（普通 / 噩梦）共用每日免费次数，走普通的"创建→拾取→结算"；
+* 决战牛魔（组类型 9）、挑战魔龙（组类型 7）、挑战GM（组类型 12）、挑战刑天（组类型 10）、拯救圣诞（组类型 23，圣诞魔人）：两个单人关卡（普通 / 噩梦）共用每日免费次数，走普通的"创建→拾取→结算"；
   只开放期内才打（``Dungeon.activityId`` → Activity 档期）。难度选择同快速养成：行上点按，默认噩梦。
 
-被顶号打断（recheck）：中秋博饼、决战牛魔、挑战魔龙、GM切磋、挑战刑天重跑时都按重新登录读到的服务器次数重算
+被顶号打断（recheck）：中秋博饼、决战牛魔、挑战魔龙、GM切磋、挑战刑天、拯救圣诞重跑时都按重新登录读到的服务器次数重算
 （``boCakeCnt`` + 背包骰子数 / 关卡共享 ``dailyCount``），没有固定次数，被打断的那一次算了就少做一次。
 金秋送福也标：三种箱子都不花点券（“点券箱”是别处累计花过的点券解锁的，见 run_red），重跑重新读三个服务器计数，领过的不会再领。
 云梯夺宝也标，但不能只信服务器的每日次数（当天出现过扔了却没记上），扔骰子前在断点里记见证（见 ``_settle_throw``）；
@@ -510,7 +510,7 @@ def run_red(ctx: TaskContext) -> TaskResult:
 # 难度在行上点按切换（默认噩梦），用掉今日剩余的免费次数。
 LEVELS = ("普通", "噩梦")
 DEFAULT_LEVEL = "噩梦"
-BULL_ID, DRAGON_ID, GM_ID, XING_TIAN_ID = "bull_demon", "magic_dragon", "gm_spar", "xing_tian"
+BULL_ID, DRAGON_ID, GM_ID, XING_TIAN_ID, CHRISTMAS_ID = "bull_demon", "magic_dragon", "gm_spar", "xing_tian", "christmas"
 CHALLENGE_GM_ID = "challenge_gm"
 
 
@@ -571,3 +571,4 @@ register_pair(DRAGON_ID, "挑战魔龙", 7)
 register_pair(GM_ID, "GM切磋", 20)
 register_pair(CHALLENGE_GM_ID, "挑战GM", 12, recheck=False)  # 免费次数用完直接扣点券：被顶号时问用户
 register_pair(XING_TIAN_ID, "挑战刑天", 10)
+register_pair(CHRISTMAS_ID, "拯救圣诞", 23)

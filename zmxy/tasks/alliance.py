@@ -121,7 +121,12 @@ def _boss_apply(ctx: TaskContext) -> tuple[str, bool]:
     week = reply.get("everyWeekSetting") if isinstance(reply, dict) else None
     if isinstance(week, dict) and isinstance(ctx.info, dict):
         ctx.info.setdefault("everyWeekSetting", {}).update(week)
-    ctx.log("联盟Boss已应战")
+    # 应战回复带整个联盟对象（客户端 applyBack → UnionManager.initMyUnion），里面有开打时间：顺带交给定时页的联盟Boss
+    # （进角信息里没有这个时间；用户 2026-12-19 定在这时候看，不另发请求）
+    from .. import unionplan
+    start = unionplan.start_of(reply)
+    unionplan.report(ctx.session.config.username, ctx.session.slot, start)
+    ctx.log(f"联盟Boss已应战；开打时间 {start or '回复里没有'}")
     return "联盟Boss已应战", False
 
 

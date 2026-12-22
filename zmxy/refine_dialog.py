@@ -881,50 +881,44 @@ class _FeatherPage(_ReadPage):
         return None
 
 
-class _AttrPage:
-    """阵法（暂未开放，refine.UNAVAILABLE 去掉就用这一页）：12 条属性各填一个百分数。"""
-
-    COLS = 6  # 属性一行放几个
+class _FormationPage:
+    """阵法：身上的精魄和阵眼一起洗，目标全满，按战力提升挑着洗（refine.run_formation）。可选消耗魄心，填这次最多花多少。"""
 
     def __init__(self, dlg: RefineDialog, col: QVBoxLayout, key: str, opt: dict[str, Any]) -> None:
         self.dlg, self.key = dlg, key
-        self.text = dict(refine.MODULES)[key]
-        box, self.attrs = self._attr_grid(opt.get("attrs") or {})
-        col.addWidget(box)
-        _add_note(col, "洗阵眼里装着的精魄。要哪条属性就填 1–100：这条至少洗到上限的百分之几（有这条就行填 1），留空 = 不要这条。每种精魄只看它出得了的那几条。",
-                  "达标的条数更多才替换，要的都达标为止。自动锁定：达标的那几条锁上再洗。",
-                  "只用今天的免费洗炼次数（VIP 7 起每天 1 次），不耗魄心。达标后免费次数还有剩，任务名会变红。")
-
-    def _attr_grid(self, saved: dict[str, Any]) -> tuple[QWidget, dict[str, Field]]:
-        box, fields = QWidget(), {}
-        grid = QGridLayout(box)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(10)
-        for i, (attr, name) in enumerate(refine.ATTRS):
-            r, c = divmod(i, self.COLS)
-            grid.addWidget(label(name), r, c * 3)
-            fields[attr] = Field(str(saved.get(attr) or ""), width=46, height=28)
-            fields[attr].setAlignment(Qt.AlignCenter)
-            grid.addWidget(fields[attr], r, c * 3 + 1)
-            unit = label("%", 9, SUB)
-            unit.setFixedWidth(22)
-            grid.addWidget(unit, r, c * 3 + 2)
-        grid.setColumnStretch(self.COLS * 3, 1)
-        return box, fields
+        row = hbox()
+        row.addWidget(_tag("消耗魄心"))
+        self.heart = Switch(bool(opt.get("heart")))
+        row.addWidget(self.heart)
+        row.addSpacing(24)
+        row.addWidget(label("每次执行最多花"))
+        row.addSpacing(8)
+        self.cap = Field(str(opt.get("heart_max") or ""), width=90, height=28)
+        self.cap.setAlignment(Qt.AlignCenter)
+        row.addWidget(self.cap)
+        row.addSpacing(6)
+        row.addWidget(label("魄心"))
+        row.addStretch(1)
+        col.addLayout(row)
+        _add_note(col, "洗身上装着的全部精魄和阵眼，目标是每条属性都洗到上限。",
+                  "不死磕一件：每次都挑期望战力提升最大的那一件和锁法（锁离上限最近的几条）；洗出来战力更高才替换，否则保留。",
+                  "先用今天的免费次数（VIP 7 起精魄、阵眼各 1 次）。开了“消耗魄心”再按“期望战力提升 ÷ 这次花的魄心”挑；"
+                  "锁一条一次就多花一倍魄心，所以有时不锁、有时只锁最难的那条。花到上限或魄心不够这一次就停。",
+                  "战力按游戏里的公式算（每条属性 × 战力系数）。不用魄晶、魄玉，不碰点券。")
 
     def collect(self, opt: dict[str, Any]) -> str | None:
-        attrs = {a: f.get().strip() for a, f in self.attrs.items() if f.get().strip()}
-        if not all(v.isascii() and v.isdigit() and 1 <= int(v) <= 100 for v in attrs.values()):
-            return f"{self.text}的属性请填 1–100 的整数，或留空"
-        opt["attrs"], opt["lock"] = attrs, self.dlg.locks[self.key].get()
-        if opt["on"] and not attrs:
-            return f"{self.text}开着，请至少填一条要洗的属性"
+        cap = self.cap.get().strip()
+        opt["heart"] = self.heart.get()
+        if cap and not (cap.isascii() and cap.isdigit() and int(cap) > 0):
+            return "阵法每次最多花的魄心请填正整数，或留空"
+        opt["heart_max"] = int(cap) if cap else 0
+        if opt["heart"] and not cap:
+            return "阵法开了“消耗魄心”，请填每次执行最多花多少魄心"
         return None
 
 
 class RefineDialog(ReadDialog):
-    """自动洗练的选择：法宝 / 羽毛可设开关和筛选条件，每天自动用完免费次数；阵法暂未开放，保留旧配置。存进 cfg["options"]["refine"]。
+    """自动洗练的选择：法宝 / 羽毛可设开关和筛选条件，每天自动用完免费次数；阵法按战力洗到全满，可选消耗魄心。存进 cfg["options"]["refine"]。
     羽毛先选翅膀，再照游戏的洗炼界面把它上面的羽毛一根根列出来、写出现在的数值（“读取”登录看，记在 cfg["profile"]["wings"]），条件按翅膀 + 种类设。"""
 
     def __init__(self, master: QWidget, login: dict[str, Any], slot: int, cfg: dict[str, Any]) -> None:
@@ -932,8 +926,6 @@ class RefineDialog(ReadDialog):
         self.cfg, self.saved = cfg, False
         saved = cfg.get("options", {}).get(refine.ID, {})
         self.on: dict[str, Switch] = {}
-        self.times: dict[str, Field] = {}
-        self.locks: dict[str, Switch] = {}
         self.panels: dict[str, QWidget] = {}
         self.pages: dict[str, Any] = {}
         self.tabs = Segmented([(text, key) for key, text in refine.MODULES], refine.MODULES[0][0], self._show, seg_width=88)
@@ -952,16 +944,12 @@ class RefineDialog(ReadDialog):
         panel = self.panels[key] = QWidget()
         panel.setFixedWidth(PAGE_W)
         col = vbox(panel)
-        if key in refine.UNAVAILABLE:
-            panel.setMinimumHeight(180)
-            col.addWidget(label("暂未开放", 12, SUB), 1, Qt.AlignCenter)
-        else:
-            col.setAlignment(Qt.AlignTop)
-            self._build_head(col, key, opt)
-            col.addSpacing(16)
-            page = {"fabao": _FabaoPage, "feather": _FeatherPage}.get(key, _AttrPage)
-            self.pages[key] = page(self, col, key, opt)
-            col.addStretch(1)  # 较短的页把余量留在底部，控件和说明不被纵向拉散
+        col.setAlignment(Qt.AlignTop)
+        self._build_head(col, key, opt)
+        col.addSpacing(16)
+        page = {"fabao": _FabaoPage, "feather": _FeatherPage, "formation": _FormationPage}[key]
+        self.pages[key] = page(self, col, key, opt)
+        col.addStretch(1)  # 较短的页把余量留在底部，控件和说明不被纵向拉散
         self.stack.addWidget(panel)
 
     def _build_head(self, col: QVBoxLayout, key: str, opt: dict[str, Any]) -> None:
@@ -970,22 +958,7 @@ class RefineDialog(ReadDialog):
         head.addSpacing(8)
         self.on[key] = Switch(bool(opt.get("on")))
         head.addWidget(self.on[key])
-        if key not in refine.UNCAPPED:  # 法宝、羽毛没有次数框：每天自动用完免费次数
-            head.addSpacing(24)
-            head.addWidget(label("最多洗"))
-            head.addSpacing(8)
-            self.times[key] = Field(str(opt.get("times") or ""), width=70, height=28)
-            head.addWidget(self.times[key])
-            head.addSpacing(6)
-            head.addWidget(label("次"))
-            head.addSpacing(8)
-            head.addWidget(label("测试用上限，实际到免费次数用完为止", 9, SUB))
         head.addStretch(1)
-        if key == "formation":  # 自动锁定：和开关、次数排在同一行的右边（羽毛达标的一律锁上，没有这个开关）
-            head.addWidget(label("自动锁定已达标的属性"))
-            head.addSpacing(8)
-            self.locks[key] = Switch(bool(opt.get("lock", True)))
-            head.addWidget(self.locks[key])
         col.addLayout(head)
 
     @contextmanager
@@ -1020,23 +993,11 @@ class RefineDialog(ReadDialog):
         self.pages["fabao"].fill()
 
     # ---- 保存
-    def _times_error(self, key: str, text: str, opt: dict[str, Any]) -> str | None:
-        times = self.times[key].get().strip()
-        if times and not (times.isascii() and times.isdigit() and 1 <= int(times) <= refine.TIMES_MAX):
-            return f"{text}的次数请填 1–{refine.TIMES_MAX} 的整数，或留空"
-        opt["times"] = int(times) if times else 0
-        if opt["on"] and not times:
-            return f"{text}开着，请填最多洗几次"
-        return None
-
     def save(self) -> None:
         entry: dict[str, Any] = {}
-        for key, text in refine.MODULES:
-            if key in refine.UNAVAILABLE:
-                entry[key] = dict(self.cfg.get("options", {}).get(refine.ID, {}).get(key) or {})  # 保留旧设置，暂不执行
-                continue
+        for key, _text in refine.MODULES:
             opt: dict[str, Any] = {"on": self.on[key].get()}
-            error = (self._times_error(key, text, opt) if key in self.times else None) or self.pages[key].collect(opt)
+            error = self.pages[key].collect(opt)
             if error:
                 self._bad(key, error)
                 return

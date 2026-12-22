@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QPlainTextEdit, QSizePolicy, QWidget
 
 from .. import timerlog
 from ..logtable import LogTable
-from ..widgets import STATUS_LABEL, SUB, Card, Dialog, RButton, Select, font, hbox, label, vbox
+from ..widgets import STATUS_LABEL, SUB, Card, Dialog, RButton, Select, font, hbox, label, repaint_after_show, vbox
 from .parts import DetailText, bring_front, copy_all_button, text_view
 
 
@@ -85,6 +85,7 @@ class LogPageMixin:
         win = getattr(self, "log_history_win", None)
         if win is None:
             win = self.log_history_win = QWidget(self, Qt.Window)
+            repaint_after_show(win)
             win.setWindowTitle(f"日志历史 · 最近 {timerlog.KEEP_DAYS} 天")
             win.resize(860, 520)
             col = vbox(win)
@@ -147,6 +148,7 @@ class LogPageMixin:
             bring_front(shown_win)
             return
         win = QWidget(self, Qt.Window)
+        repaint_after_show(win)
         win.setAttribute(Qt.WA_DeleteOnClose)
         self.log_windows[key] = win
         win.setWindowTitle(f"完整日志 · {row[2]} · {row[1]} · {trail[0][0] if trail else row[0]}")

@@ -65,7 +65,7 @@ class PetCupGuessTests(unittest.TestCase):
         w = World(areas={3: board(a3, 3), 7: board(a7, 7), 9: board(a9, 9)})
         result = w.go()
         self.assertEqual(result.status, "submitted", result.detail)
-        self.assertEqual(w.conn.bodies("getPetWorldCupAreaData"), [{"area": i} for i in range(16)])
+        self.assertEqual(w.conn.bodies("getPetWorldCupAreaData"), [{"area": i} for i in range(16)] + [{"area": 9}])  # 最后重开押的那个赛区
         self.assertEqual(w.conn.bodies("guessChampion"), [{"rid": "r9_3"}])
         self.assertIn("第 10 赛区「选手9-3」", result.detail)
         self.assertIn("9/9 人，100%", result.detail)
@@ -146,6 +146,25 @@ class PetCupGuessTests(unittest.TestCase):
         with self.assertRaises(UncertainOutcome):
             w.go()
         self.assertEqual(len(w.conn.bodies("guessChampion")), 1)
+
+    def test_reply_without_this_round_recorded_blocks(self):
+        """服务器回复里的已竞猜记录没有这一轮（或记的是别人）：不算猜成，也不重发。"""
+        for reply in ({}, {"guess": {}}, {"guess": {"0_0": "rX"}}):
+            with self.subTest(reply=reply):
+                w = World(areas={9: board([9, 1] + [0] * 14, 9)})
+                real = w.handle
+                w.conn.handler = lambda route, body, real=real, reply=reply: reply if route == pc.R_GUESS else real(route, body)
+                r = w.go()
+                self.assertEqual(r.status, "blocked", r.detail)
+                self.assertEqual(len(w.conn.bodies("guessChampion")), 1)
+
+    def test_reopens_chosen_area_right_before_guess(self):
+        """和手动一样：竞猜前最后打开的是被押选手的赛区（真机 12-16～12-18 最后开着第 16 赛区去猜别的赛区，都没给奖励）。"""
+        w = World(areas={9: board([9, 1] + [0] * 14, 9)})
+        w.go()
+        routes = w.conn.routes()
+        self.assertEqual(routes[-2:], ["getPetWorldCupAreaData", "guessChampion"])
+        self.assertEqual(w.conn.bodies("getPetWorldCupAreaData")[-1], {"area": 9})
 
     def test_stop_before_guess(self):
         stop = threading.Event()

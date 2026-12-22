@@ -10,10 +10,14 @@ from typing import Any
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
-from .. import core, results, servertime, timerlog
+from .. import appupdate, core, results, scriptsync, servertime, timerlog
 from ..tasks import last_rewards, uid_lookup
 from ..widgets import STATUS_LABEL, notice
 from .rules import TITLE, Job, shown_name
+
+CODE_AT_START = appupdate.source_state()  # 载入界面时的代码：之后变了 = 程序跑的是旧代码
+CODE_EVERY = 60  # 秒：隔多久看一次代码改过没有
+CODE_QUIET = 600  # 秒：这么久没再变才算改完
 
 
 class EventsMixin:
@@ -56,16 +60,17 @@ class EventsMixin:
         if self._busy_sig != self._busy_now():  # 换了账号、执行开始/结束、护送开始等船：按钮跟着变
             self._refresh_busy()
         self._pump_step("table", self._table_restart_check)
+        self._pump_step("code", self._code_restart_check)
         if (self._pump_depth == 1 and self.background and not self.jobs and not self.timer_queue and not self._schedule_busy
                 and not self._global_checking and not self._ctl_holding() and not self._update_busy
-                and not self._phone_busy()):  # 检查 / 下载更新、写手机包的线程也等它做完
+                and not self._phone_busy() and not scriptsync.exporting()):  # 检查 / 下载更新、写手机包、导出反编译脚本的线程也等它做完
             QApplication.instance().quit()  # 后台这轮做完即退出，下次到点再由 Windows 唤起
 
     def _idle_for_restart(self) -> bool:
         """没有任何执行、排队、后台线程，也没有打开的弹窗 / 设置窗口：这时重开不会打断什么。"""
         return (not self.jobs and not self.timer_queue and not self.timed_names and not self.timed_inserted
                 and not self._schedule_busy and not self._global_checking and not self._ctl_holding()
-                and not self._update_busy and not self._phone_busy() and not self._version_reading
+                and not self._update_busy and not self._phone_busy() and not self._version_reading and not scriptsync.exporting()
                 and QApplication.activeModalWidget() is None and getattr(self, "settings_dlg", None) is None)
 
     def _table_restart_check(self) -> None:
@@ -80,12 +85,44 @@ class EventsMixin:
             return
         cfg["table_restarted"] = ahead
         self.store.save()
-        from .. import appupdate
-        self._add_log("—", "数据更新", "info", "游戏已更新，程序空闲，自动重启换上新的数据表")
+        self._restart_now("数据更新", "游戏已更新，程序空闲，自动重启换上新的数据表")
+
+    def _restart_now(self, title: str, text: str) -> None:
+        self._add_log("—", title, "info", text)
         appupdate.restart_after_exit()
         QApplication.instance().setQuitOnLastWindowClosed(True)
         self.close()
         QApplication.instance().quit()
+
+    def _code_restart_check(self) -> None:
+        """源码运行：程序开着时代码改过，等改完（CODE_QUIET 秒没再变）、试过能载入、程序空闲，就自动重开用上新代码。
+        2026-12-21：修“断线不重试”之前打开的程序一直没关，跑的还是旧代码，11 个号的联盟贡献没做（用户 2026-12-22 要求加）。"""
+        now = time.monotonic()
+        if self.background or now - self._code_checked < CODE_EVERY:
+            return
+        self._code_checked = now
+        state = appupdate.source_state()
+        if state == CODE_AT_START:
+            self._code_seen = None
+        elif state != self._code_seen:  # 刚改 / 还在改：从现在重新等
+            self._code_seen, self._code_since, self._code_ok = state, now, None
+        elif now - self._code_since < CODE_QUIET or self._code_testing:
+            return
+        elif self._code_ok is None:
+            self._code_testing = True
+            threading.Thread(target=lambda: self.events.put(("code_tested", (state, appupdate.source_loads()))), name="code-test", daemon=True).start()
+        elif self._code_ok and self._idle_for_restart():
+            self._restart_now("程序更新", "程序代码已更新，程序空闲，自动重启用上新代码")
+
+    def _on_code_tested(self, data: tuple[dict, bool]) -> None:
+        state, ok = data
+        self._code_testing = False
+        if state != self._code_seen:  # 试的时候又改了：下次重新试
+            return
+        self._code_ok = ok
+        self._code_checked = 0.0  # 空闲就马上重开，不用再等一轮
+        self._add_log("—", "程序更新", "info" if ok else core.TODO, "程序代码已更新，没有任务在执行时会自动重启" if ok else
+                      "程序代码改过，但现在载入会出错（可能还没改完），先不重启，继续用打开时的代码；再改过后会重新试")
 
     def _event_failed(self, kind: str, data: Any, exc: Exception) -> None:
         """处理一个事件出错：记进日志；命令行在等这个结果就回错误给它。"""

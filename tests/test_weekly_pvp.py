@@ -757,7 +757,7 @@ class PetBrawlTests(unittest.TestCase):
     def robot_run(self, script=(), start_reply=None, finish=None):
         """人机局：每局 startPveBattle 回 session，endPveBattle 第 3 局给结算。"""
         ends = []
-        finish = finish or {"finish": True, "winType": 1, "addPetBtlM": 10, "everyDaySetting": {"addPetPvpM": self.CAP}}
+        finish = finish or {"finish": True, "winType": 0, "addPetBtlM": 10, "everyDaySetting": {"addPetPvpM": self.CAP}}
 
         def handler(route, body):
             if route == pet_brawl.R_START and start_reply is not None:
@@ -773,14 +773,14 @@ class PetBrawlTests(unittest.TestCase):
             result = run("pet_brawl", conn, self.info(), now=OPEN)
         return conn, result, ends
 
-    def test_robot_push_plays_pve_rounds_and_reports_win(self):
-        """v4850：匹配到人机推 onPetPVPMatchRobot {copyId, pvpRobot}，走万兽秘境那套请求，每局直接报赢，结算拿乱斗币。"""
+    def test_robot_push_plays_pve_rounds_and_reports_lose(self):
+        """v4850：匹配到人机推 onPetPVPMatchRobot {copyId, pvpRobot}，走万兽秘境那套请求，每局直接报输（用户 2026-12-16），结算拿乱斗币。"""
         conn, result, ends = self.robot_run([("onPetPVPMatchRobot", {"copyId": 1000, "pvpRobot": {"name": "人机"}})])
         self.assertEqual(result.status, "submitted", result.detail)
         self.assertIn(f"{self.CAP}/{self.CAP}", result.detail)
         self.assertEqual(conn.bodies(pet_brawl.R_PVE_ENTER), [{"copyId": 1000}])
-        self.assertEqual([b["btlResult"] for b in ends], [5, 5, 5])
-        self.assertEqual([b["hps"][0] > 0 for b in ends], [True, False, True])  # session 单数自己在前、双数在后
+        self.assertEqual([b["btlResult"] for b in ends], [4, 4, 4])
+        self.assertEqual([b["hps"][0] > 0 for b in ends], [False, True, False])  # session 单数自己在前、双数在后；自己剩 0
         self.assertNotIn(pet_brawl.R_CANCEL, conn.routes())
 
     def test_robot_in_match_reply_plays_at_once(self):
@@ -795,11 +795,11 @@ class PetBrawlTests(unittest.TestCase):
         self.assertEqual(result.status, "blocked", result.detail)
         self.assertEqual(conn.bodies(pet_brawl.R_PVE_ENTER), [])
 
-    def test_robot_settle_not_win_stops(self):
+    def test_robot_settle_not_lose_stops(self):
         _conn, result, _ends = self.robot_run([("onPetPVPMatchRobot", {"copyId": 1000, "pvpRobot": {}})],
-                                              finish={"finish": True, "winType": 2, "everyDaySetting": {"addPetPvpM": 5}})
+                                              finish={"finish": True, "winType": 1, "everyDaySetting": {"addPetPvpM": 5}})
         self.assertEqual(result.status, "blocked", result.detail)
-        self.assertIn("不是胜", result.detail)
+        self.assertIn("不是输", result.detail)
 
     def test_idle_option_sends_no_pet_or_result(self):
         conn = Scripted(script=[("onPrepareCreateOnlineCopy", {"dungeonId": 2000101, "roomId": "0$1"}),
