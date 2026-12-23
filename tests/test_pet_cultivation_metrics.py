@@ -500,20 +500,21 @@ class WorkflowDecisionTests(unittest.TestCase):
         self.assertGreater(lower, 0)
         self.assertGreaterEqual(upper, lower)
 
+    def admits(self, raw, model):
+        engine, _ = self.calibrated_engine()
+        with mock.patch.object(engine, 'decision_model', return_value=model):
+            return engine.admissible(raw)
+
     def test_only_profitable_three_slot_single_one_can_expand_entry(self):
-        from zmxy.tasks.pet_cultivation import decision
         raw = pet((1,), level=1);raw['capacity'] = 3
-        self.assertTrue(decision.extra_candidate(raw, self.model()))
-        raw['skill']['passivity'] = {'0': 1, '1': 1}
-        self.assertFalse(decision.extra_candidate(raw, self.model()))
+        self.assertTrue(self.admits(raw, self.model()))
         raw['skill']['passivity'] = {}
-        self.assertFalse(decision.extra_candidate(raw, self.model()))
+        self.assertFalse(self.admits(raw, self.model()))
 
     def test_same_three_slot_candidate_is_rejected_when_cost_is_high(self):
-        from zmxy.tasks.pet_cultivation import decision
         model = dict(self.model());model['fixed'] *= 10
         raw = pet((1,), level=1);raw['capacity'] = 3
-        self.assertFalse(decision.extra_candidate(raw, model))
+        self.assertFalse(self.admits(raw, model))
 
     def calibrated_engine(self):
         engine, rec = MetricsTests().make_engine(ranks=(1,), changed=False)

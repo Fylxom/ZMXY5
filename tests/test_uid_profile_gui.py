@@ -1,16 +1,22 @@
 """UID 资料弹窗（2026-11-14 重做）：离屏检查分类切换、搜索、分批显示和复制。"""
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 
 from zmxy import data
 from zmxy.uid import sheet as sh
 
 try:
-    from PySide6.QtWidgets import QApplication
-    from zmxy.uid import ui
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QApplication, QLabel
 except ImportError:
     QApplication = ui = None
+else:
+    from zmxy import widgets
+    from zmxy.uid import ui
 
 
 def sample(items=3):
@@ -37,6 +43,27 @@ class UidProfileGuiTests(unittest.TestCase):
     def test_tabs_follow_pages_with_counts(self):
         dlg = self.open(sample())
         self.assertEqual([c.text for c in dlg.tabs], ["概览  1", "技能  1", "背包  3"])
+
+    def test_names_from_other_players_are_shown_as_typed(self):
+        """昵称里写 HTML 图片：原样显示成字，不去读那个文件（读网络路径会把 Windows 登录凭据的哈希发出去）。"""
+        with tempfile.TemporaryDirectory() as folder:
+            picture = Path(folder) / "x.png"
+            image = QImage(300, 200, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(str(picture)))
+            evil = f'<img src="{picture.as_posix()}">'
+            for made in (widgets.label(evil), widgets.elide_label(evil)):
+                self.assertLess(made.sizeHint().height(), 100)
+                self.assertEqual(made.text(), evil)
+        page = sample()
+        page.name, page.head = evil, [evil]
+        dlg = self.open(page)
+        shown = [w for w in dlg.findChildren(QLabel) if w.text() == evil]
+        self.assertEqual(len(shown), 2)
+        self.assertEqual({w.textFormat() for w in dlg.findChildren(QLabel)}, {Qt.PlainText})
+        row = ui.ItemRow(sh.Item(evil))
+        self.addCleanup(row.deleteLater)
+        self.assertNotIn("<img", row.findChildren(widgets.ElideLabel)[0].toolTip())
 
     def test_select_switches_page_and_keeps_size(self):
         dlg = self.open(sample())

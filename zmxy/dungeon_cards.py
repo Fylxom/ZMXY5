@@ -120,8 +120,7 @@ def _turn_with_keys(ctx, req: Callable[..., Mapping[str, Any]], lv: Level, cards
     return _turn_paid(ctx, req, left, key, stock, costs[1], note)
 
 
-def turn_cards(ctx, req: Callable[..., Mapping[str, Any]], lv: Level) -> None:
-    cards = req(R_GET_CARD)   # 初始化四张牌，应答 items 是四张牌的奖励
-    first = req(R_TURN_CARD)  # 翻第一张（免费，已在开始前校验）
+def turn_cards(ctx, req: Callable[..., Mapping[str, Any]], lv: Level, cards: Mapping[str, Any], first: Mapping[str, Any]) -> None:
+    """免费的第一张已经翻完：cards 是 getCard 的应答（items 是四张牌的奖励），first 是翻第一张的应答。噩梦按设置决定要不要再用钥匙。"""
     if lv.kind == NIGHTMARE and ctx.options.get("key_gem_box"):
         _turn_with_keys(ctx, req, lv, cards, first)

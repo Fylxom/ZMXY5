@@ -13,11 +13,11 @@ import os
 import re
 import time
 from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from . import servertime
+from .checks import is_slot, whole
 
 if TYPE_CHECKING:  # 登录、联网模块只有真要执行时才用到：每分钟一次的后台定时检查只读设置，不连带导入它们（见 entry.py）
     from . import protocol as p
@@ -31,14 +31,13 @@ def dpapi(data: bytes, *, protect: bool) -> bytes:
 
 
 # 游戏服务器按 IP 直连、使用自签名证书：不走证书链校验，用该域名作为 SNI，并固定证书指纹。
-# 只作用于游戏 TLS 连接；4399 平台 HTTPS 仍走系统证书校验（见 auth4399._auth_openers）。
+# 只作用于游戏 TLS 连接；4399 平台 HTTPS 仍走系统证书校验（见 auth4399.auth_openers）。
 GAME_TLS_SERVER_NAME = "g2-zm5.4399zmxy.com"
 # 游戏证书是 2017 年签发的自签名证书（已过期），无法用证书链校验，改为固定指纹。
 GAME_TLS_PINS = ("3bb7714dd2bdc2ad55e6548aae8d401cb66e68d6c8e062f2693fc1f293a2d5c9",)
 
 PREFIX = "dpapi:"
 PLAIN = "plain:"  # 手机包（python -m zmxy.run export）：密码只做 base64，谁拿到文件谁就能看到
-WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 WEEKLY_WIDE = frozenset({"alliance"})  # 可以开“多存档”的账号级任务：每周几各用哪个存档（用户指定：联盟贡献）
 
 
@@ -89,7 +88,7 @@ def to_client_config(mapping: dict[str, Any]) -> p.ClientConfig:
 
 # ---- “登录名 + 存档”：设置里有四种写法（格式不改），拼和拆都走这一对函数
 #   "#"：“登录名#存档”（定时重试、今天已做满、狗卡记录；存档空着 = 账号级部分）；"|"：“登录名|存档”（选的徒弟）；
-#   "pair"：[登录名, 存档]（定时表手动加的行）；"dict"：{"user": 登录名, "slot": 存档, …}（排队的定时项、狗卡名单）。
+#   "pair"：[登录名, 存档]（以前定时表手动加的行）；"dict"：{"user": 登录名, "slot": 存档, …}（排队的定时项、狗卡名单）。
 def login_key(user: str, slot: int | None, form: str = "#") -> Any:
     if form == "pair":
         return [user, slot]
@@ -109,8 +108,7 @@ def split_login(value: Any, form: str = "#") -> tuple[str, int | None]:
         slot = int(raw) if re.fullmatch(r"[1-8]", raw) else None
     else:
         user, slot = "", None
-    good = isinstance(slot, int) and not isinstance(slot, bool) and 1 <= slot <= 8
-    return (user if isinstance(user, str) else ""), (slot if good else None)
+    return (user if isinstance(user, str) else ""), (slot if is_slot(slot) else None)
 
 
 def _put_login(value: Any, new: str, form: str) -> Any:
@@ -137,8 +135,12 @@ LOGIN_TABLES: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
     ("定时项参加的账号", ("global", "*", "accounts"), "keys", "user"),
     ("定时重试", ("global", "*", "retry"), "keys", "#"),
     ("定时今天已做满", ("global", "*", "done", "full"), "items", "#"),
-    ("定时表手动加的行", ("global", "rows"), "items", "pair"),
+    ("以前定时表手动加的行", ("global", "rows"), "items", "pair"),  # 现在没有这张表了，但设置里还留着：不处理的话，只导出一个账号的手机包会带出别的登录名
+    ("联盟Boss开打时间", ("global", "union_boss", "seen"), "keys", "#"),
+    ("联盟Boss做过的场", ("global", "union_boss", "done"), "keys", "#"),
+    ("联盟Boss到点等排队", ("global", "union_boss", "fire"), "items", "#"),
     ("排队没开始的定时项", ("timer_pending",), "items", "dict"),
+    ("停止时放着的定时项", ("timer_held",), "items", "dict"),
     ("狗卡轮转名单", ("dog_pool", "members"), "items", "dict"),
     ("左栏记住的存档", ("ui", "slots"), "keys", "user"),
     ("左栏选中的账号", ("ui", "account"), "value", "user"),
@@ -183,6 +185,42 @@ def _retarget(data: dict[str, Any], old: str, new: str | None) -> None:
                 rows[:] = [_put_login(r, new, form) if _owner(r, form) == old else r for r in rows if _owner(r, form) not in gone]
 
 
+def write_file(target: Path, text: str) -> None:
+    """先写临时文件、确实写进硬盘，再换上：写到一半断电，旧文件还是好的。
+    别的程序正读着 target 时 Windows 不让换（PermissionError：杀毒、备份、每分钟唤起的定时进程），稍等再换，见 swap_in。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    swap_in(tmp, target)
+
+
+def swap_in(tmp: Path, target: Path) -> None:
+    """tmp 换成 target；target 正被短暂占用就等一下再试，一直占着才报错。"""
+    for delay in (.02, .05, .1, .2, .4):
+        try:
+            return os.replace(tmp, target)
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(tmp, target)
+
+
+def keep_only(data: dict[str, Any], users: set[str]) -> None:
+    """设置 data 里按登录名记的（LOGIN_TABLES）只留 users 的，原地改；账号条目本身由调用方处理。"""
+    for _what, path, where, form in LOGIN_TABLES:
+        for parent, key in list(_spots(data, path)):
+            rows = parent[key]
+            if where == "value":
+                if _owner(rows, form) not in {"", *users}:  # "" = 没选
+                    parent.pop(key)
+            elif where == "keys" and isinstance(rows, dict):
+                parent[key] = {k: v for k, v in rows.items() if _owner(k, form) in users}
+            elif where == "items" and isinstance(rows, list):
+                parent[key] = [r for r in rows if _owner(r, form) in users]
+
+
 class StoreUnreadable(OSError):
     """设置文件在、但读不了（被杀毒 / 备份软件独占等）。不能当成没有设置接着用：下次保存会用空设置盖掉全部账号。"""
 
@@ -220,10 +258,7 @@ class Store:
                 pass
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)  # 原子替换，写一半断电不会损坏旧文件
+        write_file(self.path, json.dumps(self.data, ensure_ascii=False, indent=2))
 
     @property
     def accounts(self) -> list[dict[str, Any]]:
@@ -357,18 +392,11 @@ class Store:
         默认所有账号、所有存档；only=(账号, 存档) 只关这一个存档（云梯走到终点是按存档算的）。"""
         off = set(task_ids)
         for sv in self._saves_of(only):
-            if isinstance(sv, dict) and (closed := off.intersection(sv.get("tasks", ()))):
+            if isinstance(sv, dict) and off.intersection(sv.get("tasks", ())):
                 sv["tasks"] = [t for t in sv["tasks"] if t not in off]
-                # 记下是“活动结束”关的：活动页开了“重新开放自动打开”时，只把这些打开回来（用户自己关的不动）
-                sv[self.ENDED_OFF] = sorted(set(self._ended_off(sv)) | closed)
 
-    ENDED_OFF = "ended_off"  # 存档里：因活动结束被关掉开关的任务（switch_off 记，switch_on_reopened 用）
-    REOPEN_ON = "limited_reopen"  # 存档里：活动页“重新开放自动打开”开关（默认关；按存档，用户 2026-12-15）
-
-    @staticmethod
-    def _ended_off(sv: Any) -> list[str]:
-        got = sv.get(Store.ENDED_OFF) if isinstance(sv, dict) else None
-        return [t for t in got if isinstance(t, str)] if isinstance(got, list) else []
+    REOPEN_ON = "limited_reopen"  # 存档里：活动页“自动打开活动”开关（默认关；按存档，用户 2026-12-15）
+    AUTO_OPENED = "auto_opened"  # 存档里：{活动 id: 自动打开时的服务器时间}，同一次活动只自动打开一回（results.auto_open）
 
     def reopen_on(self, acc: dict[str, Any] | None, slot: int) -> bool:
         return acc is not None and self.save_view(acc, slot).get(self.REOPEN_ON) is True
@@ -379,25 +407,7 @@ class Store:
             sv[self.REOPEN_ON] = True
         else:
             sv.pop(self.REOPEN_ON, None)
-
-    def switch_on_reopened(self, task_ids: Iterable[str], only: tuple[dict[str, Any], int] | None = None) -> list[str]:
-        """活动重新开放：开了“重新开放自动打开”的存档，把当初因结束被关掉的开关打开回来（只限 switch_off 记下的）。
-        返回打开了哪些（去重）。"""
-        back, opened = set(task_ids), set()
-        for sv in self._saves_of(only):
-            if not isinstance(sv, dict) or sv.get(self.REOPEN_ON) is not True:
-                continue
-            closed = set(self._ended_off(sv)) & back
-            if not closed:
-                continue
-            sv["tasks"] = list(dict.fromkeys([*sv.get("tasks", ()), *sorted(closed)]))
-            left = [t for t in self._ended_off(sv) if t not in closed]
-            if left:
-                sv[self.ENDED_OFF] = left
-            else:
-                sv.pop(self.ENDED_OFF, None)
-            opened |= closed
-        return sorted(opened)
+            sv.pop(self.AUTO_OPENED, None)  # 再打开这个开关 = 重新来过，进行中的全部打开
 
     # 存档里断点用的键：没做完的任务、已打完的次数、结果未知要先核对的任务（只有手机执行会标，见 run.py）。
     # 断点里不另记选项：执行用的选项（命令行 键=值、时光之舟兑换等）都已存进设置，接着做照设置里的。
@@ -408,7 +418,7 @@ class Store:
         """执行项的 Account.key（登录名, 存档, 是否账号级）→ (账号条目, 存档)：结果写回、断点都靠它找回是哪个存档
         （账号级的写回它执行的那个存档，和普通的一样）。按登录名找，不看备注名：执行中改了备注名照样写对。找不到 = None。"""
         user, slot = key[0], key[1]
-        if not isinstance(slot, int) or not 1 <= slot <= 8:
+        if not is_slot(slot):
             return None
         acc = next((a for a in self.accounts if a.get("username") == user), None)
         return None if acc is None else (acc, slot)
@@ -519,7 +529,7 @@ class Store:
         week = cfg.get("week")
         if cfg.get("multi") and isinstance(week, list) and len(week) == 7:
             day = servertime.clock().weekday() if weekday is None else weekday
-            if isinstance(week[day], int) and 1 <= week[day] <= 8:
+            if is_slot(week[day]):
                 return week[day]
         return int(cfg.get("record") or 1)
 
@@ -593,7 +603,7 @@ class Store:
         if not isinstance(cfg, dict) or not cfg.get("on"):
             return None
         every = cfg.get("every", 0)
-        return every if isinstance(every, int) and not isinstance(every, bool) and every >= 0 else 0
+        return every if whole(every, 0) else 0
 
     def dog_pool(self) -> dict[str, Any]:
         """狗卡轮转的设置（全局，不分存档）：{"members": [{"user", "slot", "hub"}]}。"""
@@ -616,10 +626,9 @@ class Store:
             options.setdefault("double11_dog", {}).update(pool=deepcopy(pool), labels=names)
         return options
 
-    def to_account(self, acc: dict[str, Any], on_cookie: Callable[[str], None] | None = None, slot: int = 1) -> Account:
-        """某个存档的执行项。slot：界面 1-8。"""
+    def login_account(self, acc: dict[str, Any], on_cookie: Callable[[str], None] | None = None, slot: int = 1) -> Account:
+        """只带登录信息的执行项（没有任务和选项）：只读 acc 自己的几个字段，不碰设置里别的东西，工作线程里也能调。"""
         from .core import Account
-        sv = self.save_view(acc, slot)
         mapping = {
             "username": acc.get("username", ""),
             "password": self.get_secret(acc, "password"),
@@ -627,13 +636,17 @@ class Store:
             "cookie": self.get_secret(acc, "cookie"),
             "record_index": int(slot) - 1,
         }
-        return Account(
-            name=self.slot_name(self.label(acc), slot),
-            config=to_client_config(mapping),
+        return Account(name=self.slot_name(self.label(acc), slot), config=to_client_config(mapping), on_cookie=on_cookie)
+
+    def to_account(self, acc: dict[str, Any], on_cookie: Callable[[str], None] | None = None, slot: int = 1) -> Account:
+        """某个存档的执行项。slot：界面 1-8。"""
+        sv = self.save_view(acc, slot)
+        return replace(
+            self.login_account(acc, on_cookie, slot),
             tasks=tuple(sv.get("tasks", ())),
             options=self._with_dog_pool(deepcopy(sv.get("options", {}))),
-            on_cookie=on_cookie,
             no_pickup=frozenset(sv.get("no_pickup", ())),
             tidy=self.tidy_every(sv),
+            tidy_full=self.tidy_every(sv) is not None,
             account_profile=self.account_profile(str(acc.get("username", ""))),
         )

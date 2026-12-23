@@ -1,3 +1,5 @@
+"""同物归库：隔几个任务做一次、做完怎么报、设置怎么存。全部离线。"""
+
 import unittest
 from unittest import mock
 
@@ -26,7 +28,7 @@ class TidyScheduleTests(unittest.TestCase):
                     for i in range(n)}
         fake = core.TaskSpec(warehouse_sync.ID, warehouse_sync.ID, lambda ctx: calls.append("tidy") or core.TaskResult(warehouse_sync.ID, "submitted"))
         acc = core.Account("a", p.ClientConfig(uid=1, username="u"), tuple(registry), tidy=tidy)
-        with mock.patch("zmxy.session.Session", self.FakeSession), mock.patch("zmxy.runner.load_tasks", return_value=registry), \
+        with mock.patch("zmxy.session.Session", self.FakeSession), mock.patch("zmxy.taskdef.load_tasks", return_value=registry), \
                 mock.patch.object(warehouse_sync, "SPEC", fake):
             core.run_account(acc)
         return calls
@@ -45,7 +47,7 @@ class TidyScheduleTests(unittest.TestCase):
         calls = []
         fake = core.TaskSpec(warehouse_sync.ID, warehouse_sync.ID, lambda ctx: calls.append("tidy") or core.TaskResult(warehouse_sync.ID, "submitted"))
         acc = core.Account("a", p.ClientConfig(uid=1, username="u"), (warehouse_sync.ID,))
-        with mock.patch("zmxy.session.Session", self.FakeSession), mock.patch("zmxy.runner.load_tasks", return_value={}),                 mock.patch.object(warehouse_sync, "SPEC", fake):
+        with mock.patch("zmxy.session.Session", self.FakeSession), mock.patch("zmxy.taskdef.load_tasks", return_value={}),                 mock.patch.object(warehouse_sync, "SPEC", fake):
             out = core.run_account(acc)
         self.assertEqual(calls, ["tidy"])
         self.assertEqual([r.status for r in out], ["submitted"])
@@ -65,12 +67,41 @@ class TidyRunTests(unittest.TestCase):
         ctx = self.Ctx({"moved": []})
         r = warehouse_sync.run(ctx)
         self.assertEqual(ctx.sent, (warehouse_sync.ROUTE, {"operateType": 1}))
-        self.assertEqual((r.status, r.detail), ("skipped", "无相同道具"))
+        self.assertEqual((r.status, r.detail), ("skipped", "没有能归库的道具"))
 
     def test_moved(self):
         r = warehouse_sync.run(self.Ctx({"moved": [{"id": 101026007, "count": 3}]}))
         self.assertEqual(r.status, "submitted")
-        self.assertIn("x3", r.detail)
+        self.assertIn("×3", r.detail)
+
+
+class TidyTwiceTests(unittest.TestCase):
+    def test_second_login_does_not_repeat_the_first_result(self):
+        """一个存档分两次登录做（先做任务，别的存档做完后再回来做在线任务），两次最后各归一次库：第二次没东西可归，不能把第一次的结果又报一遍。
+        在线任务自己的结果照旧并进它先前那一行。"""
+        from zmxy import runner
+        from zmxy.core import Account
+        step = lambda tid, text: lambda ctx: core.TaskResult(tid, core.SUBMITTED, text)
+        specs = {"f": core.TaskSpec("f", "f", step("f", "做了"), last=True, stage=step("f", "在线领了")),
+                 "w": core.TaskSpec("w", "w", step("w", "在线福利"), terminal=True, after_saves=lambda now: True)}
+        moved = iter([[{"id": 101026007, "count": 3}], [], []])
+
+        def session(config, *a, **k):
+            fake = mock.MagicMock()
+            fake.__enter__.return_value = fake
+            fake.bag_full = False
+            return fake
+        accounts = [Account(f"存档{i}", p.ClientConfig(uid=1, username="u", record_index=i), tasks=("f", "w") if i == 1 else ("f",), tidy=0 if i == 1 else None)
+                    for i in (1, 2)]
+        told = []
+        with mock.patch("zmxy.taskdef.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", side_effect=session), \
+                mock.patch.object(runner.TaskContext, "request", lambda *a, **k: {"moved": next(moved)}):
+            out = core.run_batch(accounts, emit=lambda who, r: told.append((who.key, r.task, r.status, r.detail)))
+        key = accounts[0].key
+        tidied = [(s, d) for k, t, s, d in told if k == key and t == warehouse_sync.ID and s != core.PROGRESS]
+        self.assertEqual([s for s, _ in tidied], [core.SUBMITTED, core.SKIPPED])
+        self.assertEqual([r.status for r in out[key] if r.task == warehouse_sync.ID], [core.SUBMITTED, core.SKIPPED])
+        self.assertEqual([r.detail for r in out[key] if r.task == "f"], ["做了；在线领了"])
 
 
 class TidyStoreTests(unittest.TestCase):

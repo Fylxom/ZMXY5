@@ -1,4 +1,4 @@
-"""秋枫盛典（活动页，日常队列末尾）：做每日挑战，领已开放的每日/周任务和等级奖励。
+"""盛典（每一季换名字：秋枫盛典、霜华盛典……，见 title；活动页，日常队列末尾）：做每日挑战，领已开放的每日/周任务和等级奖励。
 
 对照客户端 HWManager / HW2View / HW2Mediator / UseItemCmd / StoveProxy：
 
@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -104,6 +105,16 @@ def dungeon_runner(ctx: TaskContext) -> str | None:
 
 def _ids(text: Any) -> list[int]:
     return [n for part in str(text or "").split(";") if (n := state.num(part)) and n > 0]
+
+
+def title() -> str:
+    """这一季叫什么：Activity 表里的“2026霜华盛典”去掉年份；读不到就叫“盛典”。"""
+    try:
+        aid = state.num((state.row("HolidayWelfareHelper", HELPER_ID) or {}).get("activityId"))
+        name = (state.row("Activity", aid) or {}).get("name") if aid is not None else None
+    except data.DataError:
+        name = None
+    return re.sub(r"^\d+年?", "", str(name or "").strip()) or "盛典"
 
 
 def is_open(now: int) -> bool:
@@ -270,7 +281,7 @@ def battle_item_plan(ctx: TaskContext) -> tuple[list[int], str | None]:
             continue  # 1050 清心符这类没配置的类型不擅自补用
         usable = [ident for ident in configured if owned[ident] > 0 and _usable_prop(ident, prop_type)]
         if not usable:
-            return [], f"已配置 Prop.propType={prop_type}，但背包中没有可用关卡道具"
+            return [], f"背包里没有能用的关卡道具（Prop.propType={prop_type}）"
         for ident in usable:
             used = min(need, owned[ident])
             plan += [ident] * used
@@ -500,7 +511,7 @@ def _level_reward_ids(info: Mapping[str, Any], helper: Mapping[str, Any]) -> tup
     """可领的等级奖励 id；配置缺行时带上问题说明，读不到状态时返回 (None, 问题)。"""
     welfare = state.section(info, "holidayWelfare")
     if welfare is None:
-        return None, "服务器未返回 holidayWelfare 等级奖励状态"
+        return None, "读不到盛典的等级奖励（holidayWelfare）"
     money, step, level_max = (state.num(source.get(key)) for source, key in (
         (welfare, "holidayMoney"), (helper, "oneHolidayMoney"), (helper, "levelMax")))
     if money is None or money < 0 or not step or step < 0 or not level_max or level_max < 0:
@@ -509,7 +520,7 @@ def _level_reward_ids(info: Mapping[str, Any], helper: Mapping[str, Any]) -> tup
     if opened is None:
         opened = {"1": 1}  # HWManager.initData 的默认值
     if not isinstance(opened, Mapping):
-        return None, "服务器返回的 holidayWelfare.open 格式异常"
+        return None, "盛典的开放状态读不懂（holidayWelfare.open）"
     history = welfare.get("rewardHistory") or {}
     if not isinstance(history, Mapping):
         return None, "服务器返回的等级奖励领取记录格式异常"
@@ -739,7 +750,7 @@ class _Run:
 
     def detail(self, suffix: str = "") -> str:
         parts = [f"{label} {len(ids)} 项" for label, ids in (("任务奖励", self.claimed), ("等级奖励", self.level_claimed)) if ids]
-        text = "已领取盛典" + "、".join(parts) if parts else "没有可领取的盛典任务或等级奖励"
+        text = "领了盛典" + "、".join(parts) if parts else "没有可领取的盛典任务或等级奖励"
         text += dungeon.gain_note(self.gains)
         return f"{text}；{suffix}" if suffix else text
 
@@ -771,7 +782,8 @@ class _Run:
 
 @task(
     ID,
-    "秋枫盛典",
+    "盛典",
+    title_now=lambda: title(),
     needs=(),  # 炼丹炉没选配方也照做在线任务、关卡道具
     reads={R_SERVER_TIME},
     writes=dungeon.ROUTES[dungeon.MAIN] | {quest.R_COMMIT, R_LEVEL_CLAIM, R_USE_ITEM, R_COMPOSE},
@@ -840,7 +852,7 @@ def _start(ctx: TaskContext) -> "_Run | TaskResult":
             return TaskResult(ID, BLOCKED, "HolidayWelfareHelper 配置缺失；未领取")
         pages = _open_task_pages(helper, ctx.now)
         if not pages:
-            return TaskResult(ID, SKIPPED, "秋枫盛典当前未开放任务页")
+            return TaskResult(ID, SKIPPED, f"{title()}当前未开放任务页")
         info = ctx.refresh()
     except (data.DataError, p.AllianceError) as exc:
         return TaskResult(ID, BLOCKED, f"读取盛典任务状态失败：{exc}；未领取")

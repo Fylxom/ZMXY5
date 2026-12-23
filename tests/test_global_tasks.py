@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from zmxy import globalcfg, runner, servertime, state
+from zmxy import batch, globalcfg, servertime, state
 from zmxy.core import BLOCKED, SKIPPED, TaskResult
 from zmxy.store import Store
 from zmxy.tasks import ancient, level_pick
@@ -51,8 +51,8 @@ class ServerClockTest(unittest.TestCase):
     def test_defer_follows_server_clock(self):
         """联盟贡献 00:15 的顺延按服务器时间：本机慢、服务器已过 00:15 就不再等。"""
         spec = mock.Mock(defer_until=(0, 15))
-        self.assertEqual(runner._defer_deadline(spec, datetime(2026, 11, 8, 0, 10)), datetime(2026, 11, 8, 0, 15))
-        self.assertIsNone(runner._defer_deadline(spec, datetime(2026, 11, 8, 0, 16)))
+        self.assertEqual(batch._defer_deadline(spec, datetime(2026, 11, 8, 0, 10)), datetime(2026, 11, 8, 0, 15))
+        self.assertIsNone(batch._defer_deadline(spec, datetime(2026, 11, 8, 0, 16)))
 
 
 class LevelNameTest(unittest.TestCase):
@@ -206,13 +206,13 @@ class GlobalConfigTest(unittest.TestCase):
         """照表：上一周结束的第二天是开始那天，这一周表里的结束那天是最后一天。"""
         ends = {1: datetime(2026, 10, 20, 23, 59, 59), 2: datetime(2026, 10, 27, 23, 59, 59),
                 3: datetime(2026, 11, 3, 23, 59, 59), 4: datetime(2026, 11, 10, 23, 59, 59)}
-        with mock.patch.object(state, "_growth_ends", return_value=ends):
+        with mock.patch.object(state, "growth_ends", return_value=ends):
             day = lambda d: globalcfg.growth_day(datetime(2026, 11, d, 12, 0))
             self.assertEqual(day(4), "start")   # 翅膀光环周开始（表已更新到这一周）
             self.assertEqual(day(10), "end")    # 这一周表里的最后一天
             self.assertEqual(day(11), "start")  # 下一周开始（表还没更新）
             self.assertIsNone(day(7))
-        with mock.patch.object(state, "_growth_ends", return_value=None):
+        with mock.patch.object(state, "growth_ends", return_value=None):
             self.assertIsNone(globalcfg.growth_day(datetime(2026, 11, 4, 12, 0)))
 
     def test_check_same_day_only(self):
@@ -272,35 +272,15 @@ class GlobalConfigTest(unittest.TestCase):
         with mock.patch.object(state, "growth_reserve", return_value=(globalcfg.ANCIENT_WEEK, state.RESERVE_CAP)):
             self.assertTrue(globalcfg.waiting_update(0, None, globalcfg.growth_week_of(globalcfg.ANCIENT)))
 
-    def rows(self):
-        return [(acc["username"], slot) for acc, slot in globalcfg.rows(self.store)]
-
-    def test_table_rows(self):
-        """表：新账号什么都不勾、不列出；勾了的存档和手动加的行列出来，按账号顺序、存档号排。"""
-        self.assertEqual(self.rows(), [])
+    def test_ticked(self):
+        """这个存档选没选：按存档的看选中的存档；账号级的看开没开、页面上选的是不是这个存档。"""
+        self.assertFalse(globalcfg.ticked(self.store, globalcfg.DAILY, "b", 3))
         globalcfg.entry(self.store, globalcfg.DAILY, "b")["slots"] = [3]
-        globalcfg.add_row(self.store, "a", 5)
-        globalcfg.add_row(self.store, "a", 5)
-        globalcfg.entry(self.store, globalcfg.ALLIANCE, "a")["on"] = True  # 账号级：页面上选的存档那一行
+        globalcfg.entry(self.store, globalcfg.ALLIANCE, "a")["on"] = True
         self.store.wide_cfg("a", globalcfg.ALLIANCE)["record"] = 2
-        self.assertEqual(self.rows(), [("a", 2), ("a", 5), ("b", 3)])
         self.assertTrue(globalcfg.ticked(self.store, globalcfg.ALLIANCE, "a", 2))
         self.assertFalse(globalcfg.ticked(self.store, globalcfg.ALLIANCE, "a", 5))
         self.assertTrue(globalcfg.ticked(self.store, globalcfg.DAILY, "b", 3))
-
-    def test_remove_row(self):
-        """去掉一行：这一行的勾全取消；账号级的勾在别的行就不动。"""
-        globalcfg.entry(self.store, globalcfg.DAILY, "a")["slots"] = [1, 2]
-        globalcfg.entry(self.store, globalcfg.ALLIANCE, "a")["on"] = True
-        self.store.wide_cfg("a", globalcfg.ALLIANCE)["record"] = 2
-        globalcfg.add_row(self.store, "a", 1)
-        globalcfg.remove_row(self.store, "a", 1)
-        self.assertEqual(self.rows(), [("a", 2)])
-        self.assertEqual(globalcfg.entry(self.store, globalcfg.DAILY, "a")["slots"], [2])
-        self.assertIs(globalcfg.entry(self.store, globalcfg.ALLIANCE, "a")["on"], True)
-        globalcfg.remove_row(self.store, "a", 2)
-        self.assertEqual(self.rows(), [])
-        self.assertIs(globalcfg.entry(self.store, globalcfg.ALLIANCE, "a")["on"], False)
 
     def test_unpicked(self):
         """该选的没选：有网格的看网格那一项；特别的几个看 needs（幻兽两个选一个就行，请教船只和材料都要选）。"""

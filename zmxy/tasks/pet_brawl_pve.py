@@ -12,8 +12,9 @@
   ``hps`` 是剩余血量比例，顺序同客户端 players：``session`` 单数 [自己, 人机]，双数 [人机, 自己]；
 * 响应里 ``finish`` 为真 = 整关结算（``winType`` 1 胜），否则就是下一局的摆阵数据，接着 ``startPveBattle``。
 
-**这里不演算，每局等一会儿直接报赢**（用户 2026-11-17 定，先在一个存档上试）。对面是人机，没有对手的上报跟我们对不上；
-服务器会不会查血量、时长还不知道。所以默认不勾，结算不是胜、或者刷新后通关 / 次数没对上就停，不重试。
+**这里不演算，每局开打后直接报赢，不等**（用户 2026-11-17 定直接报赢）。对面是人机，没有对手的上报跟我们对不上。
+服务器不查时长：2026-12-23 账号1 存档1 首通两关对照，每局等 2–4 秒共 8.9 秒，完全不等共 1.1 秒，都正常结算、记为通关；会不会查血量还不知道。
+所以默认不勾，结算不是胜、或者刷新后通关 / 次数没对上就停，不重试。
 客户端 PvE 发请求时不带有效的 roomId（``roomId`` 只在 PvP 进房时赋值），这里也不带。
 
 被顶号打断（recheck）：重跑开头重新向服务器读 ``petPve``（通关记录和今日已用次数），每次进已通关的关之前都按最新次数判断，
@@ -24,18 +25,16 @@
 from __future__ import annotations
 
 import random
+from collections import Counter
 
 from .. import data, dungeon, guard, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..logtext import times
 from .pet_brawl import R_INFO, is_robot  # getPetPVPInfo，PvE 带 type 2
 from .pet_brawl import R_PVE_END as R_END, R_PVE_ENTER as R_ENTER, R_PVE_START as R_START
 
 ID = "pet_brawl_pve"
 WIN = 5
-# 每局合计约 2–4 秒（用户 2026-11-19 定：原来 4–8 + 18–32 秒太慢；11-18、11-19 真机按原来的等待报赢都正常结算）。
-# 服务器要是嫌太快拒绝或结算不是胜，任务会停下（打输不扣次数），再把这两个调回去
-WAIT_DELAY = (0.5, 1.0)     # 摆阵后多久点“开始”（客户端倒计时 15 秒，到点自动开）
-FIGHT_DELAY = (1.5, 3.0)    # 一局从开打到上报
 HP_LEFT = (0.25, 0.75)      # 报赢时自己剩余血量比例
 ROUND_MAX = 5               # 一关最多 5 局（先赢 3 局）
 PLAY_MAX = 10               # 一次执行最多打几关（6 关首通 + 2 次刷关，留点余量防死循环）
@@ -130,8 +129,8 @@ class _Run:
             session.free_sent.pop(R_ENTER, None)
         return pve
 
-    def wait(self, span: tuple[float, float]) -> None:
-        if not self.ctx.sleep(random.uniform(*span), background=False) or self.ctx.stopped:
+    def check_stop(self) -> None:
+        if not self.ctx.sleep(0, background=False) or self.ctx.stopped:  # 0 = 不等，只看有没有停止 / 断线
             raise dungeon.Stop("已被用户停止")
 
     def play(self, row: dict) -> dict:
@@ -142,12 +141,11 @@ class _Run:
         ctx.engage(True)
         try:
             for n in range(1, ROUND_MAX + 1):
-                self.wait(WAIT_DELAY)
+                self.check_stop()
                 start = ctx.request(R_START, {})
                 session = state.num(state.find(start, "session", depth=2))
                 if session is None or session <= 0:
                     raise dungeon.Stop(f"第 {n} 局开打响应里没有 session，认不出座位，未上报：{str(start)[:200]}")
-                self.wait(FIGHT_DELAY)
                 body = {"btlResult": WIN, "hps": hps(session, round(random.uniform(*HP_LEFT), 3))}
                 ctx.log(f"万兽秘境：{row.get('name')} 第 {n} 局（session {session}）报赢 {body}")
                 reply = ctx.request(R_END, body)
@@ -208,10 +206,9 @@ def run(ctx: TaskContext) -> TaskResult:
     except p.AllianceError as exc:
         why, status = f"服务器拒绝：{exc}", BLOCKED
     left = left_of(pve) if pve is not None else None
-    text = (f"打了 {len(r.notes)} 关：{'、'.join(r.notes)}" if r.notes else "今日免费次数已用完" if left == 0 else "没有可打的关") + (
-        f"；今日免费次数剩 {left}" if left is not None else "")
-    if r.gains.items:
-        text += f"；获得 {r.gains.text()}"
+    text = (f"打了 {len(r.notes)} 关：{times(Counter(r.notes))}" if r.notes else "今日免费次数已用完" if left == 0 else "没有可打的关") + (
+        f"；今天免费次数还剩 {left}" if left is not None else "")
+    text += dungeon.gain_note(r.gains)
     if why:
         return TaskResult(ID, status, f"{text}；{why}")
     return TaskResult(ID, SUBMITTED if r.notes else SKIPPED, text, day_done=left is not None and left <= 0)

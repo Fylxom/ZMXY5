@@ -10,7 +10,7 @@
 * 打完：最后一关有了记录（= 全部打完）就不再挑战、不用战记水晶，只把还能领的奖励领掉。
 * 结束：全部打完，而且本期的战记任务全部领过（status==3）、没有还能领的星级奖励，才算这个存档的玄女战记结束了；
   结果里带 ``profile[chapter_end]``，活动页据此把它放进“已结束”并关掉这个存档的开关（同云梯走到终点）。
-* 挑战：``beginChapterDungeon {dungeonId}`` → ``endChapterDungeon {win:1, star, starInfo}``。不做本地战斗；星级按
+* 挑战：``beginChapterDungeon {dungeonId}`` → ``endChapterDungeon {win:1, star, starInfo}``。不做本地战斗，开始后直接结算；星级按
   ``DungeonGrade`` 里这一关设了的条件全部算达成（通关 1、限时 2、血量 4、连击 8，star = 条件个数）。
   结算响应带回新的 ``chapter``，下一次用它；能量没有减少就停，不靠自己推算。
 * 奖励：``ChapterRoleTask`` 里本期活动的任务不用接取，info.quest 里 status==2 的 ``commitQuest``（同 CRTaskMediator）；
@@ -25,11 +25,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from itertools import count
 from typing import Any, Mapping
 
 from .. import dungeon, api, protocol as p, quest, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
-from .rewards import record
+from .rewards import may_resend, record
 
 ID = "chapter_role"
 R_BEGIN = "scene.chapterRoleHandler.beginChapterDungeon"
@@ -38,7 +39,7 @@ R_STAR = "scene.chapterRoleHandler.getStarReward"
 R_USE = api.R_USE_ITEM
 END = "chapter_end"  # 存档 profile 里的标记：这个存档的玄女战记已经结束（打完最后一关、奖励领完）
 CRYSTAL = 101054001  # 战记水晶（Prop 表 attributeV1=chapterEnergy / attributeV2=100）
-PACE = 1.0  # 开始和结算之间的间隔（秒）
+PACE = 1.0  # 开始和结算之间不等；被拒（没执行）才等几秒重发，见 may_resend
 STAR_BITS = (("star_complete", 1), ("star_time", 2), ("star_hpPercent", 4), ("star_hitCombo", 8))  # DungeonGrade 条件 → starInfo 的位
 
 
@@ -180,7 +181,7 @@ class _Run:
         parts = [x for x in (
             f"使用战记水晶 ×{self.used}" if self.used else "",
             "挑战 " + "、".join(f"{n}×{c}" for n, c in self.fought.items()) if self.fought else "",
-            f"已领取：{'、'.join(self.claimed)}" if self.claimed else "",
+            f"领了 {'、'.join(self.claimed)}" if self.claimed else "",
         ) if x]
         return "；".join(parts) + dungeon.gain_note(self.gains)
 
@@ -220,6 +221,19 @@ class _Run:
         self.low = ""
         return True
 
+    def send(self, route: str, body: dict, *, finish: bool = False) -> Mapping[str, Any]:
+        """直接发；服务器明确拒绝（没执行）才等一会儿重发，见 may_resend。finish = 已经开打的结算：点了停止也照样发完。"""
+        for attempt in count():
+            try:
+                return self.ctx.request(route, body)
+            except p.AllianceError as exc:
+                if not may_resend(exc, attempt, rushed=finish):  # 结算紧跟着“开始”发
+                    raise
+                self.ctx.log(f"  服务器拒绝：{exc}（没有执行），{PACE:g} 秒后重发")
+                if not self.ctx.sleep(PACE) and not finish:
+                    raise
+        raise AssertionError("unreachable")
+
     def fight(self, energy: int) -> bool:
         """打一次最新关卡。返回能不能接着打。"""
         ctx = self.ctx
@@ -231,13 +245,12 @@ class _Run:
         name = _name(mid)
         ctx.log(f"战记能量 {energy}，挑战最新关卡「{name}」")
         try:
-            ctx.request(R_BEGIN, {"dungeonId": mid})
+            self.send(R_BEGIN, {"dungeonId": mid})
         except p.AllianceError as exc:
             self.stop = f"开始「{name}」被拒绝（{exc}）"
             return False
-        ctx.sleep(PACE)  # 已经开打：先结算完，再理会“停止”
         try:
-            response = ctx.request(R_END, {"win": 1, "star": stars[0], "starInfo": stars[1]})
+            response = self.send(R_END, {"win": 1, "star": stars[0], "starInfo": stars[1]}, finish=True)  # 已经开打：先结算完，再理会“停止”
         except p.AllianceError as exc:
             self.stop = f"「{name}」结算被拒绝（{exc}），请登录游戏核对"
             return False
@@ -323,7 +336,7 @@ class _Run:
 def run(ctx: TaskContext) -> TaskResult:
     cost = state.num(helper().get("energyConsume"))
     if not levels() or not cost or cost < 0 or ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少活动配置或服务器时间，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少活动配置或服务器时间，没有执行")
     if not is_open(ctx.now):
         return TaskResult(ID, SKIPPED, "活动未开放")
     job = _Run(ctx, cost)

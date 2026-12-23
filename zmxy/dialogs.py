@@ -1,4 +1,4 @@
-"""对话框：账号、验证码、选存档、盛典；任务的选择和洗练在 choice_dialog.py、refine_dialog.py，从这里拿。"""
+"""对话框：账号、验证码、选存档、盛典；任务的选择和洗练在 choice_dialog.py、refine_dialog/，从这里拿。"""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QGridLayout, QLabel, QVBoxLayout, QWidget
 
 from . import core
+from .checks import SLOTS
 from .choice_dialog import ChoiceDialog
 from .refine_dialog import RefineDialog
-from .store import WEEKDAYS, Store
-from .widgets import SUB, Chip, Dialog, Field, RButton, Segmented, Switch, hbox, label, notice, tip, vbox
+from .servertime import WEEKDAYS
+from .store import Store
+from .widgets import SUB, TEXT, Chip, Dialog, Field, NoteLabel, RButton, Segmented, Switch, hbox, label, notice, tip, vbox
 
 __all__ = ["AccountDialog", "CaptchaDialog", "ChoiceDialog", "FestivalDialog", "RefineDialog", "SaveDialog", "TargetDialog"]
 
@@ -26,14 +28,17 @@ class AccountDialog(Dialog):
         self.store, self.acc, self.saved = store, acc, False
         self.vars: dict[str, Field] = {}
         for key, text, secret in self.FIELDS:
-            self.body.addSpacing(6)
+            self.body.addSpacing(10 if self.vars else 0)
             self.body.addWidget(label(text, 9, SUB))
-            self.body.addSpacing(4)
+            self.body.addSpacing(5)
             value = store.get_secret(acc, key) if secret else acc.get(key, "")
-            self.vars[key] = Field(value or "", width=320, password=secret, max_len=6 if key == "second_password" else None)  # 二级密码最多 6 位
+            self.vars[key] = Field(value or "", width=320, height=32, password=secret, max_len=6 if key == "second_password" else None)  # 二级密码最多 6 位
             self.body.addWidget(self.vars[key])
         self.buttons("保存", self.save, top=20)
         self.on_return = self.save
+
+    def edits(self) -> Any:
+        return [field.get() for field in self.vars.values()]
 
     def save(self) -> None:
         """查重、改登录名（按登录名记的设置都跟着走）、加密存都在 Store.write_account，和命令行 account add / edit 同一份；
@@ -50,7 +55,7 @@ class CaptchaDialog(Dialog):
     """4399 要求验证码时弹出：显示图片，输入答案。取消或关闭 = 放弃（answer 为 None）。"""
 
     def __init__(self, master: QWidget, image: bytes) -> None:
-        super().__init__(master, "输入验证码")
+        super().__init__(master, "输入验证码", light=False)
         self.answer: str | None = None
         self.body.addWidget(label("4399 要求输入验证码", 9, SUB))
         self.body.addSpacing(8)
@@ -81,9 +86,9 @@ class SaveDialog(Dialog):
     def __init__(self, master: QWidget, title: str, username: str, cfg: dict[str, Any], claim: bool = False, weekly: bool = False) -> None:
         super().__init__(master, f"{title} · 选存档")
         self.cfg, self.saved, self.claim, self.weekly = cfg, False, claim, weekly
-        self.body.addWidget(label(f"账号 {username}：该账号级任务使用所选存档，所有存档共用这个选择", 9, SUB))
+        self.body.addWidget(label(f"「{username}」只做一次，用哪个存档去做", 9, SUB))
         self.body.addSpacing(10)
-        slots = [(str(i), str(i)) for i in range(1, 9)]
+        slots = [(str(i), str(i)) for i in SLOTS]
         self.record = Segmented(slots, str(cfg.get("record") or 1), seg_width=35, size=9)
         self.claim_record = Segmented(slots, str(cfg.get("claim_record") or cfg.get("record") or 1), seg_width=35, size=9)
         for text, seg in (("发船存档", self.record), ("领奖存档", self.claim_record)) if claim else (("", self.record),):
@@ -103,14 +108,11 @@ class SaveDialog(Dialog):
         saved = saved if isinstance(saved, list) and len(saved) == 7 else [self.cfg.get("record") or 1] * 7
         self.multi = Switch(bool(self.cfg.get("multi")), self._show_week)
         row = hbox()
-        row.addWidget(label("多存档"))
-        row.addSpacing(8)
-        row.addWidget(self.multi)
-        row.addSpacing(8)
-        row.addWidget(label("每周几各用哪个存档", 9, SUB))
+        row.addWidget(label("每天用不同的存档"))
         row.addStretch(1)
+        row.addWidget(self.multi)
         self.body.insertLayout(2, row)
-        self.body.insertSpacing(3, 8)
+        self.body.insertSpacing(3, 10)
         self.week_box = QWidget()
         col = vbox(self.week_box)
         self.week: list[Segmented] = []
@@ -124,6 +126,9 @@ class SaveDialog(Dialog):
             col.addLayout(line)
         self.body.addWidget(self.week_box)
         self._show_week()
+
+    def edits(self) -> Any:
+        return [seg.get() for seg in self.findChildren(Segmented)], self.weekly and self.multi.get()
 
     def _show_week(self) -> None:
         self.record.setVisible(not self.multi.get())
@@ -158,29 +163,26 @@ class FestivalDialog(Dialog):
         defaults = dict(ch.toggle_defaults)
         sections = (
             ("do_online", "在线任务", None,
-             "等待每日挑战所需的在线时长，期间自动保持连接。"),
+             "等满每日挑战要的在线时长，这段时间自动保持在线。"),
             ("do_compose", "炼丹炉", "compose",
-             "从勾选类别中选择材料足够、已解锁的配方，合成一次。"),
+             "从选中的里面挑一个材料够、已解锁的配方，合成一次。"),
             ("do_items", "使用关卡道具", ch.option,
-             "在日常任务 → 主线 → 精英的第一场副本中使用；均未勾选时在主线第一关使用。"),
+             "在日常任务、主线、精英里最先打的那一场用；都没打开就去主线第一关用。"),
         )
         for index, (key, title, option, hint) in enumerate(sections):
             if index:
-                self.body.addSpacing(16)
+                self.body.addSpacing(18)
             row = hbox(spacing=8)
-            row.addWidget(label(title, 10, bold=True))
+            row.addWidget(label(title))
+            row.addStretch(1)
             self.toggles[key] = Switch(bool(saved.get(key, defaults.get(key, True))), self._show_sections)
             row.addWidget(self.toggles[key])
-            row.addStretch(1)
             self.body.addLayout(row)
             group = self.groups[key] = QWidget()
             box = vbox(group, spacing=8, margins=(0, 8, 0, 0))
             if option is not None:
                 self._add_chips(box, option, saved.get(option) or ())
-            note = label(hint, 9, SUB)
-            note.setWordWrap(True)
-            note.setFixedWidth(472)
-            box.addWidget(note)
+            box.addWidget(NoteLabel(hint, width=472))
             self.body.addWidget(group)
         self._show_sections()
         self.buttons("完成", self.save)
@@ -201,6 +203,9 @@ class FestivalDialog(Dialog):
             grid.addWidget(chip, *divmod(i, columns))
         grid.setColumnStretch(columns, 1)
         box.addLayout(grid)
+
+    def edits(self) -> Any:
+        return {key: sw.get() for key, sw in self.toggles.items()}, {key: set(picked) for key, picked in self.picked.items()}
 
     def _show_sections(self) -> None:
         for key, group in self.groups.items():
@@ -230,37 +235,33 @@ class TargetDialog(Dialog):
         self.saved, self.uid, self.role = False, "", ""
         self._preview = preview
         row = hbox(spacing=8)
-        row.addWidget(label("对方 UID", 9, SUB))
-        self.uid_field = Field(str(opts.get("target_uid") or ""), width=150, height=30, digits=12)
+        self.uid_field = Field(str(opts.get("target_uid") or ""), width=170, height=30, digits=12)
         self.uid_field.setPlaceholderText("对方 UID")
         row.addWidget(self.uid_field)
-        row.addSpacing(12)
-        row.addWidget(label("角色编号", 9, SUB))
         role = opts.get("target_role")
-        self.role_field = Field("" if role is None else str(role), width=64, height=30, digits=4)
-        self.role_field.setPlaceholderText("0")
+        self.role_field = Field("" if role is None else str(role), width=110, height=30, digits=4)
+        self.role_field.setPlaceholderText("角色编号")
         row.addWidget(self.role_field)
-        row.addSpacing(12)
-        self.preview_btn = RButton("预览", self.preview, "side", height=30, size=9, width=64)
-        tip(self.preview_btn, "用当前存档登录，只读查一下填的这个人：名字、角色、战力，报没报名 / 洞府几星。\n"
-                              "预览期间这个账号不能执行任务；游戏里正登着这个账号的话会被顶下线。")
-        row.addWidget(self.preview_btn)
         row.addStretch(1)
+        self.preview_btn = RButton("预览", self.preview, "side", height=30, size=9, width=64)
+        tip(self.preview_btn, "查一下这个人的名字、角色、战力，报没报名（洞府几星）。\n"
+                              "要用当前存档登录：游戏里正登着这个账号的话会被顶下线。")
+        row.addWidget(self.preview_btn)
         self.body.addLayout(row)
-        self.body.addSpacing(10)
-        self.result = label("", 9)  # 预览结果：正常颜色，和下面的灰色说明分开
-        self.result.setWordWrap(True)
-        self.result.setFixedWidth(400)
-        self.result.setContentsMargins(0, 0, 0, 10)
-        self.result.setVisible(False)
+        self.body.addSpacing(12)
+        self.result = NoteLabel("", 9, TEXT, width=380, terms=False)  # 预览结果：正常颜色，和下面的灰色说明分开
         self.body.addWidget(self.result)
-        text = label(note, 9, SUB)
-        text.setWordWrap(True)
-        text.setFixedWidth(400)
-        self.body.addWidget(text)
+        self.gap = QWidget()
+        self.gap.setFixedHeight(10)
+        self.gap.hide()
+        self.body.addWidget(self.gap)
+        self.body.addWidget(NoteLabel(note, width=380, terms=False))
         self.buttons("保存", self.save)
         self.on_return = self.save
         self.uid_field.setFocus()
+
+    def edits(self) -> Any:
+        return self.uid_field.get(), self.role_field.get()
 
     def _read(self, role_optional: bool = False) -> tuple[str, str] | None:
         """role_optional：预览时编号可以空着（查对方现在用的角色，查完自动填上）；返回的编号空着 = ""。"""
@@ -283,7 +284,7 @@ class TargetDialog(Dialog):
     def show_preview(self, text: str, done: bool = False, role: int | None = None) -> None:
         """role：没填编号时服务器返回的角色编号，编号框还空着就填上。"""
         self.result.setText(text)
-        self.result.setVisible(True)
+        self.gap.show()
         if role is not None and not self.role_field.get().strip():
             self.role_field.set(str(role))
         if done:

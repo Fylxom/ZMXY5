@@ -32,12 +32,6 @@ def _mine(ident: int, stop: threading.Event | None) -> bool:
     return stop is None or _ACTIVE_STOP.get(ident) in (None, stop)
 
 
-def active_tasks(stop: threading.Event | None = None) -> set[str]:
-    """正在执行的任务 id；给了 stop 就只看用这个停止标志的那次执行。"""
-    with _ACTIVE_LOCK:
-        return {tid for ident, tid in _ACTIVE.items() if _mine(ident, stop)}
-
-
 def engaged(stop: threading.Event | None = None) -> set[str]:
     """正打着一场的任务 id（见 engage）；给了 stop 就只看用这个停止标志的那次执行。"""
     with _ACTIVE_LOCK:

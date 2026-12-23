@@ -19,10 +19,10 @@ def _register(kind: str) -> None:
                       toggles=(("stones_only", "只捡强化石"),) if kind == dungeon.ELITE
                       else (("surface_only", "只刷表层"), ("no_clear", "不要通关")) if kind == dungeon.MAIN
                       else (("no_clear", "不要通关"),) if kind == dungeon.HIDDEN
-                      else (("key_gem_box", "宝石盒概率≥2/3用钥匙"),) if kind == dungeon.NIGHTMARE else (),
-                      caption="每日万能强化石：勾日常任务即可" if kind == dungeon.ELITE else "",
+                      else (("key_gem_box", "宝石盒概率不低于 2/3 时用钥匙"),) if kind == dungeon.NIGHTMARE else (),
+                      caption="每日的万能强化石，打开“日常任务”就会拿" if kind == dungeon.ELITE else "",
                       note=("只刷表层：不进 Boss 房，照样算通关。\n" if kind == dungeon.MAIN else "")
-                           + ("不要通关：按失败结算，通关次数不涨，没解锁的下一关不会因此解锁。" if kind in (dungeon.MAIN, dungeon.HIDDEN) else ""),
+                           + ("不要通关：按失败结算，不涨通关次数，也不会解锁下一关。" if kind in (dungeon.MAIN, dungeon.HIDDEN) else ""),
                       limit=1 if kind == dungeon.NIGHTMARE else 0)  # 噩梦只能选 1 关（用户指定）
 
     writes = dungeon.ROUTES[kind] | ({dungeon.R_USE_ITEM} if kind in (dungeon.MAIN, dungeon.ELITE) else set())

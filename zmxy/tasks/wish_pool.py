@@ -18,6 +18,7 @@ ID = "wish_pool"
 ROUTE_INFO = "scene.activityHandler.getWishPoolInfo"
 ROUTE_WISH = "scene.activityHandler.wish"
 ROUTE_REWARD = "scene.activityHandler.getWishReward"
+SPARE = 3  # 登录时的灵魂余额是总费用的几倍以上，就不为核对余额重新登录（前面的任务花不掉这么多；真不够服务器会拒绝）
 
 # 数字越小越优先；表里没有的奖励排最后（1000）。第 4 位池（pos%10==4）另有一套排序。
 RANK = {"紫金葫芦": 1, "性格果": 3, "益灵花": 5, "明灵花": 6, "去灵花": 8, "启蒙花": 9, "万能强化石": 11,
@@ -137,13 +138,33 @@ def count_after(resp: Mapping[str, Any], cur_key: str, pos: int) -> int | None:
     return state.num(positions.get(str(pos), positions.get(pos))) if isinstance(positions, Mapping) else None
 
 
+def make_plan(opts: list[dict], before: Mapping[int, int]) -> list[tuple[dict, int, list[int]]] | str:
+    """今天许哪几个池子、各从第几次许起：[(池子, 已许次数, 剩下每次的灵魂)]；[] = 名额被别的池子占了；表对不上 = 原因。
+    before：今天已选的池子位置 → 已许次数。一天三个名额：已选的接着许完，空着的按 priority 补。"""
+    by_pos = {o["pos"]: o for o in opts}
+    slots = 3 - len(before)
+    chosen = [by_pos[x] for x in before if x in by_pos]
+    for o in sorted(opts, key=lambda o: (priority(o), o["pos"])):
+        if slots > 0 and o["pos"] not in before:
+            chosen.append(o)
+            slots -= 1
+    plan = []
+    for o in sorted(chosen, key=lambda o: (priority(o), o["pos"])):
+        cur = before.get(o["pos"], 0)
+        costs = o["costs"][cur:o["limit"]]
+        if cur > o["limit"] or len(costs) != o["limit"] - cur or any(c <= 0 for c in costs):
+            return f"{o['pool']}次数或灵魂消耗表异常"
+        plan.append((o, cur, costs))
+    return plan
+
+
 # getWishPoolInfo 含 guard 关键词 wish：需要登记为已审核路由，但它仍是只读请求。
 @task(ID, "许愿池", reads={ROUTE_INFO}, writes={ROUTE_WISH, ROUTE_REWARD},
       spends={ROUTE_INFO, ROUTE_WISH, ROUTE_REWARD}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     try:
         resp = ctx.request(ROUTE_INFO, {})
-        info = ctx.refresh()
+        info = ctx.reread_if_sent(ROUTE_WISH, ROUTE_REWARD)  # 许愿记录只有本任务会改
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"读取或刷新许愿池状态失败，未许愿：{exc}")
     cur_key = str(resp.get("curKey") or "")
@@ -156,39 +177,28 @@ def run(ctx: TaskContext) -> TaskResult:
             return TaskResult(ID, SKIPPED, "已停止，未领取上期奖励或许愿")
         try:
             claimed = dungeon.Gains()  # 上期奖励单独统计：后面许愿的收获另算，否则结果里同一批奖励会写两遍
-            claimed.add(ctx.request(ROUTE_REWARD, {}), ctx.session.drain_pushes())
-            resp = ctx.request(ROUTE_INFO, {})
-            info = ctx.refresh()  # 领奖可能改变灵魂余额和 everyWeekSetting.wish，后续规划必须用新快照
+            claimed.add(ctx.request(ROUTE_REWARD, {}), ctx.session.drain_pushes())  # 只动上期的记录和余额，今天的池子、次数不变，不用重读
         except p.AllianceError as exc:
-            return TaskResult(ID, BLOCKED, f"上期许愿奖励领取或刷新失败：{exc}，未继续许愿")
-        cur_key = str(resp.get("curKey") or "")
-        if not cur_key:
-            return TaskResult(ID, BLOCKED, "已领取上期奖励，但刷新响应缺少许愿日标识，未许愿")
-        note = "；已领取上期奖励" + dungeon.gain_note(claimed)
+            return TaskResult(ID, BLOCKED, f"上期许愿奖励领取失败：{exc}，未继续许愿")
+        note = "；领了上期奖励" + dungeon.gain_note(claimed)
     opts, why = options(resp, info)
     chosen_before = today(info, cur_key)
     if opts is None or chosen_before is None:
         return TaskResult(ID, BLOCKED, (why or "无法确认今日许愿选择记录") + "，未许愿" + note)
     if len(chosen_before) > (state.num((state.row("WishCommon", 1) or {}).get("wishMax")) or 3):
         return TaskResult(ID, BLOCKED, "已选许愿池数量异常，未许愿" + note)
-    by_pos = {o["pos"]: o for o in opts}
-    slots = 3 - len(chosen_before)
-    chosen = [by_pos[x] for x in chosen_before if x in by_pos]
-    for o in sorted(opts, key=lambda o: (priority(o), o["pos"])):
-        if slots > 0 and o["pos"] not in chosen_before:
-            chosen.append(o)
-            slots -= 1
-    if not chosen:
+    plan = make_plan(opts, chosen_before)
+    if isinstance(plan, str):
+        return TaskResult(ID, BLOCKED, f"{plan}，未许愿" + note)
+    if not plan:
         return TaskResult(ID, SKIPPED, "今日三个许愿名额已被其他池占用" + note)
-    plan, total = [], 0
-    for o in sorted(chosen, key=lambda o: (priority(o), o["pos"])):
-        cur = chosen_before.get(o["pos"], 0)
-        costs = o["costs"][cur:o["limit"]]
-        if cur > o["limit"] or len(costs) != o["limit"] - cur or any(c <= 0 for c in costs):
-            return TaskResult(ID, BLOCKED, f"{o['pool']}次数或灵魂消耗表异常，未许愿" + note)
-        plan.append((o, cur, costs))
-        total += sum(costs)
+    total = sum(sum(costs) for _, _, costs in plan)
     balance = state.spirit(info)
+    if total and (balance is None or balance < SPARE * total):  # 不宽裕：前面的任务花过、得过灵魂，读最新的再算
+        try:
+            balance = state.spirit(ctx.refresh())
+        except p.AllianceError as exc:
+            return TaskResult(ID, BLOCKED, f"刷新灵魂余额失败：{exc}，未许愿" + note)
     if balance is None:
         return TaskResult(ID, BLOCKED, "没有读到灵魂余额，未许愿" + note)
     summary = "；".join(f"{o['pool']}·{o['reward']}" for o, _, _ in plan)
@@ -198,12 +208,18 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, f"{summary}；需要灵魂 {total:,}，当前 {balance:,.0f}，一次都未许" + note)
     done = spent = 0
     for o, cur, costs in plan:
-        for cost in costs:
-            if ctx.stopped or ctx.winding:
-                return TaskResult(ID, BLOCKED if done or note else SKIPPED, f"已停止；许愿 {done} 次，灵魂 {spent:,}" + note)
-            resp = ctx.request(ROUTE_WISH, {"wishId": o["wish_id"]})  # 超时由框架按"结果未知"处理
-            gains.add(resp, ctx.session.drain_pushes())
-            if count_after(resp, cur_key, o["pos"]) != cur + 1:
-                return TaskResult(ID, BLOCKED, f"{o['pool']}许愿后服务器次数没有确认从 {cur} 变为 {cur + 1}，已停止（不重发）" + note)
-            cur, done, spent = cur + 1, done + 1, spent + cost
-    return TaskResult(ID, SUBMITTED, f"{summary}；许愿 {done} 次，灵魂 {spent:,}" + note + dungeon.gain_note(gains))
+        if not costs:
+            continue
+        if ctx.stopped or ctx.winding:
+            return TaskResult(ID, BLOCKED if done or note else SKIPPED, f"已停止；许愿 {done} 次，灵魂 {spent:,}" + note)
+        # 一个池剩下的次数一起发（最多 10 次）；超时由框架按"结果未知"处理。2026-12-23 账号1 存档1 实测：每次的扣费按顺序递增、都对，
+        # 但回执里的已许次数会提前跳到这一批的最后一次（前 3 次单独许，再一起许 7 次，回执依次是 4、10、10……），所以只核对最后一次。
+        replies = ctx.session.request_many(ROUTE_WISH, [{"wishId": o["wish_id"]}] * len(costs))
+        good = [r for r in replies if not isinstance(r, Exception)]
+        gains.add(good, ctx.session.drain_pushes())
+        done, spent = done + len(good), spent + sum(costs[:len(good)])
+        if failed := next((r for r in replies if isinstance(r, Exception)), None):
+            return TaskResult(ID, BLOCKED, f"{o['pool']}许愿被拒：{failed}；已停止，许愿 {done} 次，灵魂 {spent:,}" + note)
+        if count_after(replies[-1], cur_key, o["pos"]) != cur + len(costs):
+            return TaskResult(ID, BLOCKED, f"{o['pool']}许愿后服务器次数没有确认从 {cur} 变为 {cur + len(costs)}，已停止（不重发）" + note)
+    return TaskResult(ID, SUBMITTED, f"许愿 {done} 次，花灵魂 {spent:,}；{summary}" + note + dungeon.gain_note(gains))

@@ -70,12 +70,12 @@ def parse(response: Any) -> Tower:
     tower = _find(response)
     cur = tower.get("cur") if tower else None
     if not isinstance(cur, Mapping):
-        raise ValueError("响应没有 demonTower.cur")
+        raise ValueError("读不到现在在哪一层（demonTower.cur）")
     layer, ids = state.num(cur.get("layer")), cur.get("towerIds")
     if layer is None or layer <= 0:
         raise ValueError("当前层组无效（服务器没有给出可直接执行的层组）")
     if not isinstance(ids, list) or not 0 < len(ids) <= MAX_STAGE:
-        raise ValueError("demonTower.cur.towerIds 无效")
+        raise ValueError("这一组有哪几层读不懂（demonTower.cur.towerIds）")
     floors = tuple(state.num(i) or 0 for i in ids)
     if len(set(floors)) != len(floors) or any(data.row("DungeonTower", f) is None for f in floors):
         raise ValueError("小层列表重复或不在本地塔配置里")
@@ -113,22 +113,24 @@ def _drop_indexes(value: Any, out: list[int], missing: list[int], depth: int = 6
 
 
 def _collect(ctx: TaskContext, finished: Mapping[str, Any], gains: dungeon.Gains) -> str | None:
-    """领取小层掉落。返回 None 表示成功，否则是失败原因（此时不能继续下一层）。"""
+    """一起领小层的全部掉落（几样互不相干）。返回 None 表示成功，否则是失败原因（此时不能继续下一层）。"""
     indexes: list[int] = []
     missing: list[int] = []
     _drop_indexes(finished, indexes, missing)
-    for index in indexes:
-        try:
-            response = ctx.request(R_REWARD, {"index": index})
-        except p.AllianceError as exc:
-            return f"掉落 index={index} 领取失败：{exc}"
+    problem = None
+    for index, response in zip(indexes, ctx.session.request_many(R_REWARD, [{"index": index} for index in indexes])):
         got = dungeon.Gains()
+        if isinstance(response, Exception):
+            problem = problem or f"有一样掉落没领到：{response}（index={index}）"
+            continue
         got.add(response, [])
         if not got.items:
-            return f"掉落 index={index} 的响应没有 give 发放记录，未计作已领取"
+            problem = problem or f"有一样掉落不确定领没领到（index={index}，响应里没有 give）"
         gains.items.update(got.items)
+    if problem:
+        return problem
     if missing:
-        return f"结算里有 {len(missing)} 项掉落没有 dropIndex，已领取其余的，未猜索引"
+        return f"有 {len(missing)} 样掉落认不出序号，没有领，其余的都领了（缺少 dropIndex）"
     return None
 
 
@@ -244,7 +246,7 @@ def run(ctx: TaskContext) -> TaskResult:
     if not ctx.options.get("levels"):
         return TaskResult(ID, SKIPPED, "没有选择层组")
     if times == 0:
-        return TaskResult(ID, SKIPPED, "次数留空，不执行")
+        return TaskResult(ID, SKIPPED, "次数是 0，不执行")
     known = {layer for layer, _ in catalog()}
     wanted = [state.num(v) for v in ctx.options["levels"]]
     if any(w not in known for w in wanted):
@@ -275,9 +277,9 @@ def run(ctx: TaskContext) -> TaskResult:
             ctx.progress[str(layer)] = ctx.progress.get(str(layer), 0) + 1
         if why or dry:
             break
-    note = f"完成 {groups} 组共 {floors} 个小层"
+    note = f"打了 {groups} 组，共 {floors} 小层"
     if dry and groups:
-        note += f"（设置 {times * len(set(wanted))} 组，服务器免费次数已用完）"
+        note += f"（设了 {times * len(set(wanted))} 组，免费次数用完了）"
     note += dungeon.gain_note(gains)
     if why:
         return TaskResult(ID, BLOCKED, f"{note}；{why}" if groups else why)

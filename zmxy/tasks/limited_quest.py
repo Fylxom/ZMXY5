@@ -75,7 +75,7 @@ def accept(ctx: TaskContext) -> TaskResult | None:
             ctx.log(f"已接取限时任务 {'、'.join(got)}")
     except UncertainOutcome as exc:
         raise UncertainOutcome(f"接取限时任务：已接 {'、'.join(got) or '无'}；{exc}") from exc
-    note = (f"已接取 {'、'.join(got)}" if got else "") + (f"；接取被拒绝：{'、'.join(failed)}" if failed else "")
+    note = (f"接了 {'、'.join(got)}" if got else "") + (f"；接取被拒绝：{'、'.join(failed)}" if failed else "")
     ctx.session.carry[ID] = note.lstrip("；")
     if failed:
         ctx.session.carry[f"{ID}:accept_failed"] = "yes"
@@ -109,12 +109,12 @@ def run(ctx: TaskContext) -> TaskResult:
                 continue
             claimed.append(name)
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"已领取 {'、'.join(claimed) or '无'}；{exc}") from exc
+        raise UncertainOutcome(f"领了 {'、'.join(claimed) or '0 个'}；{exc}") from exc
     waiting = [n for q, n in quests.items() if status.get(q) == quest.DOING]
     done = [n for q, n in quests.items() if status.get(q) == quest.DONE]
     parts = [x for x in (
         note,
-        f"已领取 {'、'.join(claimed)}{dungeon.gain_note(gains)}" if claimed else "",
+        f"领了 {'、'.join(claimed)}{dungeon.gain_note(gains)}" if claimed else "",
         f"未完成：{'、'.join(waiting)}" if waiting else "",
         f"此前已领取：{'、'.join(done)}" if done and not claimed and not waiting else "",
         f"领取被拒绝：{'、'.join(failed)}" if failed else "",

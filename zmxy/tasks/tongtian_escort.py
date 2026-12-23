@@ -80,7 +80,7 @@ def escort_of(river: Mapping[str, Any]) -> Mapping[str, Any] | None:
 def river_of(response: Any, what: str) -> Mapping[str, Any]:
     river = state.section(response, "tongtianRiver")
     if river is None:
-        raise dungeon.Stop(f"{what}的响应没有 tongtianRiver，无法确认结果；停止")
+        raise dungeon.Stop(f"{what}后没读到结果，做没做成不确定，停下（缺少 tongtianRiver）")
     return river
 
 
@@ -168,7 +168,7 @@ def start(ctx: TaskContext, river: Mapping[str, Any]) -> Mapping[str, Any]:
     except p.AllianceError as exc:
         raise dungeon.Stop(f"出发护送失败：{exc}") from exc
     if not escort_of(after):
-        raise dungeon.Stop("出发护送的响应里没有 escortData，无法确认；停止")
+        raise dungeon.Stop("出发后没读到船的状态，不确定，停下（缺少 escortData）")
     return after
 
 
@@ -209,7 +209,7 @@ class Voyage:
             self.finish(f"刷新目标失败：{exc}")
         except UncertainOutcome as exc:
             self.finish(show=False)  # 结果未知：不能显示成已完成
-            text = f"已出发 {self.sailed} 条船；{exc}"
+            text = f"护送 {self.sailed} 条船；{exc}"
             if not is_kicked(exc):
                 raise UncertainOutcome(text) from exc
             # 被顶号：继续时重新登录读服务器上的护送/刷新次数和船的状态，做过的不会重做（ID_ESCORT 标了 recheck）；
@@ -372,7 +372,7 @@ def finale(ctx: TaskContext) -> TaskResult | None:
       prelude=prelude, finale=finale, hosts=True, recheck=True,  # 被顶号：继续时重读护送/刷新次数和船的状态，刷到一半的船见 carried_refreshes
       choices=Choices(None, "船", picks=tuple(Pick(key, f"第 {i} 条船", refresh_counts, default=d, blank=False)
                                   for i, (key, d) in enumerate(zip(REFRESH_KEYS, DEFAULT_REFRESH), start=1)),
-                      pick_total=5, note="每条船出发前刷新几次档次，刷到最高档自动停；每天共 5 次免费，推荐 3 · 1 · 1。\n发船后其他任务照常做，船到点领奖再发下一条。"))
+                      pick_total=5, note="每条船出发前刷新几次档次，刷到最高档就停。\n每天共 5 次免费，推荐 3、1、1。\n发船后其他任务照常做，到点领奖再发下一条。"))
 def escort(ctx: TaskContext) -> TaskResult:
     found = voyage(ctx)
     if isinstance(found, TaskResult):

@@ -73,10 +73,10 @@ def send(ctx: TaskContext, route: str, body: dict, *, finish_current: bool = Fal
             ctx.log(f"  等 {wait:g} 秒后重发（第 {attempt}/{RETRIES} 次重试）")
         if not ctx.sleep(wait) and not (finish_current and (ctx.stopped or ctx.winding)):
             if ctx.stopped or ctx.winding:
-                raise dungeon.Stop("已被用户停止，未发送请求")
-            raise dungeon.Stop(with_idle_error(ctx, "等待请求间隔时连接中断，未发送"))
+                raise dungeon.Stop("已被用户停止，没有执行")
+            raise dungeon.Stop(with_idle_error(ctx, "等着发下一步时断线了，没有发出去"))
         if not finish_current and (ctx.stopped or ctx.winding):
-            raise dungeon.Stop("已被用户停止，未发送请求")
+            raise dungeon.Stop("已被用户停止，没有执行")
         try:
             return ctx.request(route, body)
         except p.AllianceError as exc:
@@ -104,7 +104,7 @@ class _Run:
         parts = [x for x in (
             f"寻宝 ×{self.rolls}（走 {self.cells} 格）" if self.rolls else "",
             f"龟丞相答题 ×{self.quizzes}" if self.quizzes else "",
-            f"已领取任务：{'、'.join(self.claimed)}" if self.claimed else "",
+            f"领了任务奖励 {'、'.join(self.claimed)}" if self.claimed else "",
         ) if x]
         return "；".join(parts) + dungeon.gain_note(self.gains)
 
@@ -240,7 +240,7 @@ class _Run:
 def run(ctx: TaskContext) -> TaskResult:
     dice_id = state.num(helper().get("treasureItemId"))
     if dice_id is None or ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少活动配置或服务器时间，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少活动配置或服务器时间，没有执行")
     if not is_open(ctx.now):
         return TaskResult(ID, SKIPPED, "活动未开放")
     job = _Run(ctx, dice_id)

@@ -22,6 +22,7 @@ from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 ID = "growth_road"
 ROUTE_REWARD = "scene.livenessHandler.getReward"
 
+BATCH = 16  # 一次最多一起领几项
 _SETTINGS = {0: "everyDaySetting", 1: "everyWeekSetting"}
 
 
@@ -96,6 +97,15 @@ def _add_points(info: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
     return True
 
 
+def _claim(ctx: TaskContext, route: str, bodies: list[dict[str, int]]) -> list[Any]:
+    """几项一起领，结果顺序同 bodies：被拒的那项是 AllianceError 对象，不影响其余的。
+    2026-12-23 账号1 存档1 实测：3 项任务一起领，活跃度加了 30，都对；活跃奖励当时只有 1 项可领，多项一起领还没在真机上见过。"""
+    out: list[Any] = []
+    for i in range(0, len(bodies), BATCH):
+        out += ctx.session.request_many(route, bodies[i:i + BATCH])
+    return out
+
+
 @task(ID, "成长之路", writes={quest.R_COMMIT, ROUTE_REWARD}, last=True, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     got_quests = got_rewards = 0
@@ -108,12 +118,12 @@ def run(ctx: TaskContext) -> TaskResult:
 
     def done(why: str) -> TaskResult:
         return TaskResult(ID, BLOCKED,
-                          f"已领取成长任务 {got_quests} 项、活跃奖励 {got_rewards} 项；{why}{note()}{dungeon.gain_note(gains)}")
+                          f"领了成长任务 {got_quests} 项、活跃奖励 {got_rewards} 项；{why}{note()}{dungeon.gain_note(gains)}")
 
     def stopped() -> TaskResult:
         status = SUBMITTED if got_quests or got_rewards else SKIPPED
         return TaskResult(ID, status,
-                          f"已停止；已领取成长任务 {got_quests} 项、活跃奖励 {got_rewards} 项{dungeon.gain_note(gains)}")
+                          f"已停止；领了成长任务 {got_quests} 项、活跃奖励 {got_rewards} 项{dungeon.gain_note(gains)}")
 
     if ctx.stopped:
         return stopped()
@@ -123,20 +133,22 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, "服务器没有返回成长任务状态，未领取")
     ready, reached = found
     table = data.table("Liveness")
-    for qid in ready + reached:
-        if ctx.stopped:
-            return stopped()
-        try:
-            gains.add(quest.commit(ctx.request, qid), ctx.session.drain_pushes())
-        except p.AllianceError as exc:
+    replies = _claim(ctx, quest.R_COMMIT, [{"qId": qid} for qid in ready + reached])
+    gains.add([r for r in replies if not isinstance(r, Exception)], ctx.session.drain_pushes())
+    failed = ""
+    for qid, reply in zip(ready + reached, replies):
+        row = table.get(str(qid)) or table.get(qid) or {}
+        if isinstance(reply, Exception):
             if qid in ready:
-                return done(f"任务 {qid} 领取失败：{exc}")
-            row = table.get(str(qid)) or table.get(qid) or {}
-            refused.append(f"{row.get('name') or qid}（{exc}）")
-            ctx.log(f"成长之路：{qid} 状态是进行中、进度已够，试领被拒：{exc}")
+                failed = failed or f"任务 {qid} 领取失败：{reply}"
+                continue
+            refused.append(f"{row.get('name') or qid}（{reply}）")
+            ctx.log(f"成长之路：{qid} 状态是进行中、进度已够，试领被拒：{reply}")
             continue
-        got_quests += 1
-        local = local and _add_points(info, table.get(str(qid)) or table.get(qid) or {})
+        got_quests += 1  # 任务的新状态会话已并进 info.quest
+        local = local and _add_points(info, row)
+    if failed:
+        return done(failed)
     if got_quests and not local:  # 本地记不上（表里没活跃度、快照里没这两项）：读服务器的
         if ctx.stopped:
             return stopped()
@@ -150,25 +162,26 @@ def run(ctx: TaskContext) -> TaskResult:
     if rewards is None:
         return done("服务器没有返回活跃度或领取记录，未领取活跃奖励")
     while rewards:
-        rid = rewards.pop(0)
         if ctx.stopped:
             return stopped()
+        replies = _claim(ctx, ROUTE_REWARD, [{"rewardId": rid} for rid in rewards])
+        good = [r for r in replies if not isinstance(r, Exception)]
+        gains.add(good, ctx.session.drain_pushes())
+        got_rewards += len(good)
+        rid, exc = next(((i, r) for i, r in zip(rewards, replies) if isinstance(r, Exception)), (0, None))
+        if exc is None:
+            break
+        if not (got_quests and local):
+            return done(f"奖励 {rid} 领取失败：{exc}")
+        # 本地算的活跃度可能比服务器多：读一次服务器的，按它重新算还能领哪些
+        ctx.log(f"成长之路：奖励 {rid} 被拒（{exc}），读一次状态核对活跃度")
+        local = False
         try:
-            gains.add(ctx.request(ROUTE_REWARD, {"rewardId": rid}), ctx.session.drain_pushes())
-        except p.AllianceError as exc:
-            if not (got_quests and local):
-                return done(f"奖励 {rid} 领取失败：{exc}")
-            # 本地算的活跃度可能比服务器多：读一次服务器的，按它重新算还能领哪些
-            ctx.log(f"成长之路：奖励 {rid} 被拒（{exc}），读一次状态核对活跃度")
-            local = False
-            try:
-                rewards = _claimable_rewards(ctx.refresh())
-            except p.AllianceError as err:
-                return done(f"奖励 {rid} 领取失败：{exc}；核对活跃度失败：{err}")
-            if rewards is None:
-                return done("服务器没有返回活跃度或领取记录，未领取活跃奖励")
-            continue
-        got_rewards += 1
+            rewards = _claimable_rewards(ctx.refresh())
+        except p.AllianceError as err:
+            return done(f"奖励 {rid} 领取失败：{exc}；核对活跃度失败：{err}")
+        if rewards is None:
+            return done("服务器没有返回活跃度或领取记录，未领取活跃奖励")
     if not got_quests and not got_rewards:
         return TaskResult(ID, SKIPPED, f"当前没有可领取的成长任务或活跃奖励{note()}")
-    return TaskResult(ID, SUBMITTED, f"成长任务 {got_quests} 项，活跃奖励 {got_rewards} 项{note()}{dungeon.gain_note(gains)}")
+    return TaskResult(ID, SUBMITTED, f"领了成长任务 {got_quests} 项、活跃奖励 {got_rewards} 项{note()}{dungeon.gain_note(gains)}")

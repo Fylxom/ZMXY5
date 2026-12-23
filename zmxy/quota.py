@@ -18,7 +18,7 @@ from typing import Any, Mapping
 
 from . import data, state
 
-_UNREADABLE = object()  # 响应里没有副本记录容器：不知道这关的情况（和“容器在、没有这关的记录”不同）
+UNREADABLE = object()  # 响应里没有副本记录容器：不知道这关的情况（和“容器在、没有这关的记录”不同）
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ def _group_head(mid: int) -> tuple[int, Mapping[str, Any]] | None:
 
 
 @data.cached
-def _helper_group(mid: int) -> tuple[int, tuple[int, ...], int] | None:
+def helper_group(mid: int) -> tuple[int, tuple[int, ...], int] | None:
     """DungeonHelper 共享次数组：(组类型, 成员, 合计上限)。
 
     客户端（getDungeonHelperNumRemain）：上限取同类型**第一条**（编号最小）记录对应关卡的
@@ -102,19 +102,19 @@ def _vip_bonus(row: Mapping[str, Any], info: Mapping[str, Any]) -> int | None:
     return max(0, levels[level])
 
 
-def _record(info: Mapping[str, Any], mid: int) -> Any:
-    """服务器给的这关记录（原样）；容器在而没有记录 → None；没有容器 → ``_UNREADABLE``。"""
+def record_of(info: Mapping[str, Any], mid: int) -> Any:
+    """服务器给的这关记录（原样）；容器在而没有记录 → None；没有容器 → ``UNREADABLE``。"""
     raw = info.get("dungeon")
     if isinstance(raw, Mapping):
         return raw.get(str(mid))
     if isinstance(raw, list):
         return next((r for r in raw if isinstance(r, Mapping) and state.num(r.get("id")) == mid), None)
-    return _UNREADABLE
+    return UNREADABLE
 
 
-def _daily_used(info: Mapping[str, Any], mid: int) -> int | None:
-    row = _record(info, mid)
-    if row is _UNREADABLE:
+def daily_used(info: Mapping[str, Any], mid: int) -> int | None:
+    row = record_of(info, mid)
+    if row is UNREADABLE:
         return None
     if row is None:
         return 0     # 容器存在而没有这关的记录：客户端按从未挑战处理
@@ -155,7 +155,7 @@ def _treasure_quota(info: Mapping[str, Any], share: int) -> Quota:
 def _helper_quota(info: Mapping[str, Any], members: tuple[int, ...], cap: int) -> Quota:
     # 记账键用成员列表：九宫的普通/精英/四象/七宝是不同的组类型，但共用同一份成员和次数
     key = ("helper", members)
-    used = [_daily_used(info, m) for m in members]
+    used = [daily_used(info, m) for m in members]
     if any(n is None for n in used):
         return Quota(key, None, "服务器未返回共享次数组的已用次数（dailyCount）")
     return Quota(key, cap - sum(used))
@@ -163,7 +163,7 @@ def _helper_quota(info: Mapping[str, Any], members: tuple[int, ...], cap: int) -
 
 def _own_quota(info: Mapping[str, Any], mid: int, row: Mapping[str, Any], cap: int) -> Quota:
     key = ("daily", mid)
-    bonus, used = _vip_bonus(row, info), _daily_used(info, mid)
+    bonus, used = _vip_bonus(row, info), daily_used(info, mid)
     if bonus is None:
         return Quota(key, None, "无法确认 VIP 额外次数")
     if used is None:
@@ -187,7 +187,7 @@ def of(info: Mapping[str, Any], mid: int) -> Quota:
         return Quota(None, math.inf)
     if cap is None or cap <= 0:
         return Quota(None, None, "无法确定每日次数规则")
-    group = _helper_group(mid)
+    group = helper_group(mid)
     if group is not None:
         return _helper_quota(info, group[1], group[2])
     if any(str(mid) in str(r.get("shareDailyDungeonId")).split(";") for r in data.table("DungeonHelper").values()):
@@ -207,8 +207,8 @@ def _prev_missing(info: Mapping[str, Any], prev: list[int | None]) -> str | None
     for n in prev:
         if n is None or n <= 0:
             return "前置关卡编号无法识别"
-        rec = _record(info, n)
-        if rec is _UNREADABLE:
+        rec = record_of(info, n)
+        if rec is UNREADABLE:
             return "无法读取通关记录（dungeon）"
         passed = state.num(rec.get("passNum")) if isinstance(rec, Mapping) and rec else 0
         if passed is None:

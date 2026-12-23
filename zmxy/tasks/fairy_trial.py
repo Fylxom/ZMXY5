@@ -8,6 +8,7 @@ from typing import Any, Mapping
 
 from .. import protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..logtext import fold
 
 ID = "fairy_trial"
 ROUTE_SEND = "scene.fairyHandler.collect"
@@ -96,13 +97,16 @@ def pick_pair(task_row: Mapping[str, Any], cands: list[dict], used: set[str]) ->
 def run(ctx: TaskContext) -> TaskResult:
     slots, now, info = slots_of(ctx.info), ctx.now, ctx.info
     if slots is None:
-        return TaskResult(ID, BLOCKED, "服务器没有返回 fairyCollectData，未领取或派遣")
+        return TaskResult(ID, BLOCKED, "读不到派遣位（fairyCollectData），没有领取也没有派遣")
     if now is None:
         return TaskResult(ID, BLOCKED, "没有取得服务器时间，无法判断派遣是否完成")
-    notes, changed = [], 0
+    notes, changed, claimed, refreshed = [], 0, 0, 0
+    sent: list[str] = []
 
     def end(status: str, why: str = "") -> TaskResult:
-        return TaskResult(ID, status if changed or status != SUBMITTED else SKIPPED, "；".join(notes + ([why] if why else [])) or "当前没有可处理的派遣")
+        did = [f"派出 {'、'.join(sent)}" if sent else "", f"领了 {claimed} 个派遣的奖励" if claimed else ""]
+        text = "；".join(x for x in (*did, why, *notes, fold(f"免费刷新了 {refreshed} 次") if refreshed else "") if x)
+        return TaskResult(ID, status if changed or status != SUBMITTED else SKIPPED, text or "当前没有可处理的派遣")
 
     for pos, slot in slots.items():
         if ctx.stopped:
@@ -121,7 +125,7 @@ def run(ctx: TaskContext) -> TaskResult:
             if new is None:
                 return end(BLOCKED, f"派遣位 {pos + 1} 领取响应没有返回新列表，已停止")
             slots = new
-            notes.append(f"派遣位 {pos + 1} 已领取")
+            claimed += 1
 
     send_left, refresh_left = free_left(info, "fairySendDayNum", "sendDayNum"), free_left(info, "fairyRefreshDayNum", "refreshDayNum")
     if send_left is None or refresh_left is None:
@@ -134,7 +138,7 @@ def run(ctx: TaskContext) -> TaskResult:
         used = {i for s in slots.values() for i in (ids_of(s) or [])}
         vacant = [(pos, s) for pos, s in slots.items() if ids_of(s) == [] and state.seconds(s.get("expiredTime")) == 0]
         if not vacant:
-            notes.append("今日免费派遣次数已用完" if send_left <= 0 else "三个派遣位都在进行中")
+            notes.append("今天的免费派遣用完了" if send_left <= 0 else "三个派遣位都在进行中")
             break
         plans = []
         for pos, s in vacant:
@@ -143,7 +147,7 @@ def run(ctx: TaskContext) -> TaskResult:
             if pair:
                 plans.append((state.num(t.get("level")) or 99, pos, t, pair))
         if plans and send_left <= 0:  # 次数用完但空位里有能派的：留着明天派，不刷新
-            notes.append("今日免费派遣次数已用完")
+            notes.append("今天的免费派遣用完了")
             break
         if plans:
             _, pos, t, pair = min(plans, key=lambda x: x[:2])
@@ -156,10 +160,10 @@ def run(ctx: TaskContext) -> TaskResult:
             if new is None or ids_of(new.get(pos, {})) != list(pair):
                 return end(BLOCKED, "派遣后服务器没有确认指定幻兽，已停止（不重发）")
             slots = new
-            notes.append(f"已派遣 {t.get('name', '任务')}")
+            sent.append(str(t.get("name", "任务")))
             continue
         if refresh_left <= 0:
-            notes.append(("今日免费派遣次数已用完；" if send_left <= 0 else "") + "没有可派遣的任务，免费刷新次数已用完")
+            notes.append(("今天的免费派遣用完了；" if send_left <= 0 else "") + "没有可派遣的任务，免费刷新次数已用完")
             break
         try:
             resp = ctx.request(ROUTE_REFRESH, {"type": 0})
@@ -170,5 +174,5 @@ def run(ctx: TaskContext) -> TaskResult:
         if new is None:
             return end(BLOCKED, "刷新响应没有返回新列表，已停止（不重发）")
         slots = new
-        notes.append("已免费刷新派遣列表")
+        refreshed += 1
     return end(SUBMITTED)

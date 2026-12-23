@@ -6,7 +6,7 @@ Boss 掉了几成，我的累计伤害就到目标的几成，Boss 掉到 ``AHEA
 晚进场（开战以后才进，用户 2026-12-15）：不补前面错过的，目标按进场时 Boss 剩下的血换算（剩一半血 → 目标打一半），
 从进场那一刻的血量起跟着掉血走，秒伤和准时进场一样（``entry_lost``）。被顶号后接着打的（带着已打的伤害）、填的目标低于 ``NO_SCALE``（0.2%）的不换算；换算后也不低于 0.2%。
 
-节奏照世界 Boss（``boss_rules``）：一阵高一阵低用真人的节拍（``event_beat`` / ``beat_damage``），活着时偶尔短停（``PAUSE``）。
+节奏照世界 Boss（``boss_rules``）：一阵高一阵低用真人的节拍（``event_beat`` / ``beat_damage``），活着时偶尔短停（``PAUSE``；快打完、停了补不回来时不停）。
 联盟 Boss 打的时间短、实测几乎没人倒地等复活（``联盟Boss/分析_2026-10-10.md``），所以不学倒地。
 上报间隔照客户端 ``UnionBossSendDamageCmd``：伤害攒着，离上次超过 5 秒、下一下打中时才发；Boss 血量 1%–10% 时 1 秒，≤ 1% 时每下都发。
 
@@ -185,12 +185,16 @@ class Fight:
         return max(0, round(hurt))
 
     def pause(self, now: float, elapsed: float) -> float | None:
-        """偶尔短停（照世界 Boss 活着时的短停）：停了返回停多久。落后于“该到多少”时不停（Boss 死得快时停一下就补不回来）。"""
-        if self.mine() < self.due(self.lost(now)):
+        """偶尔短停（照世界 Boss 活着时的短停）：停了返回停多久。落后于“该到多少”时不停（Boss 死得快时停一下就补不回来）；
+        停完离 Boss 掉到 AHEAD 不到 CATCH 秒的也不停（快打完时停十几秒，剩下的时间补不平，整场就少打几个百分点）。"""
+        lost = self.lost(now)
+        if self.mine() < self.due(lost):
             return None
         if now < self.calm or elapsed <= 0 or random.random() >= min(1.0, elapsed / (r.PAUSE_EVERY - r.CALM)):
             return None
         rest = r.draw(r.PAUSE)
+        if lost + self.drop(now) * (rest + CATCH) > AHEAD:
+            return None
         self.calm = now + rest + r.CALM
         return rest
 
@@ -307,9 +311,8 @@ def _exit(ctx: TaskContext) -> None:
       force_warning="会马上退出副本，这一场后面的伤害就不打了。",
       choices=Choices(None, button="设置",
                       picks=(Pick(KEY, "目标伤害（%）", lambda _a: [], number=RANGE),),
-                      note="填这一场要打掉 Boss 总血量的百分之几（例：10 = 一成血）。\n"
-                           "伤害跟着 Boss 掉的血走：Boss 掉了几成，伤害就到目标的几成，掉到 95% 时打满，之后不再上报。\n"
-                           "节奏照世界Boss的真人节拍；直接上报伤害，不耗道具。开战时间由盟主定，到时间前进场会等着开战。"))
+                      note="这一场要打掉 Boss 总血量的百分之几，10 就是一成血。\n"
+                           "伤害跟着 Boss 掉血一点点加，掉到 95% 时正好打满。"))
 def union_boss(ctx: TaskContext) -> TaskResult:
     pct = r.real(ctx.options.get(KEY))
     if not pct or not RANGE[0] <= pct <= RANGE[1]:

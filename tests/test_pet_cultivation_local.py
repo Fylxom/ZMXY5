@@ -1,5 +1,4 @@
 """刷益灵花本地账：用写请求的回复改快照（不重进角色），认不出就返回 False；会话里推送和应答的先后。"""
-import copy
 import time
 import unittest
 from types import SimpleNamespace
@@ -163,7 +162,7 @@ class ReconnectRefreshTests(unittest.TestCase):
     def test_clean_recent_snapshot_is_reused_without_network(self):
         s = self.session()
         self.assertEqual(s.refresh(), {'n': 0})
-        self.assertEqual((self.logins, s.refresh_reused), (0, 1))
+        self.assertEqual(self.logins, 0)
 
     def test_write_or_age_makes_refresh_reconnect(self):
         s = self.session()

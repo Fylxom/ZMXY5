@@ -17,7 +17,7 @@ def run_levels(ctx: TaskContext, task_id: str, limit: int, level_for: Callable[[
     if not ctx.options.get("levels"):
         return TaskResult(task_id, SKIPPED, "没有选择关卡")
     if times == 0:
-        return TaskResult(task_id, SKIPPED, "每关次数留空，不执行")
+        return TaskResult(task_id, SKIPPED, "每关次数是 0，不执行")
     levels: list[dungeon.Level] = []
     for raw in ctx.options["levels"]:
         lv = level_for(raw)

@@ -7,6 +7,7 @@ from unittest import mock
 from zmxy import state
 from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
 from zmxy.tasks import chapter_role as cr
+from zmxy.tasks.rewards import BUSY_RETRIES
 from tests.support import Fake, run, ts
 
 NOW = ts(2026, 10, 6)
@@ -74,7 +75,68 @@ class ChapterRoleTests(unittest.TestCase):
         self.assertEqual([b["dungeonId"] for b in w.conn.bodies("beginChapterDungeon")], [L2, L3, L4])  # 每打过一关就往后推
         # 第 1 章的关卡设了通关 / 限时 / 血量三个条件：3 星，starInfo = 1|2|4
         self.assertEqual(w.conn.bodies("endChapterDungeon"), [{"win": 1, "star": 3, "starInfo": 7}] * 3)
-        self.assertEqual((r.status, w.energy, w.waits), ("submitted", 5, [cr.PACE] * 3), r.detail)
+        self.assertEqual((r.status, w.energy, w.waits), ("submitted", 5, []), r.detail)  # 开始后直接结算，不等
+
+    def busy(self, w, name, times, text="请勿频繁请求"):
+        """这条路由先被拒 times 次再放行。"""
+        real, left = w.handle, [times]
+
+        def handle(route, body):
+            if route.endswith(name) and left[0]:
+                left[0] -= 1
+                return text
+            return real(route, body)
+        w.conn.handler = handle
+
+    def test_too_fast_waits_then_resends_up_to_the_limit(self):
+        for name in ("beginChapterDungeon", "endChapterDungeon"):
+            w = World(energy=20)
+            self.busy(w, name, 1)
+            r = w.go()
+            self.assertEqual((r.status, w.energy, w.waits, len(w.conn.bodies(name))), ("submitted", 0, [cr.PACE], 2), r.detail)
+            w = World(energy=20)
+            self.busy(w, name, 99)
+            r = w.go()
+            self.assertEqual((r.status, w.waits, len(w.conn.bodies(name))), ("blocked", [cr.PACE] * BUSY_RETRIES, BUSY_RETRIES + 1), r.detail)
+
+    def test_unfamiliar_refusal_of_the_finish_is_resent_once(self):
+        """开始后马上结算：嫌快时回什么文字没见过，等一会儿再发一次，还被拒才停。"""
+        for refused, status in ((1, "submitted"), (99, "blocked")):
+            w = World(energy=20)
+            self.busy(w, "endChapterDungeon", refused, "战斗数据异常")
+            self.assertEqual((w.go().status, w.waits, len(w.conn.bodies("endChapterDungeon"))), (status, [cr.PACE], 2))
+
+    def test_other_refusal_and_unknown_outcome_are_not_resent(self):
+        w = World(energy=20)
+        self.busy(w, "beginChapterDungeon", 99, "未解锁")
+        self.assertEqual((w.go().status, w.waits, len(w.conn.bodies("beginChapterDungeon"))), ("blocked", [], 1))
+        for name in ("beginChapterDungeon", "endChapterDungeon"):
+            w = World(energy=20)
+            real = w.handle
+
+            def handle(route, body, name=name, real=real):
+                if route.endswith(name):
+                    raise TimeoutError("请求频繁超时")  # 文字像“频繁”也不行：结果未知
+                return real(route, body)
+            w.conn.handler = handle
+            with self.assertRaises(UncertainOutcome):
+                w.go()
+            self.assertEqual((w.waits, len(w.conn.bodies(name))), ([], 1))
+
+    def test_stop_while_waiting_to_resend(self):
+        for name, sent in (("beginChapterDungeon", 1), ("endChapterDungeon", 2)):  # 没开打：不再发；已经开打：照样结算完
+            stop, w = threading.Event(), World(energy=40)
+            self.busy(w, name, 1)
+            inner = w.conn.handler
+
+            def handle(route, body, name=name, inner=inner, stop=stop):
+                if route.endswith(name):
+                    stop.set()
+                return inner(route, body)
+            w.conn.handler = handle
+            with mock.patch.object(Session, "refresh", lambda s, w=w: setattr(s, "info", w.info()) or s.info):
+                run(cr.ID, w.conn, {}, now=NOW, stop=stop)
+            self.assertEqual((len(w.conn.bodies("beginChapterDungeon")), len(w.conn.bodies(name))), (1, sent))
 
     def test_new_player_starts_from_the_first_level(self):
         w = World(energy=20, level=1)

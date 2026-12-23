@@ -14,17 +14,15 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 
+RULE = 1  # ``breaking`` 的判断规则改了就加一：以前比过没问题的（data._load_passed）要重新比
+
+
+_KINDS = {type(None): "null", bool: "bool", int: "num", float: "num", str: "str", list: "list"}  # 别的都是 obj
+
+
 def kind(value: Any) -> str:
     """值的类型大类。数字不分 int/float；空值单独一类，不参与比较。"""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, (int, float)):
-        return "num"
-    if isinstance(value, str):
-        return "str"
-    return "list" if isinstance(value, list) else "obj"
+    return _KINDS.get(type(value), "obj")
 
 
 def shape(table: Any) -> tuple[int, dict[str, tuple[int, set[str]]]] | str:
@@ -34,16 +32,17 @@ def shape(table: Any) -> tuple[int, dict[str, tuple[int, set[str]]]] | str:
     rows = [r for r in table.values() if isinstance(r, Mapping)]
     if not rows or len(rows) != len(table):
         return "obj"
-    fields: dict[str, tuple[int, set[str]]] = {}
+    seen: dict[str, dict[type, int]] = {}  # 字段 → {值的类型: 几行}。一版表有 275 万个格子：每格只数一下，最后才归类
     for row in rows:
         for key, value in row.items():
-            count, types = fields.get(str(key), (0, set()))
-            fields[str(key)] = (count + 1, types | {kind(value)})
-    return len(rows), fields
+            if (types := seen.get(key)) is None:
+                types = seen[key] = {}
+            types[type(value)] = types.get(type(value), 0) + 1
+    return len(rows), {key: (sum(types.values()), {_KINDS.get(t, "obj") for t in types}) for key, types in seen.items()}
 
 
-def _diff(name: str, old: Any, new: Any) -> tuple[list[str], list[str]]:
-    """（会让代码读错的变化，其余变化）"""
+def diff(name: str, old: Any, new: Any) -> tuple[list[str], list[str]]:
+    """（会让代码读错的变化，其余变化）。两样都要就用它，别分别调 ``breaking`` 和 ``changes``：那样整张表要数两遍。"""
     before, after = shape(old), shape(new)
     if isinstance(before, str) or isinstance(after, str):
         same = before == after if isinstance(before, str) and isinstance(after, str) else False
@@ -63,9 +62,9 @@ def _diff(name: str, old: Any, new: Any) -> tuple[list[str], list[str]]:
 
 
 def breaking(name: str, old: Any, new: Any) -> list[str]:
-    return _diff(name, old, new)[0]
+    return diff(name, old, new)[0]
 
 
 def changes(name: str, old: Any, new: Any) -> list[str]:
-    hard, soft = _diff(name, old, new)
+    hard, soft = diff(name, old, new)
     return hard + soft

@@ -50,8 +50,11 @@ class Instance(QObject):
 
         self.server.newConnection.connect(accept)
 
+    ANSWER = 15  # 秒：对方正在搭窗口时顾不上回，冷启动、电脑忙的时候要好几秒
+
     def send(self, command: str) -> bool:
-        """启动期间服务器可能尚未就绪，有限等待；等待对端处理后再销毁临时 QApplication。"""
+        """启动期间服务器可能尚未就绪，有限等待；等待对端处理后再销毁临时 QApplication。
+        原来只等对方 1 秒：2026-12-22 20:02 窗口还没出来又点了一次，就弹“程序正在运行……请稍后重试”。"""
         for _ in range(10):
             socket = QLocalSocket(self)  # 由实例持有连接，直到确认命令交付
             socket.connectToServer(self.name)
@@ -61,7 +64,7 @@ class Instance(QObject):
                     socket.abort()
                     return False
                 socket.flush()
-                deadline = time.monotonic() + 1.0
+                deadline = time.monotonic() + self.ANSWER  # 对方不收，写也写不完
                 while socket.bytesToWrite() > 0:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not socket.waitForBytesWritten(max(1, int(remaining * 1000))):
@@ -70,7 +73,7 @@ class Instance(QObject):
                 # 服务端在解析完整命令、执行 callback 后会断开；等断开才说明
                 # 事件循环实际收到了命令，避免当前这个临时 QApplication 先退出。
                 if socket.state() != QLocalSocket.UnconnectedState:
-                    socket.waitForDisconnected(1000)
+                    socket.waitForDisconnected(max(1, int((deadline - time.monotonic()) * 1000)))
                 delivered = socket.state() == QLocalSocket.UnconnectedState
                 socket.deleteLater()
                 return delivered

@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from .. import protocol as p, state
+from ..checks import SLOTS, is_slot
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, UncertainOutcome, task
 
 ID = "union_warehouse"
@@ -139,7 +140,7 @@ def restock(ctx: TaskContext, sellers: list[int], league_id, item_id: int, name:
 
 @task(ID, "联盟仓库", reads={ROUTE_GET}, writes={ROUTE_BUY, ROUTE_SELL}, spends={ROUTE_BUY},
       choices=Choices(materials, "材料", option="materials", limit=1, picks=(
-          Pick("sellers", "缺货时从这些存档出售补货", lambda acc: [(i, f"存档 {i}") for i in range(1, 9)], single=False),
+          Pick("sellers", "缺货时从这些存档出售补货", lambda acc: [(i, f"存档 {i}") for i in SLOTS], single=False),
       )), recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     picked = ctx.options.get("materials") or []
@@ -150,7 +151,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, "所选材料不在半价材料表里，未购买")
     row = state.row("UnionWarehouse", item_id)
     name, currency, cost = str(row.get("name")), state.num(row.get("itemId")), state.num(row.get("buy_count"))  # 两个半价 = 一份原价
-    sellers = sorted({n for n in (state.num(x) for x in ctx.options.get("sellers") or []) if n and 1 <= n <= 8})
+    sellers = sorted({n for n in (state.num(x) for x in ctx.options.get("sellers") or []) if is_slot(n)})
 
     used = bought(ctx)
     if used is None:
@@ -177,17 +178,17 @@ def run(ctx: TaskContext) -> TaskResult:
                 ctx.refresh()
                 fresh_used = bought(ctx)
                 if fresh_used is None or DAILY_LIMIT - fresh_used < 2:
-                    return TaskResult(ID, BLOCKED, f"已出售 {'、'.join(sold)}，但刷新后无法确认还剩 2 个半价名额，未购买")
+                    return TaskResult(ID, BLOCKED, f"补货卖了 {'、'.join(sold)}，但刷新后无法确认还剩 2 个半价名额，未购买")
             # 无论是否由本任务出售，都刷新共享仓库库存；restock 可能因其他成员补足而返回空记录。
             stock = read_stock(ctx.session, league_id, item_id, "")
             if stock < 2:
                 return TaskResult(ID, BLOCKED, f"已出售 {'、'.join(sold) or '无'}，但仓库仍不足 2 个；未购买")
             have = state.bag_count(ctx.info, currency)
             if have is None or have < cost:
-                return TaskResult(ID, BLOCKED, f"已出售 {'、'.join(sold)}，但重新读取后{_name(currency)}不足，未购买")
+                return TaskResult(ID, BLOCKED, f"补货卖了 {'、'.join(sold)}，但重新读取后{_name(currency)}不足，未购买")
     except _Stop as stop:
         status = BLOCKED if sold and stop.status == SKIPPED else stop.status  # 出售了一部分后停止：受阻（写明卖了什么）
-        return TaskResult(ID, status, (f"已出售 {'、'.join(sold)}；" if sold else "") + stop.detail)
+        return TaskResult(ID, status, (f"补货卖了 {'、'.join(sold)}；" if sold else "") + stop.detail)
     prefix = f"出售补货：{'、'.join(sold)}；" if sold else ""
     if ctx.stopped:
         return TaskResult(ID, BLOCKED if sold else SKIPPED, f"{prefix}用户停止，未购买")
@@ -196,4 +197,4 @@ def run(ctx: TaskContext) -> TaskResult:
             ctx.request(ROUTE_BUY, {"itemId": item_id, "count": 2, "type": "whBuy", "buyType": 0})
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"{prefix}购买 {name}×2 失败：{exc}")
-    return TaskResult(ID, SUBMITTED, f"{prefix}已半价购买 {name}×2，消耗{_name(currency)}×{cost}")
+    return TaskResult(ID, SUBMITTED, f"{prefix}半价买了 {name}×2，花{_name(currency)} {cost}")

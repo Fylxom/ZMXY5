@@ -26,6 +26,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
+from .checks import whole
+
 ID = "union_boss"
 LEAD_MAX = 10      # 开打前 10 分钟才能进场
 DEFAULT_LEAD = 3
@@ -60,7 +62,7 @@ def report(username: str, slot: int | None, start: str | None) -> None:
 
 def lead_of(cfg: Mapping[str, Any]) -> int:
     value = cfg.get("lead")
-    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= LEAD_MAX else DEFAULT_LEAD
+    return value if whole(value, 0, LEAD_MAX) else DEFAULT_LEAD
 
 
 def _table(cfg: dict[str, Any], key: str) -> dict[str, Any]:
@@ -85,7 +87,7 @@ def _start(raw: Any) -> datetime | None:
 
 
 def due_keys(cfg: dict[str, Any], keys: Iterable[str], now: datetime) -> list[str]:
-    """keys（定时页勾了的存档）里现在该进场的，并记成这一场做过了（调用方负责 save）。"""
+    """keys（定时页选了的存档）里现在该进场的，并记成这一场做过了（调用方负责 save）。"""
     seen, done, lead, out = _table(cfg, "seen"), _table(cfg, "done"), lead_of(cfg), []
     for key in keys:
         start = _start(seen.get(key))
@@ -98,7 +100,7 @@ def due_keys(cfg: dict[str, Any], keys: Iterable[str], now: datetime) -> list[st
 
 
 def known(cfg: Mapping[str, Any], keys: Iterable[str], now: datetime) -> list[tuple[str, str]]:
-    """勾了的存档里记着还没过的开打时间：[(键, 开打时间)]，按时间排（定时页说明用）。"""
+    """选了的存档里记着还没过的开打时间：[(键, 开打时间)]，按时间排（定时页说明用）。"""
     seen = cfg.get("seen") if isinstance(cfg.get("seen"), dict) else {}
     out = []
     for key in keys:

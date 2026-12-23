@@ -57,16 +57,16 @@ def _times() -> tuple | None:
         return None
     if not row:
         return None
-    start = state._activity_time(row.get("showShelfTime") or row.get("shelfTime"))
-    deadline = state._activity_time(row.get("underTime"))
-    shown = state._activity_time(row.get("showUnderTime")) or deadline
+    start = state.activity_time(row.get("showShelfTime") or row.get("shelfTime"))
+    deadline = state.activity_time(row.get("underTime"))
+    shown = state.activity_time(row.get("showUnderTime")) or deadline
     return (start, deadline, shown) if start and deadline else None
 
 
 def _open(now: int) -> bool:
     """挑战截止前才算开放（截止到下架之间界面还在，但不能再挑战）。"""
     times = _times()
-    return bool(times and now is not None and times[0] <= state._cn_time(now) <= times[1])
+    return bool(times and now is not None and times[0] <= state.cn_time(now) <= times[1])
 
 
 def _target(options: Mapping[str, Any]) -> int:
@@ -148,7 +148,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认轮回试炼是否开放，未开始挑战")
     if not _open(ctx.now):
         times = _times()
-        if times and state._cn_time(ctx.now) > times[1]:
+        if times and state.cn_time(ctx.now) > times[1]:
             return TaskResult(ID, SKIPPED, f"轮回试炼挑战已截止（{times[1]:%m/%d %H:%M}，活动 {times[2]:%m/%d} 下架）")
         return TaskResult(ID, SKIPPED, "轮回试炼活动未开放")
     ids, target = _dungeon_ids(), _target(ctx.options)
@@ -156,7 +156,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, "CyclicTrial 表的 30 层关卡顺序无法确认，未开始挑战")
     tower = _tower(ctx.info)
     if tower is None:
-        return TaskResult(ID, BLOCKED, "服务器未返回有效的 rebirthTower.cur/reward，未开始挑战")
+        return TaskResult(ID, BLOCKED, "读不到打到第几层（rebirthTower），没有打")
 
     gains, fought, claimed, why = dungeon.Gains(), 0, 0, None
     while True:
@@ -184,13 +184,13 @@ def run(ctx: TaskContext) -> TaskResult:
             break
         tower = updated
 
-    steps = (f"挑战 {fought} 层" if fought else "") + ("，" if fought and claimed else "") + (f"自动领取 {claimed} 个奖励" if claimed else "")
+    steps = (f"挑战 {fought} 层" if fought else "") + ("，" if fought and claimed else "") + (f"领了 {claimed} 个奖励" if claimed else "")
     unfinished = cur < target or any(_status(tower, floor_id) == 1 for floor_id in ids[:target])
     if why or (ctx.stopped and unfinished):
         if not why and not steps:
             return TaskResult(ID, SKIPPED, "已被用户停止，未挑战轮回试炼")
         return TaskResult(ID, BLOCKED, "；".join(filter(None, (steps, why or "用户停止"))) + dungeon.gain_note(gains))
-    detail = f"轮回试炼完成至{dict(TARGETS)[target]}"
+    detail = f"打到{dict(TARGETS)[target]}了"
     if not steps:
         return TaskResult(ID, SKIPPED, detail + "（目标已完成）")
     return TaskResult(ID, SUBMITTED, f"{detail}，{steps}{dungeon.gain_note(gains)}")

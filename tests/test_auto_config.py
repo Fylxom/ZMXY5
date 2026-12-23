@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
-from zmxy import core, login, protocol as p
+from zmxy import core, login, protocol as p, servertime
 from zmxy.core import Session, TaskContext, load_tasks
 from tests.support import GROWTH_ROWS, FakeConn, new_session, tower_state
 
@@ -59,7 +59,6 @@ class AutoTimesTests(unittest.TestCase):
     def test_student_reward_count_is_read_from_the_student_save(self):
         """徒弟奖励的次数记在徒弟的存档上：师傅这边是 0，徒弟那边已用完 → 0 次。"""
         from contextlib import contextmanager
-        from zmxy.tasks import teacher_trial
         s = new_session(FakeConn(), {"everyWeekSetting": {"studentChallengeWeekNum": 0}}, now=1_000_000, records=[])
         peer = new_session(FakeConn(), {"everyWeekSetting": {"studentChallengeWeekNum": 2}}, uid=2, username="s", link=False)
         opened = []
@@ -78,7 +77,6 @@ class AutoTimesTests(unittest.TestCase):
 
 class ReadAutoTests(unittest.TestCase):
     def test_clamps_and_reports_per_task(self):
-        from unittest import mock
         specs = [load_tasks()[t] for t in ("ten_jue", "star_maze", "tree_king_nightmare", "world_boss")]
 
         class FakeSession(Session):
@@ -99,7 +97,7 @@ class ReadAutoTests(unittest.TestCase):
         with mock.patch("zmxy.session.Session", FakeSession):
             out = core.read_auto(account, specs)
         self.assertEqual(out["ten_jue"], 4)
-        self.assertEqual(out["world_boss"], 9)  # 服务器剩 12 次，但任务次数框上限是 9
+        self.assertEqual(out["world_boss"], 5)  # 服务器剩 12 次，但任务次数框上限是 5
         with mock.patch("zmxy.session.Session", FakeSession), mock.patch("zmxy.online.growth_week", return_value=3), \
                 mock.patch("zmxy.state.growth_reserve", return_value=(4, 3)) as keep:
             self.assertEqual(core.read_auto(account, specs, reserve=True)["ten_jue"], 1)  # 拥有 4 次，今天留 3 次
@@ -158,8 +156,8 @@ class ReserveTests(unittest.TestCase):
     ROWS = GROWTH_ROWS
 
     def at(self, *d):
-        from datetime import datetime, timedelta, timezone
-        return datetime(2026, *d, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        from datetime import datetime
+        return datetime(2026, *d, tzinfo=servertime.CN).timestamp()
 
     def test_four_days_before_next_week(self):
         from zmxy import state
@@ -203,7 +201,6 @@ class ReserveTests(unittest.TestCase):
 
     def test_ancient_keeps_twice_as_many(self):
         """上古蛮荒每天涨 2 次：别的任务留 1 次的那天它留 2 次。"""
-        from zmxy import core
         spec = load_tasks()["ancient_wilderness"]
 
         class FakeSession:

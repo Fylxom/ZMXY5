@@ -14,12 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
 
-from .. import data, state
+from .. import data, servertime, state
 
-ZONE = timezone(timedelta(hours=8))
 
 ATTRS = {  # 属性字段 → 中文（顺序 = 显示顺序）
     "fightPower": "战力", "power": "战力", "hpMax": "生命", "mpMax": "魔法", "atk": "攻击", "phyDef": "防御",
@@ -35,11 +34,13 @@ SHOW_TABS = ("称号", "翅膀", "法宝", "幻兽", "灵宠", "器灵", "衣柜
 SLOT_NAMES = {
     "weapon": "武器", "armor": "衣服", "helmet": "头盔", "ornament": "饰品", "title": "称号", "amulet": "法宝",
     "wing": "翅膀", "fairy": "幻兽", "weaponSpirit": "器灵", "pet": "出战灵宠",
+    "weapon_1": "新装备·武器", "armor_1": "新装备·衣服", "helmet_1": "新装备·头盔", "ornament_1": "新装备·饰品", "core": "灵核",
     "fashionWeapon": "时装武器", "fashionArmor": "时装衣服", "fashionHelmet": "时装头饰",
     "armet": "护盔", "armour": "护甲", "caliga": "战靴", "glove": "爪套", "petElf": "真灵",
     "wardRobeWeapon": "武器", "wardRobeArmor": "衣服", "wardRobeHelmet": "头盔", "wardRobeWing": "翅膀", "wardRobeTitle": "称号",
 }
-SLOT_ORDER = ("weapon", "armor", "helmet", "ornament", "fashionWeapon", "fashionArmor", "fashionHelmet",
+SLOT_ORDER = ("weapon", "armor", "helmet", "ornament", "weapon_1", "armor_1", "helmet_1", "ornament_1", "core",
+              "fashionWeapon", "fashionArmor", "fashionHelmet",
               "title", "amulet", "wing", "fairy", "weaponSpirit", "pet")
 KEYBOARD = {"skill1": "技能键 1", "skill2": "技能键 2", "skill3": "技能键 3", "skill4": "技能键 4", "skill5": "技能键 5",
             "skillXp": "无双", "SkillPassive": "被动", "Item1": "道具键 1", "Item2": "道具键 2"}
@@ -130,7 +131,7 @@ def when(value: Any) -> str:
         return "永久"
     stamp = n / 1000 if n > 1e11 else n
     try:
-        return datetime.fromtimestamp(stamp, tz=ZONE).strftime("%Y-%m-%d %H:%M")
+        return datetime.fromtimestamp(stamp, tz=servertime.CN).strftime("%Y-%m-%d %H:%M")
     except (OverflowError, OSError, ValueError):
         return str(value)
 
@@ -614,6 +615,7 @@ def _bag(u: Mapping[str, Any], leftovers: list[tuple[str, Any]]) -> Page:
 HANDLED = {"uid", "entityId", "charId", "level", "name", "exp", "fightPower", "playerId", "rid", "leagueId", "leagueName",
            "leagueJob", "vipLevel", "pMode", "criticism", "loginTime", "loginIp", "hideList", "powerAttr",
            "showFashion", "showWing", "showHalo", "showTitle", "showWeaponSpirit",  # 外观显示开关：不显示
+           "showNewEquip",  # 角色外观用新装备那一套（1）还是原来的（0），也是显示开关（UserVO.equipments_armor）
            "equipments", "skill", "secretSkill", "keyboard", "heart", "wingSkill", "baoZhu", "medical", "halo",
            "formation", "petBadge", "petAlbum", "wardRobe", "bag", *ATTRS}
 
@@ -652,13 +654,13 @@ def build(uid: int, response: Mapping[str, Any], queried_at: str = "", query: st
     if other := _other(leftovers):
         pages.append(other)
     pages = [p for p in pages if p.count()]
-    head = [x for x in (role_name(u.get("charId")) + (f" · {fmt(u.get('level'))} 级" if num(u.get("level")) else ""),
+    head = [x for x in (role_name(u.get("charId")), f"{fmt(u.get('level'))} 级" if num(u.get("level")) else "",
                         f"战力 {fmt(u.get('fightPower'))}" if num(u.get("fightPower")) else "",
                         f"联盟 {u.get('leagueName')}" if u.get("leagueName") else "") if x]
     when_text = ""
     if queried_at:
         try:
-            when_text = datetime.fromisoformat(queried_at).astimezone(ZONE).strftime("%Y-%m-%d %H:%M:%S")
+            when_text = datetime.fromisoformat(queried_at).astimezone(servertime.CN).strftime("%Y-%m-%d %H:%M:%S")
         except ValueError:
             when_text = queried_at
     q = "　".join(x for x in (f"UID {uid}", query, f"查询时间 {when_text}" if when_text else "") if x)

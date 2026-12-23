@@ -238,7 +238,7 @@ def event_beat(boss: int) -> tuple[tuple[float, float], ...]:
     pools = boss_beat.EVENTS
     parts = pools.get(boss) or [part for values in pools.values() for part in values]
     if not parts:
-        raise RuntimeError("世界Boss节拍库 boss_beat.EVENTS 是空的，请重新运行 tools/boss_beat.py 生成")
+        raise RuntimeError("世界Boss的打法数据是空的，要重新生成（boss_beat.EVENTS，运行 tools/boss_beat.py）")
     return random.choice(parts)[1]
 
 

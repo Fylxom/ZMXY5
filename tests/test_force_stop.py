@@ -149,13 +149,13 @@ class ForceStopTests(unittest.TestCase):
         t = threading.Thread(target=worker, daemon=True)
         t.start()
         started.wait(2)
-        self.assertEqual(core.active_tasks(), {"pvp_match"})
+        self.assertEqual(set(activity._ACTIVE.values()), {"pvp_match"})
         stop = threading.Event()
         self.assertEqual(core.force_stop(stop), 1)
         t.join(2)
         self.assertTrue(got.get("stopped"))
         self.assertTrue(stop.is_set())
-        self.assertEqual(core.active_tasks(), set())
+        self.assertEqual(activity._ACTIVE, {})
 
     def test_threads_without_an_active_task_are_not_targeted(self):
         self.assertEqual(core.force_stop(), 0)

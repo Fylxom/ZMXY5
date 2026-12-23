@@ -13,8 +13,9 @@
 3. 两端各连战斗服务器 ``enter`` → ``loadComplete`` → 等 ``onAllLoadComplete`` → ``keyOperation`` 报 ready（``uid``/``teamPs`` = 座位号）；
 4. 两端都等到第一个 onSendFrame（战斗开了），再落稳一会儿（不 ping：战斗服务器只认客户端的 copy.copyHandler.ping 路由且会拒绝纯 Python 玩家，十绝阵也不用）（不发任何攻击/移动按键，旧版的按键脉冲是测试残留，已去掉）；
 5. 结算：``frameNum`` = 各自收到的 ``onSendFrame`` 数 × ``sendKeyFrameNum``（**收不到帧就不提交**），
-   ``battleResult:5``，``playerInfo`` 里 ``isme`` 相对提交的那条连接；等 0.6 秒，关掉战斗连接；
-6. 领奖励的那一端依次 ``getMasterCopyRewardData`` → ``getMasterCopyReward``（空参数，各发一次、不重发），以 ``give`` 为准。
+   ``battleResult:5``，``playerInfo`` 里 ``isme`` 相对提交的那条连接；关掉战斗连接；
+6. 领奖励的那一端先 ``getMasterCopyRewardData``（只读，马上查；还没有奖励就等 ``REWARD_DELAY`` 秒再查一次）→ ``getMasterCopyReward``
+   （空参数，只发一次、不重发），以 ``give`` 为准。
 
 次数：已用 = 角色信息 / 刷新 / 师徒关系 / ``getMasterCopyRewardData``（只读探测）里的对应周计数；都没有但 ``everyWeekSetting`` 对象存在 = 0（服务器不下发 0 值），连对象都没有才不开房；每次按领奖端的剩余次数封顶。
 断点：已完成的场数记在 ``progress["n"]``，继续时从设置的次数里扣掉。被顶号打断：每场开打前记见证 ``n?left`` = 领奖端本周还剩几次；
@@ -30,10 +31,11 @@ from typing import Any, Callable, Mapping
 
 from .. import data, dungeon, api, online, protocol as p, state
 from . import team_room
-from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, UncertainOutcome, task
+from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, UncertainOutcome, is_kicked, task
+from ..logtext import fold
 from ..online import R_ENTER, R_EXIT_BATTLE, R_EXIT_ROOM, R_JOIN, R_KEYS, R_LOAD_DONE, R_LOADING, R_PREPARE, R_ROOM, R_STATUS
 from ..store import split_login
-from ..taskdef import RECHECK
+from ..taskdef import WITNESS
 
 R_INFO = api.R_APPRENTICESHIP_DATA
 R_REWARD_DATA = "scene.copyHandler.getMasterCopyRewardData"
@@ -44,7 +46,6 @@ START_DELAY, SETTLE_DELAY, REWARD_DELAY = 0.6, 1.4, 1.0
 MAX_TIMES = 18
 MAX_MISSES = 3  # 连续几场没有奖励就停
 MAX_RECONNECTS = 2  # 一次执行里连接断开（不是被踢）最多重新登录几次接着打
-WITNESS = "n" + RECHECK  # 断点里的见证：这一场之前领奖端本周还剩几次奖励
 
 
 class NoReward(p.AllianceError):
@@ -154,11 +155,18 @@ def fight(mt, st, wait_seconds: float, trace: TrialTrace) -> None:
     trace.call("战斗落稳", time.sleep, START_DELAY + SETTLE_DELAY)  # 两条战斗连接开着，不能被“停止”打断
 
 
-def _fill_room(master, student, room_id: str, wait: float, trace: TrialTrace) -> dict[str, Any]:
+def _teacher_of(who, side: str, known: dict[str, int], trace: TrialTrace) -> int:
+    """这一端的师傅 UID：师徒关系打的时候不会变，一次执行只查一次。"""
+    if side not in known:
+        known[side] = master_id(trace.call(f"{dict(SIDES)[side]}关系", api.apprenticeship_data, who.request))
+    return known[side]
+
+
+def _fill_room(master, student, room_id: str, wait: float, trace: TrialTrace, known: dict[str, int]) -> dict[str, Any]:
     """徒弟入房 → 开战 → 上报加载 → 等战斗服务器地址。返回两端的 onCreateOnlineCopy。"""
     call = trace.call
     student_wait = max(student.config.timeout, 15.0)
-    student_teacher = master_id(call("徒弟关系", api.apprenticeship_data, student.request))
+    student_teacher = _teacher_of(student, "student", known, trace)
     call("入房", student.request, R_JOIN, {"roomId": room_id, "dungeonId": DUNGEON, "type": "master", "masterId": student_teacher})
     call("徒弟准备", student.request, R_STATUS, {"roomId": room_id, "status": 1, "masterId": student_teacher})
     call("准备开战", master.request, R_PREPARE, {"roomId": room_id})
@@ -175,21 +183,21 @@ def _seat_both(master, student, created: Mapping[str, Any]) -> tuple[online.Endp
     """核对两端是同一个战斗实例、座位 0/1 互相一致。返回 (战斗服务器地址, 两端座位)。"""
     where = {r: online.endpoint(v) for r, v in created.items()}
     if None in where.values():
-        raise p.AllianceError("onCreateOnlineCopy 没有给出完整的 ip、port、instId")
+        raise p.AllianceError("没拿到战斗服务器的地址（onCreateOnlineCopy：ip、port、instId）")
     key = lambda e: (e.host, e.port, e.inst_id)
     if key(where["master"]) != key(where["student"]):
         raise p.AllianceError("师徒两端收到的战斗服务器实例不一致")
     entry = {"master": online.role_stats(master.info), "student": online.role_stats(student.info)}
     if None in entry.values():
-        raise p.AllianceError("两端的进角响应缺少角色 uid/hpMax")
+        raise p.AllianceError("读不到两个角色的编号或血量（uid、hpMax）")
     seats = {r: online.seat(created[r], entry[r][0], entry[r][1]) for r in created}
     if None in seats.values():
-        raise p.AllianceError("onCreateOnlineCopy 没有给出本角色在 playerInfos 里唯一的位置")
+        raise p.AllianceError("认不出自己在房间里的位置（onCreateOnlineCopy.playerInfos）")
     other = {"master": online.seat(created["student"], entry["master"][0], entry["master"][1]),
              "student": online.seat(created["master"], entry["student"][0], entry["student"][1])}
     if (None in other.values() or other["master"].slot != seats["master"].slot or other["student"].slot != seats["student"].slot
             or {seats["master"].slot, seats["student"].slot} != {0, 1}):
-        raise p.AllianceError("两端 playerInfos 的座位顺序不一致")
+        raise p.AllianceError("师徒两边的座位顺序对不上（playerInfos）")
     return where["master"], seats
 
 
@@ -210,22 +218,22 @@ def _start_battle(master, student, teams: Mapping[str, Any], where: online.Endpo
     return per
 
 
-def one_battle(ctx: TaskContext, student, role: str, trace: TrialTrace) -> None:
-    """建房 → 开战 → 提交 battleExit（成功返回即已提交，战斗连接已关闭）。"""
+def one_battle(ctx: TaskContext, student, role: str, trace: TrialTrace, known: dict[str, int]) -> None:
+    """建房 → 开战 → 提交 battleExit（成功返回即已提交，战斗连接已关闭）。known：两端的师傅 UID，见 _teacher_of。"""
     master = ctx.session
     call = trace.call
     wait = max(master.config.timeout, 15.0)
     # 客户端无条件发自己的 CurrCg（两端是同一个版本）；回放要求录像 cg 与之一致。
     # 开房前就读好：第一次要联网，可能要好几秒，不能等战斗服务器地址下来了才去读
     cg = call("客户端版本", online.client_cg, master.now)
-    teacher_uid = master_id(call("师傅关系", api.apprenticeship_data, master.request))
+    teacher_uid = _teacher_of(master, "master", known, trace)
     room = call("建房", master.request, R_ROOM, {"dungeonId": DUNGEON, "type": "master", "masterId": teacher_uid})
     room_id = team_room.created_room_id(room)
     if not room_id:
-        raise p.AllianceError("创建师徒房间的响应没有 roomId")
+        raise p.AllianceError("开房后没拿到房间号（roomId）")
     submitted = False
     try:
-        created = _fill_room(master, student, room_id, wait, trace)
+        created = _fill_room(master, student, room_id, wait, trace, known)
         where, seats = _seat_both(master, student, created)
         order = ("master", "student") if seats["master"].slot == 0 else ("student", "master")
         with ExitStack() as stack:
@@ -237,16 +245,30 @@ def one_battle(ctx: TaskContext, student, role: str, trace: TrialTrace) -> None:
             for side, label in SIDES if role == "student" else SIDES[:1]:
                 call(f"{label}结算", teams[side].request, R_EXIT_BATTLE, exit_body(counts[side], seats, order, side))
                 submitted = True
-        # 战斗连接已关，只剩主连接：用 ctx.sleep 等（照常应答心跳）；不让竞技场/斗宠的手打插进来，也不因“停止”跳过——这一场已经提交了，奖励照查
-        call("领奖前等待", ctx.sleep, REWARD_DELAY, background=False)
     finally:
         if not submitted:
             team_room.leave_room(master, room_id)
 
 
-def claim(owner, role: str, trace: TrialTrace) -> tuple[dungeon.Gains, int | None]:
-    """在领奖励的那一端领。两个请求都是空参数、各发一次。"""
-    first = trace.call("奖励查询", owner.request, R_REWARD_DATA, {})
+def _reward_data(ctx: TaskContext, owner, trace: TrialTrace) -> Mapping[str, Any]:
+    """查这一场的奖励（只读）：结算完马上查；服务器还没算好（被拒、没有奖励）就等 REWARD_DELAY 秒再查一次，以第二次为准。
+    连接断了、被顶号的照常抛出（断了的重新登录后补查，见 _rounds）。"""
+    try:
+        first = trace.call("奖励查询", owner.request, R_REWARD_DATA, {})
+        if first.get("give"):
+            return first
+    except p.AllianceError as exc:
+        if getattr(owner, "dropped", False) is True or is_kicked(exc):
+            raise
+        trace.failed = ""
+    # 战斗连接已关，只剩主连接：用 ctx.sleep 等（照常应答心跳）；不让竞技场/斗宠的手打插进来，也不因“停止”跳过——这一场已经提交了，奖励照查
+    trace.call("等奖励", ctx.sleep, REWARD_DELAY, background=False)
+    return trace.call("奖励查询", owner.request, R_REWARD_DATA, {})
+
+
+def claim(ctx: TaskContext, owner, role: str, trace: TrialTrace) -> tuple[dungeon.Gains, int | None]:
+    """在领奖励的那一端领。领取是空参数、只发一次。"""
+    first = _reward_data(ctx, owner, trace)
     if not isinstance(first.get("give"), list):
         # 把服务器的完整响应带出去：“未击败boss或奖励次数已达上限”分不清是哪一种，要靠周计数等字段判断
         raise NoReward(f"{first.get('error') or '师徒试炼奖励查询没有返回可领取的奖励'}（服务器响应：{str(first)[:300]}）")
@@ -275,6 +297,7 @@ def _rounds(ctx: TaskContext, student, owner, role: str, goal: int, used: int, l
     """一场接一场打到 goal 次。返回 (奖励, 完成次数, 最新已用次数, 停止原因)。
     prior：断点前已完成的次数，每完成一场把累计数记进 ctx.progress["n"]；每场开打前记见证 WITNESS（见 run_role）。"""
     gains, done, misses, reconnects = dungeon.Gains(), 0, 0, 0
+    known: dict[str, int] = {}
     recheck = False  # 上一场已经结算、查奖励时断线：重登后先补查这一场的奖励（只读），不另开一场
     while done < goal:
         if ctx.stopped:
@@ -283,9 +306,9 @@ def _rounds(ctx: TaskContext, student, owner, role: str, goal: int, used: int, l
         ctx.progress[WITNESS] = limit - used  # 见证：这一场之前领奖端本周还剩几次（used < limit，> 0）；被顶号时留在断点里
         try:
             if not recheck:
-                one_battle(ctx, student, role, trace)
+                one_battle(ctx, student, role, trace, known)
             recheck = False
-            got, seen = claim(owner, role, trace)
+            got, seen = claim(ctx, owner, role, trace)
         except NoReward as exc:
             # 真机 2026-10-04：连打 5 次后第 6 次被判“未击败boss”，同一版本马上再跑又成功、周计数没动 → 偶发。
             # 这是一场新的战斗（不是重发同一个请求）；连续 MAX_MISSES 场没有奖励就停
@@ -304,7 +327,7 @@ def _rounds(ctx: TaskContext, student, owner, role: str, goal: int, used: int, l
                 continue
             return gains, done, used, f"第 {done + 1} 次失败：{exc}；{trace.note()}"
         except UncertainOutcome as exc:
-            raise UncertainOutcome(f"已完成 {done} 次；第 {done + 1} 次；{trace.note()}；{exc}") from exc
+            raise UncertainOutcome(f"打了 {done} 次，第 {done + 1} 次没打完；{fold(trace.note())}；{exc}") from exc
         misses = 0
         gains.items.update(got.items)
         done += 1
@@ -325,7 +348,7 @@ def run_role(ctx: TaskContext, tid: str, role: str) -> TaskResult:
     if ref is None:
         return TaskResult(tid, SKIPPED, "没有选择徒弟")
     if times == 0:
-        return TaskResult(tid, SKIPPED, "次数留空，不执行")
+        return TaskResult(tid, SKIPPED, "次数是 0，不执行")
     owner_name = "徒弟" if role == "student" else "师傅"
     limit = week_limit(role)
     try:
@@ -352,7 +375,7 @@ def run_role(ctx: TaskContext, tid: str, role: str) -> TaskResult:
             ctx.progress.pop(WITNESS, None)  # 正常结束（含受阻）：这一场的结果已经确定
     except p.AllianceError as exc:
         return TaskResult(tid, BLOCKED, str(exc))
-    note = f"师徒试炼（{owner_name}奖励）完成 {done} 次，本周剩余 {max(0, limit - used)}/{limit}" + dungeon.gain_note(gains)
+    note = f"打了 {done} 次，{owner_name}奖励本周还剩 {max(0, limit - used)}/{limit} 次" + dungeon.gain_note(gains)
     if why:
         return TaskResult(tid, BLOCKED, f"{note}；{why}" if done else why)
     return TaskResult(tid, SUBMITTED, note)

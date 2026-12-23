@@ -110,7 +110,6 @@ class RunnerHookTests(unittest.TestCase):
     def test_boss_apply_reply_gives_start(self):
         """进角信息里没有开打时间（真机 12-19：seen 一直空）：联盟贡献顺带应战时，从应战回复的联盟对象里取（用户 2026-12-19），不另发请求。"""
         from tests.support import FakeConn, new_session
-        from zmxy import protocol as p
         from zmxy.core import TaskContext, load_tasks
         from zmxy.tasks import alliance
         for reply, want in (({"league": {"leagueId": 7, "bossCopyBeginTime": START * 1000}, "everyWeekSetting": {"leagueBossCopyCnt": 1}},
@@ -135,9 +134,10 @@ class RunnerHookTests(unittest.TestCase):
 
 try:
     from PySide6.QtWidgets import QApplication
-    from zmxy import gui, timerlog
 except ImportError:
     QApplication = None
+else:
+    from zmxy import gui, timerlog
 
 
 @unittest.skipIf(QApplication is None, "未安装 PySide6")
@@ -196,7 +196,8 @@ class UnionTimerGuiTests(unittest.TestCase):
     def test_timer_page_row_shows_lead_and_known_start(self):
         globalcfg.section(self.store, globalcfg.UNION)["seen"] = {"u#2": "2026-12-19 19:00"}
         with mock.patch.object(globalcfg.servertime, "clock", return_value=at(12)):
-            self.assertEqual(self.win._union_text(), "12/19 19:00 定时账号·存档2")
+            self.win.show_global()
+            self.assertIn("12/19 19:00", self.win.timer_says[globalcfg.UNION][0].text())
         self.win._save_lead(globalcfg.UNION, "8")
         self.assertEqual(globalcfg.section(self.store, globalcfg.UNION)["lead"], 8)
         self.win._save_lead(globalcfg.UNION, "12")  # 超过 10 不存

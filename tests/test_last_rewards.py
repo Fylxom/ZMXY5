@@ -1,3 +1,5 @@
+"""上届奖励：领没领过的判断、周序号。全部离线。"""
+
 import unittest
 
 from zmxy import protocol as p
@@ -68,8 +70,8 @@ class LastRewardTests(unittest.TestCase):
         self.assertEqual([x[0] for x in ctx.sent], [lr.R_ARENA, lr.R_PET])
         self.assertEqual(r.status, "submitted")
         self.assertIn("竞技场", r.detail)
-        self.assertIn("上周排名第 3 名", r.detail)
-        self.assertIn("上周排名第 8 名", r.detail)
+        self.assertIn("上周第 3 名", r.detail)
+        self.assertIn("上周第 8 名", r.detail)
         out = r.profile[lr.OUT_KEY]
         self.assertEqual((out["竞技场"], out["斗宠"]), (lr.GOT, lr.GOT))
         self.assertEqual((out["竞技场_rank"], out["斗宠_rank"]), (3, 8))

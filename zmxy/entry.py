@@ -6,7 +6,7 @@ import sys
 
 from .scheduling import FLAG
 
-CONTROL = "--control-run"  # python -m zmxy.cli 打开的：后台不弹窗口，接口闲下来就退出（mainwin/control.py）
+CONTROL = "--control-run"  # python -m zmxy.cli 打开的：后台不弹窗口，接口闲下来就退出（mainwin/control/）
 
 
 _crash_file = None  # faulthandler 要一直拿着这个文件，不能被回收

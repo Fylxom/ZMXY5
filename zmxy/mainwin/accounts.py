@@ -4,25 +4,28 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QScrollArea, QWidget
 
+from ..checks import SLOTS, is_slot
 from ..dialogs import AccountDialog
 from ..store import login_key
-from ..widgets import (SIDEBAR, SUB, AccountRow, RButton, Segmented,
+from ..widgets import (SIDEBAR, SUB, AccountRow, Fill, PopupMenu, RButton, Segmented,
                        StatusPill, ask_confirm, clear_layout, hbox, label, notice, vbox)
-from .parts import Fill
 
 
 class AccountsMixin:
     def _build_sidebar(self) -> QWidget:
+        """从上到下：定时；账号列表（编辑、删除、重置在选中那一行的“⋯”里）；当前账号的存档；状态和设置。"""
         side = Fill(SIDEBAR)
-        side.setFixedWidth(210)
-        col = vbox(side, margins=(0, 18, 0, 12))
-        head = hbox(margins=(20, 0, 12, 6))
+        side.setFixedWidth(200)
+        col = vbox(side, margins=(0, 16, 0, 12))
+        self.nav = vbox(margins=(10, 0, 10, 0))  # “定时”那一行：选中的样子跟着 _render_accounts 变
+        col.addLayout(self.nav)
+        head = hbox(margins=(22, 16, 14, 4))
         head.addWidget(label("账号", 9, SUB))
         head.addStretch(1)
-        head.addWidget(RButton("设置", self.open_settings, "ghost", height=22, size=9))  # 程序更新、数据文件夹（mainwin/settings.py）
+        head.addWidget(RButton("添加", self.add, "ghost", height=22, size=9, width=42))
         col.addLayout(head)
         area = QScrollArea()  # 账号多了可以滚
         area.setWidgetResizable(True)
@@ -33,35 +36,42 @@ class AccountsMixin:
         self.acc_list = vbox(inner, spacing=2, margins=(10, 0, 10, 0))
         col.addWidget(area, 1)
 
-        foot = vbox(margins=(12, 6, 12, 0))
-        tag = self.slot_tag = label("存档选择", 9, SUB)
-        tag.setContentsMargins(14, 0, 0, 5)
+        self.slot_box = QWidget()  # 定时页不属于哪个存档，整块收起
+        foot = vbox(self.slot_box, spacing=5, margins=(12, 8, 12, 10))
+        tag = label("存档", 9, SUB)
+        tag.setContentsMargins(10, 0, 0, 0)
         foot.addWidget(tag)
         self.slot_segs = []
         for lo in (1, 5):  # 一行放不下，分两行：1-4 / 5-8；两条合起来是一个选择
-            seg = Segmented([(str(i), str(i)) for i in range(lo, lo + 4)], "1", seg_width=40, size=10)
+            seg = Segmented([(str(i), str(i)) for i in range(lo, lo + 4)], "1", seg_width=43, height=28, size=10)
             seg.command = lambda s=seg: self._slot_clicked(s)
             self.slot_segs.append(seg)
-            foot.addWidget(seg, 0, Qt.AlignHCenter)
-            foot.addSpacing(4)
-        foot.addSpacing(6)
-        for texts, width in (((("添加", self.add), ("编辑", self.edit), ("删除", self.delete)), 58),
-                             ((("重置存档配置", self.reset_save), ("重置账号配置", self.reset_account)), 88)):  # 重置：左边只重置当前存档，右边重置整个账号
-            bar = hbox()
-            for i, (text, cmd) in enumerate(texts):
-                if i:
-                    bar.addStretch(1)
-                bar.addWidget(RButton(text, cmd, "side", width=width, height=28, size=9))
-            foot.addLayout(bar)
-            foot.addSpacing(10)
+            foot.addWidget(seg)
+        col.addWidget(self.slot_box)
+        foot = hbox(margins=(22, 0, 14, 0))
         self.pill = StatusPill()
-        foot.addWidget(self.pill)
-        self.update_note = label("", 8, SUB)  # 正在下载新版本时的进度（settings.pill_note）
-        self.update_note.setContentsMargins(14, 4, 0, 0)
-        self.update_note.hide()
-        foot.addWidget(self.update_note)
+        foot.addWidget(self.pill, 1)
+        foot.addWidget(RButton("设置", self.open_settings, "ghost", height=24, size=9, width=42))  # 程序更新、数据文件夹（mainwin/settings.py）
         col.addLayout(foot)
+        self.update_note = label("", 8, SUB)  # 正在下载新版本时的进度（settings.pill_note）
+        self.update_note.setContentsMargins(22, 2, 0, 0)
+        self.update_note.hide()
+        col.addWidget(self.update_note)
         return side
+
+    def _account_menu(self, i: int, at: QPoint) -> None:
+        """账号行的“⋯”和右键：编辑、重置、删除。正在执行时重置、删除点不了。"""
+        self.select(i)
+        menu = PopupMenu(self)
+        menu.add_command("编辑账号", self.edit)
+        menu.add_command(f"重置存档 {self.slot} 的设置", self.reset_save)
+        menu.add_command("重置全部存档的设置", self.reset_account)
+        menu.add_separator()
+        menu.add_command("删除账号", self.delete)
+        if self._running():
+            for row in (0, 1, 2, 4):
+                menu.entryconfigure(row, "disabled")
+        menu.popup(at)
 
     def _ui(self) -> dict[str, Any]:
         ui = self.store.data.get("ui")
@@ -75,7 +85,7 @@ class AccountsMixin:
         if not isinstance(ui.get("slots"), dict):
             ui["slots"] = {}
         slots = ui["slots"]
-        for key in [k for k, v in slots.items() if not (isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 8)]:
+        for key in [k for k, v in slots.items() if not is_slot(v)]:
             del slots[key]
         self.acc_slots = slots
         if ui.get("scope") in ("slot", "current", "all"):
@@ -89,7 +99,7 @@ class AccountsMixin:
         acc = self._acc()
         ui = self._ui()
         ui.update(account=self._acc_key(acc) if acc else "", scope=self.scope.get(), reserve=self.reserve_var.get(),
-                  remind=self.remind_var.get(), jump=self.jump_var.get())
+                  remind=self.remind_var.get())
         ui["slots"] = self.acc_slots
         self.store.save()
 
@@ -101,15 +111,12 @@ class AccountsMixin:
         self.on_select()
 
     def _render_accounts(self) -> None:
+        clear_layout(self.nav)
+        self.nav.addWidget(AccountRow("定时", "", self.global_view, self.show_global, self.show_global))
         clear_layout(self.acc_list)
-        self.acc_list.addWidget(AccountRow("定时", "", self.global_view, self.show_global, self.show_global))
-        self.acc_list.addSpacing(6)
-        if not self.store.accounts:
-            self.acc_list.addSpacing(30)
-            self.acc_list.addWidget(label("还没有账号", 9, "#B0B0B5"), 0, Qt.AlignHCenter)
         for i, a in enumerate(self.store.accounts):
             self.acc_list.addWidget(AccountRow(self.store.label(a), f"存档 {self.acc_slots.get(self._acc_key(a), 1)}", i == self.current and not self.global_view,
-                                               lambda i=i: self.select(i), self.edit))
+                                               lambda i=i: self.select(i), self.edit, menu=lambda at, i=i: self._account_menu(i, at)))
         self.acc_list.addStretch(1)
 
     def _acc(self) -> dict[str, Any] | None:
@@ -127,7 +134,7 @@ class AccountsMixin:
         mine = self._acc()
         return [(login_key(a.get("username", ""), n, "|"), f"{a.get('name') or a.get('username', '?')} · 存档 {n}")
                 for a in self.store.accounts if mine is None or a.get("username") != mine.get("username")
-                for n in range(1, 9)]
+                for n in SLOTS]
 
     def select(self, idx: int) -> None:
         if idx != self.current or self.global_view:
@@ -143,31 +150,29 @@ class AccountsMixin:
         return self.store.new_account(s.id for s in self.specs.values() if s.default and not s.account_wide)
 
     def _peers_ready(self) -> Callable[[str, int], Any]:
-        """按（登录名, 存档）找别的账号（师徒试炼读徒弟次数）：在主线程里先把每个账号 1-8 号存档的执行项都生成好，
-        工作线程只查这张表。生成时会在设置里建账号级记录、复制存档选项，放到线程里做会和主线程存盘撞上。"""
-        ready: dict[tuple[str, int], Any] = {}
+        """按（登录名, 存档）找别的账号，给要同时登录别的号的任务用（Session.open_peer：师徒试炼的徒弟、狗卡轮转的各个号）。
+        在主线程里只把各账号条目抄一份（执行途中改账号、删账号不影响这次）；工作线程真要登录哪个存档才解密哪个
+        （要解密 3 次，全部账号的 1-8 号存档都先做好，12 个账号要 0.1 秒），账号配置坏了也到那时才报。
+        只给登录信息：存档选项、账号级记录要读写设置，放到线程里做会和主线程存盘撞上。"""
+        known: dict[str, tuple[dict[str, Any], Callable[[str], None]]] = {}
         for a in self.store.accounts:
-            user = a.get("username")
-            for n in range(1, 9) if user and (user, 1) not in ready else ():  # 同一登录名只认第一个条目（同 Store.peer_resolver）
-                try:
-                    ready[(user, n)] = self.store.to_account(a, self._cookie_saver(a), n)
-                except Exception as exc:  # 账号配置坏了：真要登录它时再报
-                    ready[(user, n)] = exc
+            if user := a.get("username"):
+                known.setdefault(user, (dict(a), self._cookie_saver(a)))  # 同一登录名只认第一个条目（同 Store.peer_resolver）
 
         def find(username: str, slot: int) -> Any:
-            got = ready.get((username, int(slot)))
-            if isinstance(got, Exception):
-                raise got
-            return got
+            if username not in known or not 1 <= int(slot) <= 8:
+                return None
+            acc, on_cookie = known[username]
+            return self.store.login_account(acc, on_cookie, int(slot))
         return find
 
     def reset_save(self) -> None:
         """把当前查看的存档的任务勾选、选项、不拾取恢复默认，读取到的角色信息也清掉（不影响账号级任务和其他存档）。"""
-        if self.current is None or self.global_view or self._busy():
+        if self.current is None or self.global_view or self._running():
             return
         acc = self._acc()
-        if not ask_confirm(self, "重置存档配置", f"将「{self.store.label(acc)}」存档 {self.slot} 的任务勾选、选项、不拾取设置和断点重置为默认，\n读取到的信息（羽毛、时光之舟、幻兽等）也一起清掉，要用时重新读取。\n\n"
-                                           "其他存档和账号级任务的设置不受影响。继续？", "重置", "取消"):
+        if not ask_confirm(self, f"重置存档 {self.slot}", f"「{self.store.label(acc)}」存档 {self.slot} 的勾选和选项都恢复成默认，不能撤销。\n\n"
+                                                 "只动这个程序里的设置，游戏里的存档不会动；别的存档也不受影响。", "重置", "取消", danger=True):
             return
         self.store.reset_save(acc, self.slot)
         self.store.save()
@@ -175,11 +180,11 @@ class AccountsMixin:
 
     def reset_account(self) -> None:
         """把当前账号的全部存档和账号级任务的设置恢复默认（登录信息、备注名不动）。"""
-        if self.current is None or self.global_view or self._busy():
+        if self.current is None or self.global_view or self._running():
             return
         acc = self._acc()
-        if not ask_confirm(self, "重置账号配置", f"将「{self.store.label(acc)}」的全部存档（1–8）和账号级任务的设置都重置为默认，\n各存档读取到的信息（羽毛、时光之舟、幻兽等）也一起清掉。\n\n"
-                                           "登录信息和备注名不受影响。此操作不能撤销，继续？", "重置", "取消"):
+        if not ask_confirm(self, "重置全部存档", f"「{self.store.label(acc)}」1–8 号存档的设置全部恢复成默认，不能撤销。\n\n"
+                                           "只动这个程序里的设置，游戏里的存档不会动；登录名、密码和备注名都留着。", "重置", "取消", danger=True):
             return
         self.store.reset_account(acc)
         self.store.save()
@@ -216,16 +221,15 @@ class AccountsMixin:
         for key, chip in self.pickup_chips.items():
             chip.set(key in sv.get("no_pickup", ()))
         self._load_tidy(sv)
-        if getattr(self, "reopen_var", None) is not None:  # 活动页“重新开放自动打开”按存档
+        if getattr(self, "reopen_var", None) is not None:  # 活动页“自动打开活动”按存档
             self.reopen_var.set(sv.get(self.store.REOPEN_ON) is True)
         self._load_pet_filter(sv)
-        self._load_pet_harvest(sv)
         self._load_uid(sv)
         self._load_counts(acc, sv)
         self._load_modes(acc, sv)
         self.refresh_summaries()
-        self.title_lbl.setText(acc.get("name", "?") if acc else "未选择账号")
-        self.subtitle.setText("任务勾选后自动保存" if acc else "请先在左侧添加账号")
+        self.title_lbl.setText(acc.get("name", "?") if acc else "")
+        self.subtitle.setText(f"存档 {self.slot}" if acc else "")
         self._apply_global_view()
 
     def _task_opts(self, acc: dict[str, Any] | None, sv: dict, tid: str) -> dict[str, Any]:
@@ -237,7 +241,7 @@ class AccountsMixin:
         self._loading_counts = True
         for tid, cvar in self.count_vars.items():
             saved = self._task_opts(acc, sv, tid).get("times", self.specs[tid].times_default)
-            cvar.set("" if saved in (None, "") else str(saved))  # 0 也显示 0（自动配置得 0、师徒试炼没存过），不留空
+            cvar.set(str(saved or 0))  # 不执行就显示 0，不留空
         self._loading_counts = False
 
     def _load_modes(self, acc: dict[str, Any] | None, sv: dict) -> None:
@@ -260,7 +264,7 @@ class AccountsMixin:
     def edit(self) -> None:
         if self.current is None or self.global_view:
             return
-        if self._busy():
+        if self._running():
             notice(self, "提示", "该账号正在执行任务，请等任务结束后再编辑账号资料")
             return
         dlg = AccountDialog(self, self.store, self.store.accounts[self.current])
@@ -272,11 +276,11 @@ class AccountsMixin:
     def delete(self) -> None:
         if self.current is None or self.global_view:
             return
-        if self._busy():
+        if self._running():
             notice(self, "提示", "该账号正在执行任务，请等任务结束后再删除")
             return
-        if ask_confirm(self, "删除账号", "确定删除该账号？\n它的定时、账号级任务、狗卡轮转等按这个 4399 账号记的设置也一起删掉，以后再添加回来是新的。",
-                       "删除", "取消"):
+        if ask_confirm(self, "删除账号", f"从程序里删掉「{self.store.label(self._acc())}」？不能撤销。\n它的全部设置也一起删掉，以后再加回来要重新设置。游戏里的号不受影响。",
+                       "删除", "取消", danger=True):
             self.store.delete_account(self.store.accounts[self.current])  # 这个登录名的设置一起清掉，再加回来是新的
             self.store.save()
             self.refresh_accounts()

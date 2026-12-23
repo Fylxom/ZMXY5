@@ -12,7 +12,7 @@ from ..dialogs import ChoiceDialog, FestivalDialog, RefineDialog, SaveDialog, Ta
 from ..store import WEEKLY_WIDE
 from ..tasks import arena, boss_raid, pet_catch, refine, special, target_preview, treasure_cave, union_boss
 from ..tasks.events import dog_pool
-from ..widgets import ACCENT, TEXT, WARN, notice, set_fg
+from ..widgets import ACCENT, TEXT, WARN, notice, set_fg, set_tip
 from .running import read_error
 
 
@@ -71,6 +71,8 @@ class ChoicesMixin:
         return {"options": wcfg.setdefault("options", {}), "profile": self.store.save_cfg(acc, self.store.wide_record(wcfg)).setdefault("profile", {})}  # 开着“多存档”：今天执行的那个
 
     def refresh_summaries(self) -> None:
+        if self._hold_texts:
+            return
         acc = self._acc() or {}
         sv = self.store.save_view(acc, self.slot) if acc else {}
         for tid, lbl in self.wide_labels.items():
@@ -89,7 +91,8 @@ class ChoicesMixin:
             return ""
         wc = self._wide_cfg(acc, tid)
         if tid == "tongtian_escort":
-            return f"发{wc['record']}·领{wc.get('claim_record') or wc['record']}"
+            send, claim = wc["record"], wc.get("claim_record") or wc["record"]
+            return f"存档 {send}" if send == claim else f"存档 {send} 发，{claim} 领"
         return f"多存档 · 今天 {self.store.wide_record(wc)}" if wc.get("multi") else f"存档 {wc['record']}"
 
     def _refresh_refine(self, acc: dict[str, Any], sv: dict) -> None:
@@ -107,14 +110,15 @@ class ChoicesMixin:
             return union_boss.summary(opt)
         if ch.items is None:
             return picks_summary(ch, opt, sv)
-        names = self._names.get(tid)
-        if names is None:
+        picked = bool(opt.get(ch.option))  # 什么都没选就用不着名字，不读表：各任务的表都读一遍要一百多毫秒，刚打开的窗口会卡住
+        names = self._names.get(tid, {})
+        if picked and not names:
             try:
                 names = self._names[tid] = dict(ch.items())
             except Exception as exc:  # 选项来自数据表（会自动更新）：一张表对不上只影响这一行，别让整个界面起不来
                 return f"选项读取失败：{type(exc).__name__}"
         if tid == "nine_tower" and opt.get(special.MERGE) is True:  # 合并精英和普通：格子是“1层”，解锁了精英就打精英
-            text = items_summary(ch, opt, dict(special.merged_catalog())) + " · 合并精英"
+            text = items_summary(ch, opt, dict(special.merged_catalog()) if picked else {}) + " · 合并精英"
         else:
             text = items_summary(ch, opt, names)
         if ch.mode_inside:  # 档位在选择框里选：行上只显示
@@ -164,7 +168,7 @@ class ChoicesMixin:
             notice(parent, "提示", "账号列表里没有这个集卡号")
             return
         if self._busy(user):
-            notice(parent, "提示", "集卡号正在执行，等它结束再导出")
+            notice(parent, "提示", self._busy_why("集卡号正在执行，等它结束再导出"))
             return
         try:
             account = self.store.to_account(acc, self._cookie_saver(acc), slot)
@@ -218,15 +222,11 @@ class ChoicesMixin:
                 dlg.show_rows(None, value)
 
     def save_count(self, spec: core.TaskSpec) -> None:
-        """行上次数输入框：0–上限的整数存下来（0 和留空都是不执行），其他输入先不动。"""
+        """行上次数输入框里的数存下来（框里只填得进 0–上限的整数；0 和暂时空着都是不执行）。"""
         if self.current is None or self._loading_counts:
             return
-        text = self.count_vars[spec.id].get().strip()
-        times = (int(text) if text.isascii() and text.isdigit() else text) if text else 0
-        if spec.validate({"times": times}, only={"times"}):  # 和命令行 set times=… 同一条规则（TaskSpec.validate）
-            return
         cfg = self._opts_cfg(spec.id)
-        cfg.setdefault("options", {}).setdefault(spec.id, {})["times"] = times
+        cfg.setdefault("options", {}).setdefault(spec.id, {})["times"] = int(self.count_vars[spec.id].get() or 0)
         self.store.save()
 
     def save_weekly(self) -> None:
@@ -250,7 +250,9 @@ class ChoicesMixin:
         sv = self.store.save_view(acc, self.slot) if acc else {}
         for tid, (box, lbl) in self.foe_rows.items():
             box.setVisible(tid in self.mode_vars and self.mode_vars[tid].get() == arena.TARGET)
-            lbl.setText(arena.target_summary(self._task_opts(acc or None, sv, tid)))
+            opts = self._task_opts(acc or None, sv, tid)
+            lbl.setText(arena.target_summary(opts))
+            set_tip(box, f"对手：UID {opts['target_uid']}，角色编号 {opts['target_role']}" if arena.target_rid(opts) else "")
 
     def choose_target(self, spec: core.TaskSpec) -> None:
         if not self._require_account():
@@ -272,10 +274,6 @@ class ChoicesMixin:
         acc = self._acc()
         sv = self.store.save_cfg(acc, self.slot)
         sv["tasks"] = [t for t, v in self.task_vars.items() if v.get() and t not in self.wide]
-        if left := [t for t in self.store._ended_off(sv) if t not in sv["tasks"]]:  # 手动打开过的就归用户管：之后再关也不自动打开
-            sv[self.store.ENDED_OFF] = left
-        else:
-            sv.pop(self.store.ENDED_OFF, None)
         for tid in self.wide:  # 账号级任务按登录账号保存，同账号的各存档共用（用户明确要求）
             if tid in self.task_vars:  # 通天河三项没有开关，只能单独点执行
                 self._wide_cfg(acc, tid)["on"] = self.task_vars[tid].get()
@@ -306,7 +304,7 @@ class ChoicesMixin:
             dlg.show_preview("请先选择账号", done=True)
             return
         if self._busy():
-            dlg.show_preview("这个账号正在执行，等它结束再预览", done=True)
+            dlg.show_preview(self._busy_why("这个账号正在执行，等它结束再预览"), done=True)
             return
         try:
             account = self.store.to_account(acc, self._cookie_saver(acc), self.slot)
@@ -337,7 +335,7 @@ class ChoicesMixin:
         acc, tid = self._acc(), boss_raid.WORLD_ID
         wcfg = self._wide_cfg(acc, tid)
         if self._busy():
-            dlg._status("这个账号正在执行，等它结束再估")
+            dlg._status(self._busy_why("这个账号正在执行，等它结束再估"))
             return
         slot = self.store.wide_record(wcfg)  # 发起估伤时选的存档：结果只写回它（估的时候“选存档”换了也不记错）
         try:

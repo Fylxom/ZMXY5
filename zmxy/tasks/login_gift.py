@@ -146,21 +146,21 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, SKIPPED, "已停止，未领取登录有礼")
     aid = activity_id()
     if aid is None or ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少活动配置或服务器时间，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少活动配置或服务器时间，没有执行")
     summer = ctx.info.get("summerLogin")
     record = summer.get(str(aid)) if isinstance(summer, Mapping) else None
     if not isinstance(record, Mapping):
         return _closed(aid, ctx.now) or TaskResult(
-            ID, BLOCKED, "服务器未返回登录有礼进度（summerLogin），无法确认可领奖励，未发送请求")
+            ID, BLOCKED, "服务器未返回登录有礼进度（summerLogin），无法确认可领奖励，没有执行")
     end_time = record.get("endTime")
     if closed := _closed(aid, ctx.now, None if end_time == "" else end_time):
         return closed
     premium = _premium(record)
     if premium is None:
-        return TaskResult(ID, BLOCKED, "登录有礼高级档位状态格式异常，未发送请求")
+        return TaskResult(ID, BLOCKED, "登录有礼高级档位状态格式异常，没有执行")
     ids = claimable(record, premium)
     if ids is None:
-        return TaskResult(ID, BLOCKED, "登录有礼的进度或奖励配置读取不全，未发送请求")
+        return TaskResult(ID, BLOCKED, "登录有礼的进度或奖励配置读取不全，没有执行")
     end = login_gift_end(ctx.info, ctx.now)
     if end:
         return TaskResult(ID, SKIPPED, "这个存档的登录有礼奖励已领完", profile=_mark(end))
@@ -176,5 +176,5 @@ def run(ctx: TaskContext) -> TaskResult:
     if end is False and state.num(record.get("days")) >= max(day for _, day, _ in _reward_rows()):
         updated, refresh_note = _end_after_claim(ctx, response, aid)
         end = end if updated is None else updated
-    detail = f"已登录 {record.get('days')} 天，领取{kind}奖励 ×{len(ids)}" + dungeon.gain_note(gains) + refresh_note
+    detail = f"登录第 {record.get('days')} 天，领了 {len(ids)} 个{kind}奖励" + dungeon.gain_note(gains) + refresh_note
     return TaskResult(ID, SUBMITTED, detail, profile=_mark(end))

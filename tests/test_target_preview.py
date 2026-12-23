@@ -68,7 +68,7 @@ class TargetPreviewTests(unittest.TestCase):
         req = fake({tp.api.R_OFFLINE_USER_INFO: USER, treasure_cave.R_PUBLISHED: {"data": [
             {"entityId": "x_r3_1", "userdata": {"defensiveLevel": 6}}, {"entityId": "x_r3_2", "userdata": {"defensiveLevel": 8}}]}})
         text = tp.preview(req, "treasure_cave", 1000000001, 3)[0]
-        self.assertIn("发布了 2 个洞府：6 星（挑战码 x_r3_1），8 星（挑战码 x_r3_2）← 会打这个", text)
+        self.assertEqual(text.splitlines()[1:], ["藏宝洞：发布了 2 个洞府", "6 星，挑战码 x_r3_1", "8 星，挑战码 x_r3_2 ← 会打这个"])
         self.assertIn("没有发布洞府", tp.preview(fake({tp.api.R_OFFLINE_USER_INFO: USER, treasure_cave.R_PUBLISHED: {"data": []}}),
                                                   "treasure_cave", 1000000001, 3)[0])
 

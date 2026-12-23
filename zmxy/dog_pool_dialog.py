@@ -9,15 +9,14 @@ from PySide6.QtWidgets import QGridLayout, QPlainTextEdit, QWidget
 
 from .store import Store
 from .tasks.events import dog_pool
-from .widgets import CARD, SUB, WARN, Check, Dialog, Field, RButton, Select, ask_confirm, clear_layout, elide_label, font, hbox, hint, label, notice
+from .widgets import (SUB, WARN, Card, Check, Dialog, Field, NoteLabel, SlotRow, TextButton, ask_confirm, clear_layout, elide_label, font, hbox,
+                      hint, label, measure, notice)
 
-SLOTS = [str(i) for i in range(1, 9)]
-NOTE = ("参加的号一起登录：各自抽完、新种类自己激活，再互相送卡，每个号都拿到“当天首次赠送”多给的那次抽卡。\n"
-        "集卡号：别的号有它没激活的种类的多余卡，先送给它激活；每天送完以后，各号剩下的多余卡都汇总给它\n"
-        "（它没激活过的种类留在原号）。\n"
-        "同一个 4399 账号的存档不能互送，所以每个账号只选一个存档。\n"
-        "参加的存档里有一个开着这一行的开关、执行到它（包括定时），就把全部参加的号一起做一轮，别的号开不开都行；\n"
-        "一天只做一轮，单独点这一行的“执行”会再做一轮。没参加的存档开着开关，照旧只抽自己。")
+NOTE = ("参加的号一起登录，各自抽完再互相送卡，每个号都能拿到“当天首次赠送”多给的那次抽卡。\n"
+        "\n"
+        "集卡：别的号多出来的卡都送给它（它没激活过的种类留在原来的号）。\n"
+        "每个账号只选一个存档，同一个账号的存档不能互送。\n"
+        "只要有一个参加的存档打开了“抽取狗卡”，就全部一起做，一天一轮；单独点“只执行”会再做一轮。")
 
 
 def progress(st: Any) -> str:
@@ -47,7 +46,7 @@ class DogPoolDialog(Dialog):
         super().__init__(master, "抽取狗卡 · 多号轮转")
         self.store, self.saved, self._export = store, False, export
         head = hbox()
-        head.addWidget(label("选几个号一起抽、互相送卡", 9, SUB))
+        head.addWidget(label("几个号一起抽，互相送卡", 9, SUB))
         head.addSpacing(6)
         head.addWidget(hint(NOTE))
         head.addStretch(1)
@@ -56,31 +55,24 @@ class DogPoolDialog(Dialog):
         record, broken = dog_pool.peek_record()
         status = record.get("status") if isinstance(record.get("status"), dict) else {}
         old = {m["user"]: m for m in dog_pool.members_of(store.data.get("dog_pool"))}
+        accounts = list({acc["username"]: acc for acc in reversed(store.accounts) if isinstance(acc.get("username"), str) and acc["username"]}.values())[::-1]
+        wide = max([min(120, measure(font(10), store.label(acc)) + 14) for acc in accounts], default=0)
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(4)
-        for col, text in enumerate(("账号", "参加", "存档", "集卡", "上一轮")):
-            grid.addWidget(label(text, 9, SUB), 0, col)
+        for col, text in enumerate(("用哪个存档参加", "集卡", "上一轮")):
+            head = label(text, 9, SUB)
+            head.setContentsMargins(0 if col else wide + 4, 0, 0, 0)
+            grid.addWidget(head, 0, col)
         self.rows: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for acc in store.accounts:
-            user = acc.get("username")
-            if not isinstance(user, str) or not user or user in seen:
-                continue
-            seen.add(user)
-            m = old.get(user)
-            row: dict[str, Any] = {"user": user}
-            row["join"] = Check(m is not None, lambda r=row: self._flip(r, "join"))
-            row["slot"] = Select(SLOTS, str(m["slot"] if m else 1), width=56, height=26, size=9, command=lambda r=row: self._show(r))
-            row["hub"] = Check(bool(m and m["hub"]), lambda r=row: self._flip(r, "hub"))
+        for n, acc in enumerate(accounts, 1):
+            m = old.get(acc["username"])
+            row: dict[str, Any] = {"user": acc["username"], "slot": m["slot"] if m else None, "status": status}
+            row["pick"] = SlotRow(store.label(acc), wide, lambda slot, r=row: self._pick(r, slot))
+            row["hub"] = Check(bool(m and m["hub"]), lambda r=row: self._flip_hub(r))
             row["state"] = elide_label("", 9, SUB)
-            row["state"].setFixedWidth(300)
-            row["status"] = status
-            n = len(self.rows) + 1
-            name = elide_label(store.label(acc), 10)
-            name.setFixedWidth(120)
-            grid.addWidget(name, n, 0)
-            for col, key in enumerate(("join", "slot", "hub", "state"), 1):
+            row["state"].setFixedWidth(250)
+            for col, key in enumerate(("pick", "hub", "state")):
                 grid.addWidget(row[key], n, col)
             self.rows.append(row)
             self._show(row)
@@ -95,41 +87,49 @@ class DogPoolDialog(Dialog):
         parts += [f"{len(unknown)} 次赠送 / 兑换结果不明，请到游戏里核对"] if unknown else []
         if parts:
             self.body.addSpacing(4)
-            self.body.addWidget(label("；".join(parts) + ("（记在 dog_pool.json）" if failed or unknown else ""), 9, WARN))
+            self.body.addWidget(label("；".join(parts) + ("（记在数据文件夹的 dog_pool.json）" if failed or unknown else ""), 9, WARN))
         self._check()
         row = self.buttons("完成", self.save)
         if export is not None:
-            btn = RButton("导出集卡号的狗卡", self.export, "side", height=30, size=9)
-            row.insertWidget(0, btn)
+            row.insertWidget(0, TextButton("导出狗卡", self.export, pad=0))
         self.on_return = self.save
+
+    def edits(self) -> Any:
+        return [(row["slot"], row["hub"].on) for row in self.rows]
 
     def export(self) -> None:
         hub = next((r for r in self.rows if r["hub"].on), None)
         if hub is None:
-            notice(self, "提示", "先勾一个集卡号")
+            notice(self, "提示", "先选一个集卡号")
             return
         if self._export is not None:
-            self._export(self, hub["user"], int(hub["slot"].get()))
+            self._export(self, hub["user"], hub["slot"])
 
-    def _flip(self, row: dict[str, Any], key: str) -> None:
-        box = row[key]
-        box.set(not box.on)
-        if key == "hub" and box.on:
-            row["join"].set(True)  # 集卡号一定参加，而且只有一个
-            for other in self.rows:
-                if other is not row:
-                    other["hub"].set(False)
-        if key == "join" and not box.on:
+    def _pick(self, row: dict[str, Any], slot: int) -> None:
+        """点存档号：用这个存档参加（每个号只能用一个）；再点一下 = 不参加，集卡号也不当了。"""
+        row["slot"] = None if row["slot"] == slot else slot
+        if row["slot"] is None:
             row["hub"].set(False)
         self._show(row)
         self._check()
 
+    def _flip_hub(self, row: dict[str, Any]) -> None:
+        """集卡号只有一个，而且一定参加：还没选存档的用存档 1。"""
+        on = not row["hub"].on
+        for other in self.rows:
+            other["hub"].set(on and other is row)
+        if on and row["slot"] is None:
+            row["slot"] = 1
+        self._show(row)
+        self._check()
+
     def _show(self, row: dict[str, Any]) -> None:
-        on = row["join"].on
-        row["state"].setText(progress(row["status"].get(dog_pool.key_of(row["user"], int(row["slot"].get())))) if on else "")
+        slot = row["slot"]
+        row["pick"].set({slot} if slot else set(), set())
+        row["state"].setText(progress(row["status"].get(dog_pool.key_of(row["user"], slot))) if slot else "")
 
     def _check(self) -> None:
-        joined = [r for r in self.rows if r["join"].on]
+        joined = [r for r in self.rows if r["slot"]]
         text = ""
         if len(joined) == 1:
             text = "只有 1 个号参加：没有别的号可以互送，等于只抽自己"
@@ -139,7 +139,7 @@ class DogPoolDialog(Dialog):
         self.warn.setVisible(bool(text))
 
     def save(self) -> None:
-        members = [{"user": r["user"], "slot": int(r["slot"].get()), "hub": r["hub"].on} for r in self.rows if r["join"].on]
+        members = [{"user": r["user"], "slot": r["slot"], "hub": r["hub"].on} for r in self.rows if r["slot"]]
         error = dog_pool.set_members(self.store.dog_pool(), members, {a.get("username"): self.store.label(a) for a in self.store.accounts})
         if error:  # 规则和命令行 dogpool set 是同一份（dog_pool.set_members）
             notice(self, "提示", error)
@@ -148,9 +148,8 @@ class DogPoolDialog(Dialog):
         self.accept()
 
 
-EXPORT_NOTE = ("集卡号激活过的种类，每张卡可以生成一个兑换码（游戏里的“赠送”），拿给别人兑换。\n"
-               "没激活的种类服务器不让赠送。导出的码在弹出的框里显示、可以复制，也记在账本里，之后的轮转不会把它们收回来。\n"
-               "码给出去以后卡就从集卡号扣掉了；别人兑换前码一直有效。")
+EXPORT_NOTE = ("每张卡生成一个兑换码，拿给别人在游戏里兑换。码一直有效，直到有人兑换。\n"
+               "没激活的种类，游戏不让送。")
 
 
 class DogExportDialog(Dialog):
@@ -173,9 +172,7 @@ class DogExportDialog(Dialog):
         self.grid.setHorizontalSpacing(14)
         self.grid.setVerticalSpacing(4)
         self.body.addLayout(self.grid)
-        self.status = label("正在登录读取…", 9, SUB)
-        self.status.setWordWrap(True)
-        self.status.setFixedWidth(420)
+        self.status = NoteLabel("正在登录读取…", width=300, terms=False)
         self.body.addSpacing(8)
         self.body.addWidget(self.status)
         row = self.buttons("导出", self.export, cancel="关闭")
@@ -208,11 +205,10 @@ class DogExportDialog(Dialog):
             if r["ready"] <= 0:
                 self.grid.addWidget(label("没有卡", 9, SUB), n, 2)
                 continue
-            field = Field("", width=64, height=26, digits=4)
-            field.setPlaceholderText("0")
+            field = Field("0", width=64, height=26, digits=4, blank="0", zero_off=True)
             self.fields[r["kind"]] = (field, r["ready"], r["name"])
             self.grid.addWidget(field, n, 2)
-            self.grid.addWidget(RButton("全部", lambda f=field, k=r["ready"]: f.set(str(k)), "ghost", height=24, size=9), n, 3)
+            self.grid.addWidget(TextButton("全部", lambda f=field, k=r["ready"]: f.set(str(k)), pad=0), n, 3)
         self.status.setText("" if self.fields else "没有能导出的卡（只有激活过、手里有卡的种类能导出）")
         self.status.setVisible(not self.fields)
         self.ok_btn.set_enabled(bool(self.fields))
@@ -266,9 +262,9 @@ class CodesDialog(Dialog):
     """导出的兑换码：只读文本框（能选中复制），每行“卡名  兑换码”；“复制全部”连卡名，“只复制码”一行一个码。"""
 
     def __init__(self, master: QWidget | None, codes: list[tuple[str, str]], error: str = "") -> None:
-        super().__init__(master, f"导出的兑换码（{len(codes)} 个）")
+        super().__init__(master, f"导出的兑换码（{len(codes)} 个）", light=False)
         self.codes = codes
-        self.body.addWidget(label("码给出去以后卡已经从集卡号扣掉；关掉这个框前先复制好（码也记在 dog_pool.json 的 exported 里）", 9, SUB))
+        self.body.addWidget(NoteLabel("卡已经从集卡号扣掉了，关掉前先复制好。万一没复制，数据文件夹的 dog_pool.json 里也记着。", width=420, terms=False))
         if error:
             self.body.addSpacing(4)
             self.body.addWidget(label(f"中途停下：{error}", 9, WARN))
@@ -277,14 +273,16 @@ class CodesDialog(Dialog):
         self.text.setReadOnly(True)
         self.text.setFont(font(10))
         self.text.setWordWrapMode(QTextOption.NoWrap)
-        self.text.setStyleSheet(f"QPlainTextEdit {{ background: {CARD}; border: none; border-radius: 9px; padding: 6px 8px; }}")
-        self.text.setFixedSize(420, min(360, 40 + 22 * len(codes)))
-        self.body.addWidget(self.text)
+        self.text.viewport().setAutoFillBackground(False)  # 底色由外面的卡片画
+        card = Card(padx=8, pady=6)
+        card.setFixedSize(420, min(360, 40 + 22 * len(codes)))
+        card.box().addWidget(self.text)
+        self.body.addWidget(card)
         self.tip = label("", 9, SUB)
         self.body.addSpacing(6)
         self.body.addWidget(self.tip)
         row = self.buttons("复制全部", lambda: self.copy(True), cancel="关闭", width=88)
-        row.insertWidget(0, RButton("只复制码", lambda: self.copy(False), "side", height=30, size=9))
+        row.insertWidget(0, TextButton("只复制码", lambda: self.copy(False), pad=0))
         self.on_return = lambda: self.copy(True)
 
     def copy(self, with_name: bool) -> None:

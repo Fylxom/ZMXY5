@@ -1,6 +1,6 @@
 """命令行控制开着的主程序（照 surge-cli，2026-11-22 用户要求）：``python -m zmxy.cli <命令> ...``。
 
-主程序那边的接口见 ``mainwin/control.py``：127.0.0.1 随机端口，端口和口令在 ``controller_path()``。
+主程序那边的接口见 ``mainwin/control/``：127.0.0.1 随机端口，端口和口令在 ``controller_path()``。
 主程序没开就在后台打开它（不弹窗口，做完闲置 1 分钟自己退出；和定时任务的后台运行一样只有一份，不会和界面抢账号），
 等接口起来再发命令；``--no-start`` 不打开。``open`` 显示窗口（后台在跑就把它叫出来）。
 默认输出给人看，``--raw`` 原样输出接口回的 JSON（一行一个）。
@@ -12,24 +12,25 @@
   get     账号 存档 任务          一个任务的开关、选项、可用选项键
   set     账号 存档 任务 键=值…   改选项（之后一直生效，和在选择框里改一样）
   on|off  账号 存档 任务          开 / 关任务开关
-  run     账号 存档 任务 [键=值…] 先改选项，再像“执行此任务”一样单独执行，边做边打出进度（--no-wait 开始就走）
-  start   [账号…] [--slot N…]     和点“开始”一样执行勾选的任务（不写账号 = 全部账号；写了 --slot 只做这几个存档、不做账号级）
+  run     账号 存档 任务 [键=值…] 先改选项，再像“只执行「某任务」”一样单独执行，边做边打出进度（--no-wait 开始就走）
+  start   [账号…] [--slot N…]     和点“执行”一样执行勾选的任务（不写账号 = 全部账号；写了 --slot 只做这几个存档、不做账号级）
   resume                          和点“继续”一样，从断点接着做（--no-wait 开始就走）；
                                   断点里有结果未知的项要加 --redo-unsure（确实没做成）或 --drop-unsure（跳过它们）
   stop    账号 [--now]            停这个账号的执行（正打着一场默认打完再停，--now 立即）
-  log     [条数] [--account 名] [--task 任务] [--full]   最近的日志；--full 带上完整日志（每局推送、结算原文）
+  log     [条数] [--account 名] [--task 任务] [--bad] [--history] [--full]   最近的日志，一条一句；--bad 只看有问题的；
+                                  --history 看最近几天的（关过程序也在）；--full 展开每条：全部收获、说明、报错原文、过程
   watch                           一直打出新日志（Ctrl+C 停）
   timer   list | run 定时项       定时页：列出 / 立即执行
   timer   set 定时项 键=值…       定时页一行的设置：on、at（06:00）、weekdays（[0,3]，0=周一）、growth、session、delay
-  timer   tick 定时项 账号 存档 on|off   “参加的存档”表里勾 / 取消一格
-  timer   log [条数]              定时记录
+  timer   tick 定时项 账号 存档 on|off   选 / 取消一个存档（定时页点开那一项里的存档号）
+  timer   log [条数] [--bad] [--full]   定时记录
   auto    账号 存档               周常页“自动配置”：登录读各周常现有次数，填进次数
   weekly  账号 存档               周常页“自动配置并执行”（--no-wait 开始就走）
   boat    账号 存档 [--no-read]   时光之舟：登录读一次再看能量和各目标次数（兑换用 run … time_boat levels=[目标] times=次数）
   recognize 账号 存档             活动页“识别结束活动”
   choices 账号 存档 任务 [--read] 选择框里能选什么（值和名字）、开关、现在选的；--read 先登录读角色信息
   pref    [键=值…]                全局开关：reserve、remind、jump、update_auto、update_preview、table_restart
-  slot    账号 存档 [键=值…]      按存档的设置：no_pickup（不拾取）、tidy、tidy_every（同物归库）、reopen（重新开放自动打开）
+  slot    账号 存档 [键=值…]      按存档的设置：no_pickup（不拾取）、tidy、tidy_every（同物归库）、reopen（自动打开进行中的活动）
   account add 键=值… | edit 账号 键=值… | delete 账号 --yes | reset 账号 [存档] --yes
                                   键：name、username、password、second_password（值原样当文字，不按 JSON 读；清空写 键=）
   phone   [账号…] [--dir 文件夹]  导出手机技能（不写 = 全部账号；默认放“下载”，--dir 换位置并记住）
@@ -51,12 +52,16 @@ import argparse
 import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+from . import logtext
+from .checks import is_slot
 
 
 def controller_path() -> Path:
@@ -67,34 +72,51 @@ def controller_path() -> Path:
 
 
 def publish(port: int, token: str, pid: int) -> None:
-    """主程序这边：把端口和口令写出来（先写 .tmp 再改名，客户端不会读到一半）。"""
+    """主程序这边：把端口和口令写出来（先写 .tmp 再改名，客户端不会读到一半）。born = 主程序的启动时刻：进程号会被别的程序重用，加上它才认得准。"""
+    from .store import write_file
+    born = (_process(pid) or (None,))[0]
+    write_file(controller_path(), json.dumps({"port": port, "token": token, "pid": pid, "born": born}))
+
+
+def unpublish(pid: int) -> None:
+    """主程序退出时删掉自己写的那份：端口之后可能被别的程序占用，留着的话客户端会把口令和命令发给它。"""
     target = controller_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"port": port, "token": token, "pid": pid}), encoding="utf-8")
-    tmp.replace(target)
+    try:
+        if json.loads(target.read_text(encoding="utf-8")).get("pid") == pid:  # 重启时新进程可能已经写了它的
+            target.unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 # ---- 主程序开着没有 / 打开它
-def _alive(pid: int) -> bool:
-    """这个进程还在、而且是 Python / 打包的主程序（防进程号被别的程序重用）。"""
-    if os.name != "nt" or pid <= 0:
-        return False
-    k32 = ctypes.windll.kernel32
+def _process(pid: Any) -> tuple[int, str] | None:
+    """这个进程的（启动时刻, 程序文件名小写）；不在了、已经退出、是别的用户的（打不开）→ None。文件名读不到 = 空。"""
+    if os.name != "nt" or not isinstance(pid, int) or not 0 < pid < 1 << 32:
+        return None
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
     handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
-        return False
+        return None
+    handle = ctypes.c_void_p(handle)
     try:
-        code = ctypes.c_ulong()
+        code, times = ctypes.c_ulong(), [ctypes.c_uint64() for _ in range(4)]
         if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
-            return False
+            return None
+        if not k32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+            return None
         buf, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
-        if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return True  # 读不到名字：按还在算，宁可不重复打开
-        exe = Path(buf.value).name.lower()
-        return exe.startswith("python") or exe.startswith("zmxy")
+        named = k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
+        return times[0].value, Path(buf.value).name.lower() if named else ""
     finally:
         k32.CloseHandle(handle)
+
+
+def _alive(pid: int) -> bool:
+    """这个进程还在、而且是 Python / 打包的主程序（防进程号被别的程序重用）。读不到名字：按还在算，宁可不重复打开。"""
+    found = _process(pid)
+    return found is not None and (not found[1] or found[1].startswith(("python", "zmxy")))
 
 
 def running() -> bool:
@@ -114,6 +136,7 @@ def launch(window: bool = False) -> str:
         return "不是 Windows，没法自动打开"
     from .entry import CONTROL
     from .scheduling import FLAG, launch_command
+    from .winpath import powershell
     try:
         cmd, cwd = launch_command()  # 和定时任务后台运行同一个程序（源码 = pythonw，不弹黑色命令行窗口；打包 = 外层 exe）
     except OSError as exc:
@@ -123,7 +146,7 @@ def launch(window: bool = False) -> str:
     script = ("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$env:ZR_LINE; CurrentDirectory=$env:ZR_CWD};"
               " exit $r.ReturnValue")
     try:
-        done = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+        done = subprocess.run([powershell(), "-NoProfile", "-NonInteractive", "-Command", script], stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
                               env={**os.environ, "ZR_LINE": line, "ZR_CWD": str(cwd)}, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as exc:
         return f"打开主程序失败：{exc}"
@@ -149,6 +172,10 @@ def _connect() -> tuple[socket.socket, str]:
     info = _controller()
     if info is None:
         raise NotReachable("没有接口信息")
+    if os.name == "nt":  # 主程序上次崩溃没来得及删：那个端口现在可能是别的程序的，不把口令发过去
+        found = _process(info.get("pid"))
+        if found is None or (info.get("born") or found[0]) != found[0]:  # born 是空的 = 主程序当时没读到自己的启动时刻，只认进程号
+            raise NotReachable("主程序已经退出")
     try:
         return socket.create_connection(("127.0.0.1", info["port"]), timeout=3), str(info.get("token") or "")
     except OSError as exc:
@@ -257,11 +284,11 @@ def option_keys(spec: Any) -> list[str]:
 
 
 def _list() -> int:
-    from .core import load_tasks
-    for spec in load_tasks().values():
+    from .core import named_tasks
+    for spec in named_tasks().values():
         keys = option_keys(spec)
         wide = "  [账号级]" if spec.account_wide else ""
-        print(f"{spec.id:<22}{spec.title:<12}{spec.group}{wide}" + (f"  选项：{', '.join(keys)}" if keys else ""))
+        print(f"{spec.id:<22}{spec.label:<12}{spec.group}{wide}" + (f"  选项：{', '.join(keys)}" if keys else ""))
     return 0
 
 
@@ -275,7 +302,23 @@ def _record(row: dict[str, Any]) -> str:
     return f"{row['record']}（多存档·今天）" if row.get("multi") else str(row["record"])
 
 
+def shown(value: Any) -> Any:
+    """打印到终端前去掉控制字符（换行、制表符留着）：昵称里可以藏终端指令，打印出来能改剪贴板、改窗口标题、盖掉前面的字。"""
+    if isinstance(value, str):
+        return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", value)
+    if isinstance(value, dict):
+        return {shown(k): shown(v) for k, v in value.items()}
+    return [shown(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+
+def raw(obj: Any) -> str:
+    """--raw 打印的一行 JSON：\x7f-\x9f 也是控制字符，json 不管它们，换成 \\u 写法（读回来还是原样）。"""
+    return re.sub(r"[\x7f-\x9f]", lambda m: f"\\u{ord(m[0]):04x}", json.dumps(obj, ensure_ascii=False))
+
+
 def human(cmd: str, obj: dict[str, Any]) -> None:
+    """接口回的一条，打成给人看的几行。按回的内容里有什么字段来认，一条里可能有好几种。"""
+    obj = shown(obj)
     if "error" in obj:
         print("出错：" + obj["error"])
         return
@@ -283,46 +326,65 @@ def human(cmd: str, obj: dict[str, Any]) -> None:
         if key in obj:
             print(obj[key])
     if "status" in obj and "task" in obj:  # run 的进度
-        print(f"{time.strftime('%H:%M:%S')}  {obj['account']}  {obj['task']}  {obj['status']}  {obj['detail']}")
+        row = (time.strftime("%H:%M:%S"), obj["account"], obj["task"], obj["status"], obj["detail"])
+        if obj["status"] != "progress" or logtext.of(row).brief:  # 全是接口数据的进度不打印，--raw 里有
+            print(logtext.say(row))
     if "row" in obj:  # watch
-        print("  ".join(str(x) for x in obj["row"]))
+        print(logtext.say(tuple(obj["row"])))
     if cmd == "status" and "jobs" in obj:
-        print("在执行：" + ("无" if not obj["jobs"] else ""))
-        for j in obj["jobs"]:
-            print(f"  {j['accounts']}（{j['kind']}）" + (f" 正打着：{'、'.join(j['fighting'])}" if j["fighting"] else ""))
-        print("定时排队：" + ("、".join(f"{q['account']}{'' if q['slot'] is None else ' · 存档 ' + str(q['slot'])}「{q['task']}」"
-                                     for q in obj["timer_queue"]) or "无"))
-        print("断点：" + ("有（可以继续）" if obj["resume"] else "无"))
-        if obj.get("selected"):
-            print(f"界面选中：{obj['selected']['account']} · 存档 {obj['selected']['slot']}")
-    if "accounts" in obj and isinstance(obj["accounts"], list):
+        _human_status(obj)
+    if isinstance(obj.get("accounts"), list):
         for a in obj["accounts"]:
             print(f"{a['name']}  存档 {','.join(map(str, a['saves'])) or '-'}" + ("  [执行中]" if a["busy"] else ""))
     if "tasks" in obj:
-        print(f"{obj['account']} · 存档 {obj['slot']}")
-        for t in obj["tasks"]:
-            extra = f" 执行存档 {_record(t)}" if t.get("wide") else ""
-            print(f"  [{'开' if t['on'] else '  '}] {t['id']:<22}{t['title']:<12}{t['group']}{extra}  {_opts(t['options'])}")
+        _human_tasks(obj)
     if cmd in ("get", "set", "on", "off") and "id" in obj:
-        print(f"{obj['title']}（{obj['id']}）开关：{'开' if obj['on'] else '关'}" + (f"  账号级，执行存档 {_record(obj)}" if obj.get("wide") else ""))
-        print("选项：" + _opts(obj["options"]))
-        if obj.get("keys"):
-            print("可用选项键：" + ", ".join(obj["keys"]))
+        _human_task(obj)
     if "rows" in obj:
-        trails = obj.get("trails") or [None] * len(obj["rows"])
-        for r, trail in zip(obj["rows"], trails):
-            print("  ".join(str(x) for x in r))
-            if trail:
-                for line in trail.splitlines():
-                    print("    " + line)
+        _human_rows(obj)
     if "grid" in obj or (cmd == "choices" and "id" in obj):
         _human_choices(obj)
-    if "timer" in obj:
-        obj = {"timers": [obj["timer"]]}
-    if "timers" in obj:
-        for t in obj["timers"]:
-            who = "；".join(f"{x['account']}:{','.join('账号级' if s is None else str(s) for s in x['slots'])}" for x in t["targets"])
-            print(f"  [{'开' if t['on'] else '  '}] {t['id']:<20}{t['title']:<10}{who or '-'}" + (f"  {_opts(t['settings'])}" if t.get("settings") else ""))
+    for t in [obj["timer"]] if "timer" in obj else obj.get("timers") or ():
+        _human_timer(t)
+
+
+def _human_status(obj: dict[str, Any]) -> None:
+    print("在执行：" + ("无" if not obj["jobs"] else ""))
+    for j in obj["jobs"]:
+        print(f"  {j['accounts']}（{j['kind']}）" + (f" 正打着：{'、'.join(j['fighting'])}" if j["fighting"] else ""))
+    print("定时排队：" + ("、".join(f"{q['account']}{'' if q['slot'] is None else ' · 存档 ' + str(q['slot'])}「{q['task']}」"
+                                 for q in obj["timer_queue"]) or "无"))
+    print("断点：" + ("有（可以继续）" if obj["resume"] else "无"))
+    if obj.get("selected"):
+        print(f"界面选中：{obj['selected']['account']} · 存档 {obj['selected']['slot']}")
+
+
+def _human_tasks(obj: dict[str, Any]) -> None:
+    print(f"{obj['account']} · 存档 {obj['slot']}")
+    for t in obj["tasks"]:
+        extra = f" 执行存档 {_record(t)}" if t.get("wide") else ""
+        print(f"  [{'开' if t['on'] else '  '}] {t['id']:<22}{t['title']:<12}{t['group']}{extra}  {_opts(t['options'])}")
+
+
+def _human_task(obj: dict[str, Any]) -> None:
+    print(f"{obj['title']}（{obj['id']}）开关：{'开' if obj['on'] else '关'}" + (f"  账号级，执行存档 {_record(obj)}" if obj.get("wide") else ""))
+    print("选项：" + _opts(obj["options"]))
+    if obj.get("keys"):
+        print("可用选项键：" + ", ".join(obj["keys"]))
+
+
+def _human_rows(obj: dict[str, Any]) -> None:
+    """日志行，一条一句；--full（带着 trails）时下面缩进跟着展开的各段和过程。"""
+    for i, row in enumerate(obj["rows"]):
+        print(logtext.say(tuple(row)))
+        if "trails" in obj:
+            for line in logtext.unfold([*logtext.fresh(logtext.of(tuple(row)).parts, obj["trails"][i]), *logtext.process(obj["trails"][i])]):
+                print("    " + line)
+
+
+def _human_timer(t: dict[str, Any]) -> None:
+    who = "；".join(f"{x['account']}:{','.join('账号级' if s is None else str(s) for s in x['slots'])}" for x in t["targets"])
+    print(f"  [{'开' if t['on'] else '  '}] {t['id']:<20}{t['title']:<10}{t['when']}  {who or '还没选存档'}" + (f"  {_opts(t['settings'])}" if t.get("settings") else ""))
 
 
 def _human_choices(obj: dict[str, Any]) -> None:
@@ -343,16 +405,221 @@ def _human_choices(obj: dict[str, Any]) -> None:
         print("读到的：" + _opts(obj["profile"]))
 
 
-def _sets_or_exit(ap: argparse.ArgumentParser, pairs: list[str], text: tuple[str, ...] = ()) -> dict[str, Any]:
+# ---- 命令：每条一个函数，参数怎么写（@command）、发给主程序什么、等多久都在这一处
+QUICK, READING, FOREVER = 60.0, 300.0, None  # 每行之间最多等几秒：马上能答的 / 要登录读，一次可能一两分钟 / 等到任务做完
+Call = tuple[str, dict[str, Any], float | None]  # 发给主程序的（接口命令, 参数, 等多久）；接口命令见 mainwin/control/ 里标了 @command 的
+
+
+class Usage(ValueError):
+    """命令写得不对：main 里照 argparse 的样子报出来。"""
+
+
+def arg(*names: str, **how: Any) -> tuple[tuple[str, ...], dict[str, Any]]:
+    return names, how
+
+
+def flag(name: str, text: str | None = None) -> tuple[tuple[str, ...], dict[str, Any]]:
+    return (name,), {"action": "store_true", "help": text}
+
+
+def save_slot(text: str) -> int:
     try:
-        return parse_sets(pairs, text)
-    except ValueError as exc:
-        ap.error(str(exc))
-        raise
+        slot = int(text)
+    except ValueError:
+        slot = 0
+    if not is_slot(slot):
+        raise argparse.ArgumentTypeError("存档是 1-8")
+    return slot
 
 
-def main(argv: list[str] | None = None) -> int:
-    # 打包版是窗口程序（console-mode=attach）：从终端 / 管道运行时接上它的输出；什么都没接时 stdout 是 None，丢掉输出别崩
+ACCOUNT, SLOT, TASK, SETS = arg("account"), arg("slot", type=save_slot), arg("task"), arg("sets", nargs="*")
+NO_WAIT = flag("--no-wait", "开始就走，不等结果")
+FULL = flag("--full", "展开每条（和界面上点开一样）：全部收获、说明、报错原文、过程")
+BAD = flag("--bad", "只看有问题的（没做完、出错、结果未知、已暂停、待处理）")
+COMMANDS: dict[str, tuple[tuple[Any, ...], Callable[[argparse.Namespace], Call]]] = {}
+
+
+def command(name: str, *arguments: Any) -> Callable[[Callable[[argparse.Namespace], Call]], Callable[[argparse.Namespace], Call]]:
+    def add(send: Callable[[argparse.Namespace], Call]) -> Callable[[argparse.Namespace], Call]:
+        COMMANDS[name] = arguments, send
+        return send
+    return add
+
+
+def _where(a: argparse.Namespace) -> dict[str, Any]:
+    """这条命令写了的 账号 / 存档 / 任务 / 键=值，照名字放进参数。"""
+    out = {key: getattr(a, key) for key in ("account", "slot", "task") if hasattr(a, key)}
+    if hasattr(a, "sets"):
+        out["set"] = parse_sets(a.sets)
+    return out
+
+
+def _plain(a: argparse.Namespace) -> Call:
+    return a.cmd, _where(a), QUICK
+
+
+def _reading(a: argparse.Namespace) -> Call:
+    return a.cmd, _where(a), READING
+
+
+COMMANDS |= {  # 写了什么就照样发什么的
+    "status": ((), _plain), "accounts": ((), _plain), "open": ((), _plain), "tasks": ((ACCOUNT, SLOT), _plain),
+    "get": ((ACCOUNT, SLOT, TASK), _plain), "set": ((ACCOUNT, SLOT, TASK, SETS), _plain), "saves": ((ACCOUNT, TASK, SETS), _plain),
+    "pref": ((SETS,), _plain), "auto": ((ACCOUNT, SLOT), _reading), "recognize": ((ACCOUNT, SLOT), _reading), "guess": ((ACCOUNT,), _reading),
+}
+
+
+@command("watch")
+def _watch(a: argparse.Namespace) -> Call:
+    return "watch", {}, FOREVER
+
+
+@command("off", ACCOUNT, SLOT, TASK)
+@command("on", ACCOUNT, SLOT, TASK)
+def _switch(a: argparse.Namespace) -> Call:
+    return "switch", {**_where(a), "on": a.cmd == "on"}, QUICK
+
+
+@command("slot", ACCOUNT, SLOT, SETS)
+def _slot(a: argparse.Namespace) -> Call:
+    return "slotcfg", _where(a), QUICK
+
+
+@command("run", ACCOUNT, SLOT, TASK, SETS, NO_WAIT)
+def _run(a: argparse.Namespace) -> Call:
+    return "run", {**_where(a), "wait": not a.no_wait}, QUICK if a.no_wait else FOREVER
+
+
+@command("start", arg("accounts", nargs="*"), arg("--slot", type=save_slot, action="append", dest="slots"), NO_WAIT)
+def _start(a: argparse.Namespace) -> Call:
+    return "start", {"accounts": a.accounts, "slots": a.slots, "wait": not a.no_wait}, QUICK if a.no_wait else FOREVER
+
+
+@command("resume", flag("--redo-unsure", "结果未知的项用户核对过确实没做成：一起接着做"),
+         flag("--drop-unsure", "结果未知的项做成了或拿不准：跳过它们，其余接着做"), NO_WAIT)
+def _resume(a: argparse.Namespace) -> Call:
+    if a.redo_unsure and a.drop_unsure:
+        raise Usage("--redo-unsure 和 --drop-unsure 只能写一个")
+    unsure = {"unsure": "redo" if a.redo_unsure else "drop"} if a.redo_unsure or a.drop_unsure else {}
+    return "resume", {**unsure, "wait": not a.no_wait}, QUICK if a.no_wait else FOREVER
+
+
+@command("stop", ACCOUNT, flag("--now", "正打着一场也立即停"))
+def _stop(a: argparse.Namespace) -> Call:
+    return "stop", {"account": a.account, "now": a.now}, QUICK
+
+
+@command("log", arg("n", nargs="?", type=int, default=30), arg("--account", default=""), arg("--task", default="", help="只看这个任务（标题里包含就算）"),
+         FULL, BAD, flag("--history", "看落盘的最近几天记录（关过程序也在，界面上的“历史”）"))
+def _log(a: argparse.Namespace) -> Call:
+    if a.n <= 0:
+        raise Usage("条数要是正整数")
+    return "log", {"n": a.n, "account": a.account, "task": a.task, "full": a.full, "history": a.history, "bad": a.bad}, QUICK
+
+
+@command("timer", arg("action", choices=("list", "run", "set", "tick", "log")), arg("rest", nargs="*"), FULL, BAD)
+def _timer(a: argparse.Namespace) -> Call:
+    args: dict[str, Any] = {"action": a.action}
+    if a.action in ("run", "set", "tick"):
+        if not a.rest:
+            raise Usage(f"timer {a.action} 要写定时项")
+        args["item"] = a.rest[0]
+    if a.action == "set":
+        args["set"] = parse_sets(a.rest[1:])
+    elif a.action == "tick":
+        if len(a.rest) != 4 or not a.rest[2].isdigit() or a.rest[3] not in ("on", "off"):
+            raise Usage("用法：timer tick 定时项 账号 存档 on|off")
+        args.update(account=a.rest[1], slot=int(a.rest[2]), on=a.rest[3] == "on")
+    elif a.action == "log":
+        if len(a.rest) > 1 or a.rest and not (a.rest[0].isdigit() and int(a.rest[0]) > 0):
+            raise Usage("用法：timer log [条数]（正整数）")
+        args.update(n=int(a.rest[0]) if a.rest else 30, bad=a.bad, full=a.full)
+    return "timer", args, QUICK
+
+
+@command("weekly", ACCOUNT, SLOT, NO_WAIT)
+def _weekly(a: argparse.Namespace) -> Call:
+    return "auto", {**_where(a), "run": True, "wait": not a.no_wait}, READING if a.no_wait else FOREVER
+
+
+@command("boat", ACCOUNT, SLOT, flag("--no-read", "不登录，只看上次读到的"))
+def _boat(a: argparse.Namespace) -> Call:
+    return "boat", {**_where(a), "read": not a.no_read}, READING
+
+
+@command("choices", ACCOUNT, SLOT, TASK, flag("--read"))
+def _choices(a: argparse.Namespace) -> Call:
+    return "choices", {**_where(a), "read": a.read}, READING
+
+
+@command("preview", ACCOUNT, SLOT, TASK, arg("uid", type=int), arg("role", nargs="?", type=int))
+def _preview(a: argparse.Namespace) -> Call:
+    return "preview", {**_where(a), "uid": a.uid, "role": a.role}, READING
+
+
+@command("account", arg("action", choices=("add", "edit", "delete", "reset")), arg("rest", nargs="*"), flag("--yes", "确认删除 / 重置"))
+def _account(a: argparse.Namespace) -> Call:
+    args, rest = {"action": a.action, "yes": a.yes}, list(a.rest)
+    if a.action != "add":
+        if not rest:
+            raise Usage(f"account {a.action} 要写账号")
+        args["account"] = rest.pop(0)
+    if a.action == "reset" and rest:
+        if not rest[0].isdigit():
+            raise Usage("用法：account reset 账号 [存档] --yes")
+        args["slot"] = int(rest.pop(0))
+    if a.action in ("add", "edit"):
+        args["set"] = parse_sets(rest, ACCOUNT_TEXT)
+    elif rest:
+        raise Usage("多写了：" + " ".join(rest))
+    return "account", args, QUICK
+
+
+@command("phone", arg("accounts", nargs="*"), arg("--dir", default="", help="导出到哪个文件夹（记住，下次也用）"),
+         flag("--delete", "删掉导出过的包（不导出）"), flag("--yes", "确认删除"))
+def _phone(a: argparse.Namespace) -> Call:
+    if a.delete:
+        if a.accounts or a.dir:
+            raise Usage("phone --delete 不和账号、--dir 一起写")
+        return "phone", {"action": "delete", "yes": a.yes}, READING
+    return "phone", {"accounts": a.accounts, **({"dir": a.dir} if a.dir else {})}, READING
+
+
+@command("update", arg("action", nargs="?", default="check", choices=("check", "install", "skip", "mirror", "cancel")), arg("mirror", nargs="?"),
+         flag("--restart", "装好后重启程序"))
+def _update(a: argparse.Namespace) -> Call:
+    mirror = {"mirror": a.mirror} if a.action == "mirror" and a.mirror else {}
+    return "update", {"action": a.action, "restart": a.restart, **mirror}, FOREVER if a.action == "install" else 120.0
+
+
+@command("dogpool", arg("action", nargs="?", default="show", choices=("show", "set", "clear", "cards", "export")), arg("rest", nargs="*"),
+         flag("--yes", "确认导出兑换码"))
+def _dogpool(a: argparse.Namespace) -> Call:
+    args: dict[str, Any] = {"action": a.action, "yes": a.yes}
+    if a.action == "set":
+        args["members"] = [_member(item) for item in a.rest]
+    elif a.action == "export":
+        args["want"] = parse_sets(a.rest)
+    elif a.rest:
+        raise Usage("多写了：" + " ".join(a.rest))
+    return "dogpool", args, READING
+
+
+def _member(item: str) -> dict[str, Any]:
+    parts = item.split(":")
+    if len(parts) not in (2, 3) or not parts[1].isdigit() or (len(parts) == 3 and parts[2] != "hub"):
+        raise Usage(f"参加的号写成 账号:存档 或 账号:存档:hub（集卡号）：{item}")
+    return {"account": parts[0], "slot": int(parts[1]), "hub": len(parts) == 3}
+
+
+@command("uid", arg("page", nargs="?", default=""))
+def _uid(a: argparse.Namespace) -> Call:
+    return "uid", {"page": a.page}, QUICK
+
+
+# ---- 入口
+def _fix_output() -> None:
+    """打包版是窗口程序（console-mode=attach）：从终端 / 管道运行时接上它的输出；什么都没接时 stdout 是 None，丢掉输出别崩。"""
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
@@ -362,210 +629,63 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
+
+
+def _parser() -> argparse.ArgumentParser:
     from .tablesync import frozen
     ap = argparse.ArgumentParser(prog="ZMXY5.exe cli" if frozen() else "python -m zmxy.cli", description="控制开着的主程序（不用点界面）",
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("命令：", 1)[1])
     ap.add_argument("--raw", action="store_true", help="原样输出 JSON")
     ap.add_argument("--no-start", action="store_true", help="主程序没开也不自动打开")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("status", "accounts", "watch", "list", "open"):
-        sub.add_parser(name)
-    p = sub.add_parser("tasks")
-    p.add_argument("account"); p.add_argument("slot", type=int)
-    for name in ("get", "on", "off"):
+    sub.add_parser("list")
+    for name, (arguments, _send) in COMMANDS.items():
         p = sub.add_parser(name)
-        p.add_argument("account"); p.add_argument("slot", type=int); p.add_argument("task")
-    for name in ("set", "run"):
-        p = sub.add_parser(name)
-        p.add_argument("account"); p.add_argument("slot", type=int); p.add_argument("task"); p.add_argument("sets", nargs="*")
-    p = sub.add_parser("start")
-    p.add_argument("accounts", nargs="*"); p.add_argument("--slot", type=int, action="append", dest="slots")
-    p = sub.add_parser("resume")
-    g = p.add_mutually_exclusive_group()
-    g.add_argument("--redo-unsure", action="store_true", help="结果未知的项用户核对过确实没做成：一起接着做")
-    g.add_argument("--drop-unsure", action="store_true", help="结果未知的项做成了或拿不准：跳过它们，其余接着做")
-    for name in ("run", "start", "resume"):
-        sub.choices[name].add_argument("--no-wait", action="store_true", help="开始就走，不等结果")
-    p = sub.add_parser("stop")
-    p.add_argument("account"); p.add_argument("--now", action="store_true", help="正打着一场也立即停")
-    p = sub.add_parser("log")
-    p.add_argument("n", nargs="?", type=int, default=30); p.add_argument("--account", default="")
-    p.add_argument("--task", default="", help="只看这个任务（标题里包含就算）")
-    p.add_argument("--full", action="store_true", help="每行带上完整日志（界面上的“完整日志”）")
-    p.add_argument("--history", action="store_true", help="看落盘的最近几天记录（关过程序也在，界面上的“历史”）")
-    p = sub.add_parser("timer")
-    p.add_argument("action", choices=("list", "run", "set", "tick", "log")); p.add_argument("rest", nargs="*")
-    for name in ("auto", "weekly", "boat", "recognize"):
-        p = sub.add_parser(name)
-        p.add_argument("account"); p.add_argument("slot", type=int)
-    sub.choices["weekly"].add_argument("--no-wait", action="store_true", help="开始就走，不等结果")
-    sub.choices["boat"].add_argument("--no-read", action="store_true", help="不登录，只看上次读到的")
-    p = sub.add_parser("choices")
-    p.add_argument("account"); p.add_argument("slot", type=int); p.add_argument("task"); p.add_argument("--read", action="store_true")
-    p = sub.add_parser("pref")
-    p.add_argument("sets", nargs="*")
-    p = sub.add_parser("slot")
-    p.add_argument("account"); p.add_argument("slot", type=int); p.add_argument("sets", nargs="*")
-    p = sub.add_parser("account")
-    p.add_argument("action", choices=("add", "edit", "delete", "reset")); p.add_argument("rest", nargs="*")
-    p.add_argument("--yes", action="store_true", help="确认删除 / 重置")
-    p = sub.add_parser("phone")
-    p.add_argument("accounts", nargs="*"); p.add_argument("--dir", default="", help="导出到哪个文件夹（记住，下次也用）")
-    p.add_argument("--delete", action="store_true", help="删掉导出过的包（不导出）"); p.add_argument("--yes", action="store_true", help="确认删除")
-    p = sub.add_parser("update")
-    p.add_argument("action", nargs="?", default="check", choices=("check", "install", "skip", "mirror", "cancel"))
-    p.add_argument("mirror", nargs="?"); p.add_argument("--restart", action="store_true", help="装好后重启程序")
-    p = sub.add_parser("dogpool")
-    p.add_argument("action", nargs="?", default="show", choices=("show", "set", "clear", "cards", "export"))
-    p.add_argument("rest", nargs="*"); p.add_argument("--yes", action="store_true", help="确认导出兑换码")
-    p = sub.add_parser("uid")
-    p.add_argument("page", nargs="?", default="")
-    p = sub.add_parser("saves")
-    p.add_argument("account"); p.add_argument("task"); p.add_argument("sets", nargs="*")
-    p = sub.add_parser("preview")
-    p.add_argument("account"); p.add_argument("slot", type=int); p.add_argument("task")
-    p.add_argument("uid", type=int); p.add_argument("role", nargs="?", type=int)
-    p = sub.add_parser("guess")
-    p.add_argument("account")
-    a = ap.parse_args(argv)
+        for names, how in arguments:
+            p.add_argument(*names, **how)
+    return ap
 
+
+def _open(as_json: bool) -> int | None:
+    """open：主程序没开就正常打开它，返回退出码；已经开着 → None，再发命令叫它显示窗口。"""
+    try:
+        sock, _token = _connect()
+        sock.close()
+        return None
+    except NotReachable:
+        if running():
+            return None
+    text = launch(window=True)
+    ok = text.startswith("已打开")
+    print(raw({"result" if ok else "error": text, "end": True}) if as_json else text)
+    return 0 if ok else 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    _fix_output()
+    ap = _parser()
+    a = ap.parse_args(argv)
     if a.cmd == "list":
         return _list()
-    if a.cmd == "open":
-        try:
-            sock, _token = _connect()
-            sock.close()
-        except NotReachable:
-            if not running():
-                text = launch(window=True)
-                ok = text.startswith("已打开")
-                print(json.dumps({"result" if ok else "error": text, "end": True}, ensure_ascii=False) if a.raw else text)
-                return 0 if ok else 2
-    args: dict[str, Any] = {}
-    cmd, timeout = a.cmd, 60.0
-    if hasattr(a, "slot"):
-        if not 1 <= a.slot <= 8:
-            ap.error("存档是 1-8")
-        args.update(account=a.account, slot=a.slot)
-    elif hasattr(a, "account"):
-        args["account"] = a.account
-    if hasattr(a, "task"):
-        args["task"] = a.task
-    if hasattr(a, "sets"):
-        try:
-            args["set"] = parse_sets(a.sets)
-        except ValueError as exc:
-            ap.error(str(exc))
-    if cmd in ("on", "off"):
-        cmd, args["on"] = "switch", cmd == "on"
-    if cmd == "start":
-        if a.slots and not all(1 <= n <= 8 for n in a.slots):
-            ap.error("存档是 1-8")
-        args.update(accounts=a.accounts, slots=a.slots)
-    if cmd == "resume" and (a.redo_unsure or a.drop_unsure):
-        args["unsure"] = "redo" if a.redo_unsure else "drop"
-    if cmd in ("run", "start", "resume"):
-        args["wait"] = not a.no_wait
-        timeout = None if args["wait"] else 60.0  # 等结果：任务可能做很久
-    if cmd == "watch":
-        timeout = None
-    if cmd == "stop":
-        args["now"] = a.now
-    if cmd == "log":
-        if a.n <= 0:
-            ap.error("条数要是正整数")
-        if a.history and (a.account or a.task or a.full):
-            ap.error("--history 不能和 --account / --task / --full 一起用")
-        args.update(n=a.n, account=a.account, task=a.task, full=a.full, history=a.history)
-    if cmd == "timer":
-        args["action"] = a.action
-        if a.action in ("run", "set", "tick"):
-            if not a.rest:
-                ap.error(f"timer {a.action} 要写定时项")
-            args["item"] = a.rest[0]
-        if a.action == "set":
-            args["set"] = _sets_or_exit(ap, a.rest[1:])
-        if a.action == "tick":
-            if len(a.rest) != 4 or not a.rest[2].isdigit() or a.rest[3] not in ("on", "off"):
-                ap.error("用法：timer tick 定时项 账号 存档 on|off")
-            args.update(account=a.rest[1], slot=int(a.rest[2]), on=a.rest[3] == "on")
-        if a.action == "log":
-            if len(a.rest) > 1 or a.rest and not (a.rest[0].isdigit() and int(a.rest[0]) > 0):
-                ap.error("用法：timer log [条数]（正整数）")
-            args["n"] = int(a.rest[0]) if a.rest else 30
-    if cmd == "preview":
-        args.update(uid=a.uid, role=a.role)
-    if cmd in ("auto", "weekly", "boat", "recognize", "choices", "preview", "guess"):
-        timeout = 300.0  # 要登录读：一次可能要一两分钟
-    if cmd == "weekly":
-        cmd, args["run"], args["wait"] = "auto", True, not a.no_wait
-        timeout = None if args["wait"] else 300.0
-    if cmd == "boat":
-        args["read"] = not a.no_read
-    if cmd == "choices":
-        args["read"] = a.read
-    if cmd == "slot":
-        cmd = "slotcfg"
-    if cmd == "account":
-        args.update(action=a.action, yes=a.yes)
-        rest = list(a.rest)
-        if a.action != "add":
-            if not rest:
-                ap.error(f"account {a.action} 要写账号")
-            args["account"] = rest.pop(0)
-        if a.action == "reset" and rest:
-            if not rest[0].isdigit():
-                ap.error("用法：account reset 账号 [存档] --yes")
-            args["slot"] = int(rest.pop(0))
-        if a.action in ("add", "edit"):
-            args["set"] = _sets_or_exit(ap, rest, ACCOUNT_TEXT)
-        elif rest:
-            ap.error("多写了：" + " ".join(rest))
-    if cmd == "phone":
-        if a.delete:
-            if a.accounts or a.dir:
-                ap.error("phone --delete 不和账号、--dir 一起写")
-            args.update(action="delete", yes=a.yes)
-        else:
-            args["accounts"] = a.accounts
-            if a.dir:
-                args["dir"] = a.dir
-        timeout = 300.0
-    if cmd == "update":
-        args.update(action=a.action, restart=a.restart)
-        if a.action == "mirror" and a.mirror:
-            args["mirror"] = a.mirror
-        timeout = None if a.action == "install" else 120.0
-    if cmd == "dogpool":
-        args.update(action=a.action, yes=a.yes)
-        if a.action == "set":
-            members = []
-            for item in a.rest:
-                parts = item.split(":")
-                if len(parts) not in (2, 3) or not parts[1].isdigit() or (len(parts) == 3 and parts[2] != "hub"):
-                    ap.error(f"参加的号写成 账号:存档 或 账号:存档:hub（集卡号）：{item}")
-                members.append({"account": parts[0], "slot": int(parts[1]), "hub": len(parts) == 3})
-            args["members"] = members
-        elif a.action == "export":
-            args["want"] = _sets_or_exit(ap, a.rest)
-        elif a.rest:
-            ap.error("多写了：" + " ".join(a.rest))
-        timeout = 300.0
-    if cmd == "uid":
-        args["page"] = a.page
-    say = (lambda s: print(json.dumps({"note": s}, ensure_ascii=False))) if a.raw else print
+    if a.cmd == "open" and (code := _open(a.raw)) is not None:
+        return code
+    try:
+        cmd, args, timeout = COMMANDS[a.cmd][1](a)
+    except ValueError as exc:  # Usage，或者 键=值 写得不对
+        ap.error(str(exc))
+    say = (lambda s: print(raw({"note": s}))) if a.raw else print
     code = 0
     try:
         for obj in request(cmd, args, start=not a.no_start, timeout=timeout, say=say):
             if a.raw:
-                print(json.dumps(obj, ensure_ascii=False), flush=True)
+                print(raw(obj), flush=True)
             else:
                 human(a.cmd, obj)
                 sys.stdout.flush()
             if "error" in obj:
                 code = 1
     except NotReachable as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False) if a.raw else f"连不上主程序：{exc}")
+        print(raw({"error": str(exc)}) if a.raw else f"连不上主程序：{exc}")
         return 2
     except KeyboardInterrupt:
         return 130

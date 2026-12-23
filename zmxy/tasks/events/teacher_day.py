@@ -33,11 +33,7 @@ def _config():
 
 
 def _open(now: int) -> bool:
-    activity_id = state.num(_config().get("activityId"))
-    try:
-        return activity_id is not None and state.activity_open(activity_id, now)
-    except data.DataError:
-        return False
+    return state.config_open(_config(), now)
 
 
 def full_score(config) -> int | None:
@@ -61,19 +57,19 @@ def _answer_wait(ctx: TaskContext, seconds: float) -> None:
 @task(ID, "玄女的考验", writes={R_START, R_END}, group="活动", window=_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，没有执行")
     config = _config()
     activity_id = state.num(config.get("activityId"))
     if activity_id is None:
-        return TaskResult(ID, BLOCKED, "Teach 配置没有给出活动 id，未发送请求")
+        return TaskResult(ID, BLOCKED, "Teach 配置没有给出活动 id，没有执行")
     try:
         if not state.activity_open(activity_id, ctx.now):
             return TaskResult(ID, SKIPPED, "活动未开放")
     except data.DataError:
-        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，没有执行")
     score = full_score(config)
     if score is None:
-        return TaskResult(ID, BLOCKED, "Teach 表的满分、题数、每题分数对不上，未发送请求")
+        return TaskResult(ID, BLOCKED, "Teach 表的满分、题数、每题分数对不上，没有执行")
     limit, refused = free_attempts(ctx, ID, "玄女的考验", state.num(config.get("freeNum")), "teachFreeNum")
     if refused:
         return refused
@@ -95,7 +91,7 @@ def run(ctx: TaskContext) -> TaskResult:
         done += 1
         ctx.log(f"玄女的考验 {done}/{limit}（{score} 分）")
 
-    detail = f"已答题 {done} 次（每次 {score} 分）"
+    detail = f"答题 {done} 次（每次 {score} 分）"
     if why == "用户停止" and not done:
         return TaskResult(ID, SKIPPED, "用户停止，未开始答题")
     if why:

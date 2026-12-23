@@ -75,7 +75,7 @@ def settle_robot(ctx: TaskContext, start, season: dict) -> str:
         raise dungeon.Stop("人机数据格式不对，未结算")
     entity = robot.get("entityId") or state.find(robot, "entityId", depth=3)
     if entity in (None, ""):
-        raise dungeon.Stop("人机数据里没有 entityId，未结算（客户端结算要带它）")
+        raise dungeon.Stop("人机数据不全，没有结算（缺少 entityId，客户端结算要带它）")
     try:
         done = ctx.request(R_ROBOT, {"win": 1, "name": robot.get("name", ""), "entityId": entity})
     except p.AllianceError as exc:
@@ -237,7 +237,7 @@ def wait_match(ctx: TaskContext) -> tuple[str, online.Endpoint, dict]:
         elif route == CREATE:
             where = online.endpoint(body)
             if where is None:
-                raise dungeon.Stop("onCreateOnlineCopy 没有给出完整的 ip、port、instId")
+                raise dungeon.Stop("没拿到战斗服务器的地址（onCreateOnlineCopy：ip、port、instId）")
             return room, where, online.body(body) or {}
         elif route == LEAVE and room_id_of(body) != room:
             continue  # 上一局的对手离开旧等待房间（结算后才推到）：和这次匹配无关
@@ -436,7 +436,7 @@ def fight_human(ctx: TaskContext, uid: str, season: dict) -> str:
         ctx.engage(True)  # 匹配到真人了：从这里起点“停止”要问打完再停还是立即停
         seat = online.seat(info, int(uid), 1)
         if seat is None:
-            raise dungeon.Stop("onCreateOnlineCopy 没有给出本角色在 playerInfos 里唯一的位置，不进战斗服务器")
+            raise dungeon.Stop("认不出自己在房间里的位置，不进战斗（onCreateOnlineCopy.playerInfos）")
         seat = replace(seat, cg=online.client_cg(ctx.now))  # 客户端无条件发自己的 CurrCg（回放要求录像 cg == 回放者客户端的 cg）
         with ctx.open_team(where.host, where.port) as team:
             per = _enter_battle(ctx, team, where, uid, seat, room)
@@ -456,11 +456,11 @@ def fight_human(ctx: TaskContext, uid: str, season: dict) -> str:
         raise dungeon.Stop(f"真人对战中断：{exc}") from exc
     if finished is None:
         raise UncertainOutcome(
-            "真人局已提交 battleExit，但 30 秒内没有收到 onPVPFinish；结算结果未知，停止匹配，请核对游戏内积分和保护次数"
+            "真人局打完了，30 秒没等到结算，不再匹配，请登录游戏核对积分和保护次数（结算结果未知：已提交 battleExit，没有收到 onPVPFinish）"
         )
     if finished[0] == ABNORMAL:
         raise dungeon.Stop(
-            f"真人局收到 onCopyAbnormal（{str(online.inner(finished[1]))[:240]}），没有确认比赛结算；停止匹配并核对积分和保护次数"
+            f"真人局异常中断，没有确认比赛结算（onCopyAbnormal：{str(online.inner(finished[1]))[:240]}）；不再匹配，请登录游戏核对积分和保护次数"
         )
     done = online.inner(finished[1])
     absorb(season, done, True)  # 真人局我们一定是输；服务器结算推送带 pvpSeason 就以它为准
@@ -528,10 +528,10 @@ def run(ctx: TaskContext) -> TaskResult:
     try:
         why, incomplete = _matches(ctx, str(uid), season, notes)
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"已完成 {len(notes)} 场；{exc}") from exc
+        raise UncertainOutcome(f"打了 {len(notes)} 场；{exc}") from exc
     except match_start.Banned as ban:  # 逃跑禁赛：先做后面的任务，过几分钟再来（重跑时重读保护次数）
-        return ban.result(ID, f"已完成 {len(notes)} 场" if notes else "")
+        return ban.result(ID, f"打了 {len(notes)} 场" if notes else "")
     # 每一场的结果当场已经写过日志，这里只写场数
     status = SUBMITTED if notes and not incomplete else BLOCKED
     full = why == SPENT  # 今日保护次数用完：定时后面的场次不用再登录
-    return TaskResult(ID, status, f"完成 {len(notes)} 场；{why}" if notes else why, day_done=full)
+    return TaskResult(ID, status, f"打了 {len(notes)} 场；{why}" if notes else why, day_done=full)

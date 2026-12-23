@@ -24,7 +24,7 @@ class ReadDialog(Dialog):
     def load(self) -> None:
         app = self.app
         if app._busy(self.login.get("username", "")):
-            self._status("任务正在运行，请等它结束后再读取")
+            self._status(app._busy_why("任务正在运行，请等它结束后再读取"))
             return
         try:
             account = app.store.to_account(self.login, app._cookie_saver(self.login), self.slot)
@@ -55,4 +55,7 @@ class ReadDialog(Dialog):
         if kind == "err":
             self._status(f"读取失败：{value}")
             return
+        clean = self.edits() == self._start
         self._loaded(value)
+        if clean:  # 读出来的不算用户改的：关掉时不问要不要保存
+            self._start = self.edits()

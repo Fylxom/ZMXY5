@@ -13,9 +13,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 from .. import dungeon, quest, state
 from .. import protocol as p
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, TaskContext, TaskResult, UncertainOutcome, is_bag_full, task
+from ..logtext import fought, times
 from .events import festival
 from .rewards import dungeon_gate_open, dungeon_history, passed
 
@@ -110,22 +113,15 @@ def accept(ctx: TaskContext) -> TaskResult | None:
     fresh = [qid for qid in fresh_all if can_accept(ctx.info, qid)]
     left = accept_left(ctx.info) if fresh else 0
     if left is None:
-        return TaskResult(ID, BLOCKED, "服务器未返回 VIP 等级、日常接取上限或 everyDaySetting，无法确认今日可接数量，未接取")
-    got, failed = [], []
+        return TaskResult(ID, BLOCKED, "读不到今天能接几个日常任务（VIP 等级、接取上限、everyDaySetting），没有接")
+    asked = [] if ctx.stopped else fresh[:left]
     try:
-        for qid in fresh[:left]:
-            if ctx.stopped:
-                break
-            try:
-                quest.accept(ctx.request, qid)
-            except p.AllianceError as exc:
-                failed.append(f"{qid}({exc})")
-                continue
-            got.append(qid)
-            ctx.log(f"已接取日常任务 {len(got)}/{min(len(fresh), left)}")
+        replies = ctx.session.request_many(quest.R_ACCEPT, [{"qId": qid} for qid in asked])  # 互不相干，一起接
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"接取日常任务：已接 {len(got)} 个；{exc}") from exc
-    note = f"已接取日常任务 {len(got)} 个"
+        raise UncertainOutcome(f"接取日常任务：{len(asked)} 个一起接，不知道接到了哪些；{exc}") from exc
+    got = [qid for qid, r in zip(asked, replies) if not isinstance(r, Exception)]
+    failed = [f"{qid}({r})" for qid, r in zip(asked, replies) if isinstance(r, Exception)]
+    note = f"接了 {len(got)} 个日常任务"
     if len(quests) - len(fresh_all):
         note += f"，{len(quests) - len(fresh_all)} 个今天已接过"
     if len(fresh) > left:
@@ -144,7 +140,7 @@ class _Run:
     """日常任务本体的一次执行：记着今日强化石数量、每关打了几次、已结算的关卡。"""
 
     def __init__(self, ctx: TaskContext, opened: list[int], count: int | None, quests: dict[int, int], note: str,
-                 accepted: int = 0, accept_failed: bool = False) -> None:
+                 accepted: int = 0, accept_failed: bool = False, fresh: bool = True) -> None:
         self.ctx, self.opened, self.count, self.quests = ctx, opened, count, quests
         self.accepted = accepted
         self.accept_failed = accept_failed
@@ -153,7 +149,7 @@ class _Run:
         # 被顶号 / 背包满后接着做时从断点接着数，被打断的那一场也算一次（宁可少打，不让一关超过 2 次）
         done_before = dungeon.resume_done(ctx)
         self.prior = {mid: done_before.get(_tried_key(mid), 0) for mid in opened}
-        self.fresh = True  # ctx.info 的背包是不是刚读的（开头刷新过；领了日常奖励后就不是了）
+        self.fresh = fresh  # ctx.info 的背包是不是刚读的（开头重读过；领了日常奖励后就不是了）
         self.festival_stats, self.festival_items, festival_issue = festival.dungeon_bonuses(ctx, ID)
         self.parts: list[str] = []
         self.notes = [note] if note else []
@@ -162,9 +158,9 @@ class _Run:
         self.claimed, self.got, self.refused = "", 0, False  # 领取日常任务奖励的说明、领到几个、有没有被拒绝
 
     def result(self, status: str, why: str = "") -> TaskResult:
-        head = [f"今日万能强化石 {self.count}/{DAILY_LIMIT}"] if self.count is not None else []
-        settled = [f"已结算 {'、'.join(self.parts)}"] if self.parts else []
-        text = "；".join(x for x in (*self.notes, *head, *settled, why, self.claimed) if x)
+        head = [f"万能强化石 {self.count}/{DAILY_LIMIT}"] if self.count is not None else []
+        settled = [fought(times(Counter(self.parts)))] if self.parts else []
+        text = "；".join(x for x in (*settled, *head, self.claimed, why, *self.notes) if x)
         if self.refused or self.accept_failed:
             status = BLOCKED
         elif status == SKIPPED and (self.got or self.accepted):  # 副本没打成，但已有确认的接取或领奖
@@ -172,29 +168,22 @@ class _Run:
         return TaskResult(ID, status, text)
 
     def commit_ready(self, ready: list[int], rewards: dungeon.Gains, failed: list[str]) -> bool:
-        """逐个领奖，用户停止或背包满就不再往下领。返回背包是否满了。"""
+        """奖励一起领（成长之路同一条请求，2026-12-23 账号1 存档1 实测过 3 项一起领）；返回 False = 用户停止，没有领。"""
         ctx = self.ctx
+        if ctx.stopped:
+            return False
+        if not ready:
+            return True
+        self.fresh = False  # 奖励会进背包：之后要记关卡道具见证得先重新读
         try:
-            for qid in ready:
-                if ctx.stopped:
-                    break
-                self.fresh = False  # 奖励会进背包：之后要记关卡道具见证得先重新读
-                try:
-                    rewards.add(quest.commit(ctx.request, qid), ctx.session.drain_pushes())
-                except p.AllianceError as exc:
-                    failed.append(f"{qid}({exc})")
-                    if is_bag_full(exc) or ctx.session.bag_full:
-                        return True
-                    continue
-                self.got += 1
-                ctx.log(f"已领取日常任务奖励 {self.got}/{len(ready)}")
+            replies = ctx.session.request_many(quest.R_COMMIT, [{"qId": qid} for qid in ready])
         except UncertainOutcome as exc:
-            unresolved = max(0, len(ready) - self.got - len(failed))
-            progress = f"已确认领取 {self.got} 个日常任务奖励{dungeon.gain_note(rewards)}"
-            if unresolved:
-                progress += f"；另有 {unresolved} 个奖励结果未确认或未尝试"
-            raise UncertainOutcome(f"{progress}；{exc}") from exc
-        return False
+            raise UncertainOutcome(f"{len(ready)} 个日常任务奖励一起领，不知道领到了哪些；{exc}") from exc
+        good = [r for r in replies if not isinstance(r, Exception)]
+        rewards.add(good, ctx.session.drain_pushes())
+        self.got += len(good)
+        failed += [f"{qid}({r})" for qid, r in zip(ready, replies) if isinstance(r, Exception)]
+        return True
 
     def claim(self, expect: list[int]) -> None:
         """勾选的关打完就领已完成（状态 2）的日常任务奖励。expect：这次打过、应该已完成的任务。
@@ -221,17 +210,13 @@ class _Run:
             return
         ready = [q for q in self.quests.values() if status.get(q) == quest.READY]
         rewards, failed = dungeon.Gains(), []
-        bag_full = self.commit_ready(ready, rewards, failed)
-        unattempted = len(ready) - self.got - len(failed)
+        tried = self.commit_ready(ready, rewards, failed)
         waiting = sum(1 for q in self.quests.values() if status.get(q) == quest.DOING)
-        self.claimed = f"已领取日常任务 {self.got} 个奖励{dungeon.gain_note(rewards)}"
+        self.claimed = f"领了 {self.got} 个日常任务奖励{dungeon.gain_note(rewards)}"
         self.claimed += f"，{waiting} 个未完成" if waiting else ""
         self.claimed += f"，领取被拒绝：{'、'.join(failed)}" if failed else ""
-        if unattempted:
-            if bag_full:
-                self.claimed += f"，背包已满，尚有 {unattempted} 个奖励未尝试"
-            elif ctx.stopped:
-                self.claimed += f"，用户停止，尚有 {unattempted} 个奖励未领取"
+        if ready and not tried:
+            self.claimed += f"，用户停止，尚有 {len(ready)} 个奖励未领取"
         self.refused = bool(failed)
 
     def attempt(self, mid: int) -> tuple[int, str | None]:
@@ -270,14 +255,14 @@ class _Run:
         if stop and stop.endswith("已被用户停止"):
             return self.result(SUBMITTED if self.started or self.got or self.accepted else SKIPPED, "已被用户停止")
         if stop:
-            return self.result(BLOCKED, f"停止于 {stop}")
+            return self.result(BLOCKED, f"停在 {stop}")
         if not self.started and not self.got:
             if self.count is not None and self.count >= DAILY_LIMIT:
-                return self.result(SKIPPED, "已达今日强化石目标")
+                return self.result(SKIPPED, "今天的强化石拿够了")
             return self.result(SKIPPED, "没有可用的精英免费次数")
         if self.count is None:
-            return self.result(SUBMITTED, "未读到 everyDaySetting.eliteSweep，未补强化石")
-        return self.result(SUBMITTED, "已达今日强化石目标" if self.count >= DAILY_LIMIT else "免费次数已用完")
+            return self.result(SUBMITTED, "读不到今天得了几个万能强化石（everyDaySetting.eliteSweep），没有补")
+        return self.result(SUBMITTED, "今天的强化石拿够了" if self.count >= DAILY_LIMIT else "免费次数已用完")
 
     def top_up(self, mids: list[int]) -> TaskResult:
         """不够 4 个：勾选的关照原顺序再打一遍，还不够就从第一关起往后补；每关合计至多 2 次。"""
@@ -314,6 +299,19 @@ class _Run:
         return self.finish() if self.count is None else self.top_up(mids)
 
 
+def _latest(ctx: TaskContext, accepted: int) -> tuple[object, bool]:
+    """任务开头用的角色信息，和它是不是刚重新读的。照客户端用本地的：接取的回复、onQuestFinish 推送、副本回复里的
+    今日强化石会话都并进 ctx.info 了，不为看一眼进度重新登录。本地看不出刚接的任务在进行中，或缺任务列表 / 通关记录 / 强化石数量，才重读。
+    通关记录和背包不跟着变：本次刚解锁的关下次再算；关卡道具要用背包时另外重读（fresh=False）。"""
+    ctx.session.drain_ready_pushes(quest.PUSHES)  # 已到的任务推送并进本地（不等）
+    info = ctx.info
+    status = quest.status(info)
+    known = sum(1 for m in chosen(ctx) if (status or {}).get(quest_of().get(m), quest.FRESH) != quest.FRESH)
+    if status is None or known < accepted or stones_today(info) is None or not unlocked(info):
+        return ctx.refresh(), True
+    return info, False
+
+
 # recheck：被顶号后重跑，每一步都先重新读服务器——接取看任务状态（已接的不是“未接”）和今日已接数 dailyQuestCnt；
 # 打副本看任务状态（已完成的不重打）、今日强化石 eliteSweep、精英免费次数 dailyCount；领奖看任务状态（已领的不重领）。
 # 被打断的那一场精英如果开了房没结算，次数可能已扣、任务和强化石没涨：重跑会再用一次免费次数去完成同一个目标，
@@ -333,7 +331,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, status, f"{note}；{detail}" if note else detail)
 
     try:
-        info = ctx.refresh()  # 前面的任务（含接取）会改变进度，不能用登录时的快照
+        info, fresh = _latest(ctx, accepted)
     except p.AllianceError as exc:
         return early(BLOCKED, f"刷新角色状态失败，未开始日常副本或领奖：{exc}")
     opened = unlocked(info)
@@ -352,11 +350,11 @@ def run(ctx: TaskContext) -> TaskResult:
     pending = [m for m, q in quests.items() if status.get(q) == quest.DOING]
     ready = [q for q in quests.values() if status.get(q) == quest.READY]
     if not pending and not ready and count is None:
-        return early(BLOCKED, "服务器未返回 everyDaySetting.eliteSweep，无法确认今日万能强化石数量，未创建副本")
+        return early(BLOCKED, "读不到今天得了几个万能强化石（everyDaySetting.eliteSweep），未创建副本")
     if not mids and count >= DAILY_LIMIT:
         return early(SKIPPED, f"今日已获得 {count}/{DAILY_LIMIT} 个万能强化石，已达上限")
 
-    job = _Run(ctx, opened, count, quests, note, accepted, accept_failed)
+    job = _Run(ctx, opened, count, quests, note, accepted, accept_failed, fresh)
     completed = sum(status.get(q) in (quest.READY, quest.DONE) for q in quests.values())
     if completed:
         job.notes.append(f"{completed} 个日常任务已完成")

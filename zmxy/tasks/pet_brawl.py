@@ -110,24 +110,24 @@ def robot_match(ctx: TaskContext, msg) -> tuple[str, int | None]:
     结算（finish）客户端当成 onPetPVPFinish 处理，里面有 addPetBtlM 和 everyDaySetting。返回同 one_match。
     真机 2026-12-15（账号1 存档2，13:29，每局故意报输连打 5 场）：5 场全是人机，都在 matchStart 的响应里直接给
     {'pvpRobot': 1, 'copyId': 1000, 'dungeonId': 2000201}（不等推送）；一场约 10 秒；人机局报输结算 winType 0、addScore 0
-    （积分不掉），乱斗币照给输的那份（+5，到上限后 +0），failProtect 每场减 1。连败是不是配人机的条件没测出来（第 1 场就是人机）。"""
-    from . import pet_brawl_pve as pve  # 万兽秘境的座位（hps 顺序）和每局等待，真机验证过报赢能结算
+    （积分不掉），乱斗币照给输的那份（+5，到上限后 +0），failProtect 每场减 1。连败是不是配人机的条件没测出来（第 1 场就是人机）。
+    真机 2026-12-23（账号1 存档1，12:49）：每局开打前、上报前都不等，连打 3 场都正常结算、每场 +5，服务器记的乱斗币对得上；
+    一场从 9.7 秒变成 0.7 秒左右。failProtect 已经是 0 时也照给币。"""
+    from . import pet_brawl_pve as pve  # 万兽秘境的座位（hps 顺序），真机验证过报赢能结算
     cid = state.num(state.find(msg, "copyId", depth=2))
     if not is_robot(cid):
-        raise dungeon.Stop(f"匹配到人机，但 copyId={cid} 不是数据表里的人机局，未进入：{str(msg)[:200]}")
+        raise dungeon.Stop(f"匹配到人机，但认不出是哪一局，没有进（copyId={cid}：{str(msg)[:200]}）")
     ctx.log(f"灵宠乱斗：匹配到人机（copyId {cid}），每局直接报输")
     ctx.engage(True)
     try:
         ctx.request(R_PVE_ENTER, {"copyId": cid})
         for n in range(1, pve.ROUND_MAX + 1):
-            if not ctx.sleep(random.uniform(*pve.WAIT_DELAY), background=False) or ctx.stopped:
+            if not ctx.sleep(0, background=False) or ctx.stopped:  # 0 = 不等，只看有没有停止 / 断线
                 raise dungeon.Stop("已被用户停止")
             start = ctx.request(R_PVE_START, {})
             session = state.num(state.find(start, "session", depth=2))
             if session is None or session <= 0:
                 raise dungeon.Stop(f"人机第 {n} 局开打响应里没有 session，认不出座位，未上报：{str(start)[:200]}")
-            if not ctx.sleep(random.uniform(*pve.FIGHT_DELAY), background=False) or ctx.stopped:
-                raise dungeon.Stop("已被用户停止")
             body = {"btlResult": LOSE, "hps": pve.hps(session, round(random.uniform(*pve.HP_LEFT), 3))[::-1]}  # 自己 0，人机剩血
             reply = ctx.request(R_PVE_END, body)
             ctx.log(f"灵宠乱斗：人机第 {n} 局（session {session}）报输，响应 {str(reply)[:160]}")
@@ -412,7 +412,7 @@ class _Match:
                 return None
             self.room = str(state.find(b, "roomId", depth=3) or self.room)
             if not self.room:
-                raise dungeon.Stop("onPrepareCreateOnlineCopy 没有 roomId，无法继续")
+                raise dungeon.Stop("没拿到房间号，没法继续（onPrepareCreateOnlineCopy.roomId）")
             self.matched, self.ready_at = True, now + LOAD_DELAY
         elif route == STAGE:
             if not self.matched or not self.room:
@@ -709,7 +709,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return gate
     cap, got, uid = gate
     coins = [got]  # 每条日志前面都带上今日乱斗币，打完一场就更新
-    ctx = replace(ctx, log=lambda message, log=ctx.log: log(f"乱斗币 {coins[0]}/{cap}｜{message}"))
+    ctx = replace(ctx, log=lambda message, log=ctx.log: log(f"乱斗币 {coins[0]}/{cap}｜{message.removeprefix('灵宠乱斗：')}"))
     try:  # 先像客户端打开界面那样取一次信息（上阵宠物没选时服务器随机，不拦）
         pet = open_panel(ctx)
     except p.AllianceError as exc:
@@ -721,9 +721,9 @@ def run(ctx: TaskContext) -> TaskResult:
         while day.got < cap and day.play():
             pass
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"已打 {len(day.notes)} 场；{exc}") from exc
+        raise UncertainOutcome(f"打了 {len(day.notes)} 场；{exc}") from exc
     except match_start.Banned as ban:  # 逃跑禁赛：先做后面的任务，过几分钟再来（重跑时重读乱斗币）
-        return ban.result(ID, f"已打 {len(day.notes)} 场，今日乱斗币 {day.got}/{cap}" if day.notes else "")
+        return ban.result(ID, f"打了 {len(day.notes)} 场，今日乱斗币 {day.got}/{cap}" if day.notes else "")
     notes, why = day.notes, day.why
     note = f"打了 {len(notes)} 场，今日乱斗币 {day.got}/{cap}" + (f"（另有 {day.replays} 场对手中途退出或战斗异常没给币，已重开）" if day.replays else "")
     full = day.got >= cap

@@ -63,11 +63,7 @@ guard.free_then_paid(R_START, free_plays)
 
 
 def _open(now: int) -> bool:
-    activity_id = state.num(_config().get("activityId"))
-    try:
-        return activity_id is not None and state.activity_open(activity_id, now)
-    except data.DataError:
-        return False
+    return state.config_open(_config(), now)
 
 
 def _energy() -> dict[int, tuple[int, int]]:
@@ -221,38 +217,38 @@ def _play(ctx: TaskContext, config: dict, energy: dict, gains, mode: str) -> Rou
     return out
 
 
-MODE_NOTE = "求稳：平均分最高；冲高分：平均差不多，但更容易打出 800 以上（冲单局排行榜用）"
+MODE_NOTE = "求稳：平均分最高\n冲高分：平均差不多，更容易打出 800 以上，冲排行榜用"
 
 
 @task(ID, "三打白骨精", writes={R_START, R_MOVE, R_REWARD}, group="活动", window=_open,
       modes=solver.MODES, mode_default=solver.STABLE, mode_note=MODE_NOTE, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，没有执行")
     config = _config()
     activity_id = state.num(config.get("activityId"))
     if activity_id is None:
-        return TaskResult(ID, BLOCKED, "ThreeHitHelper 配置没有给出活动 id，未发送请求")
+        return TaskResult(ID, BLOCKED, "ThreeHitHelper 配置没有给出活动 id，没有执行")
     try:
         if not state.activity_open(activity_id, ctx.now):
             return TaskResult(ID, SKIPPED, "活动未开放")
     except data.DataError:
-        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，没有执行")
     free = state.num(config.get("challengeNum"))
     if free is None or not 1 <= free <= 5:
-        return TaskResult(ID, BLOCKED, "数据表没有给出三打白骨精的每日免费次数，未发送请求")
+        return TaskResult(ID, BLOCKED, "数据表没有给出三打白骨精的每日免费次数，没有执行")
     act = state.section(ctx.info, "eliminateAct")
     used = state.num(act.get("count", 0)) if act is not None else None
     if used is None or used < 0:
         # 再挑战和免费挑战是同一个请求，不确定今天用没用过就不发，免得花掉 200 点券
-        return TaskResult(ID, BLOCKED, "登录信息里没有 eliminateAct.count，确认不了今天的免费次数，未发送请求（再挑战要花点券）")
+        return TaskResult(ID, BLOCKED, "读不到今天的免费次数（eliminateAct.count），没有打（再挑战要花点券）")
     energy = _energy()
     if not solver.Rules(energy).base:
-        return TaskResult(ID, BLOCKED, "ThreeHitEnergy 数据表不可读，未发送请求")
+        return TaskResult(ID, BLOCKED, "ThreeHitEnergy 数据表不可读，没有执行")
 
     mode = ctx.options.get("mode") or solver.STABLE
     if mode not in dict(solver.MODES):
-        return TaskResult(ID, BLOCKED, f"不认识的选步档位 {mode!r}，未发送请求")
+        return TaskResult(ID, BLOCKED, f"不认识的选步档位 {mode!r}，没有执行")
     gains, notes, why = dungeon.Gains(), [], None
     left = free - used - ctx.session.spent[(ID,)]
     for n in range(max(left, 0)):

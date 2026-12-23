@@ -9,13 +9,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import re
 
-from .. import protocol as p, state
+from .. import protocol as p, servertime, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 
-_CN = timezone(timedelta(hours=8))
 R_ARENA = "scene.arenaHandler.applyFor"
 R_PET = "scene.petArenaHandler.applyFor"
 P1, P2 = "1p", "2p"
@@ -37,7 +36,7 @@ def in_apply_window(row, now: int | None) -> bool | None:
     start, end = _offset((row or {}).get("applyStartTime")), _offset((row or {}).get("applyEndTime"))
     if now is None or start is None or end is None:
         return None
-    here = datetime.fromtimestamp(now, _CN)
+    here = datetime.fromtimestamp(now, servertime.CN)
     point = here.weekday() * 86400 + here.hour * 3600 + here.minute * 60 + here.second
     return start <= point <= end if start <= end else point >= start or point <= end
 

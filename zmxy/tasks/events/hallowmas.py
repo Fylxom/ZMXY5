@@ -13,8 +13,9 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
 
-from ... import data, dungeon, protocol as p, quota, state
+from ... import data, dungeon, protocol as p, quota, servertime, state
 from ...core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
+from ...logtext import fought
 
 ID = "hallowmas"
 CRYSTAL = 101098027
@@ -80,7 +81,7 @@ def snapshot(ctx, ident):
     closed = state.num(other.get(str(ident), 0))
     if closed not in (0, 1):
         raise dungeon.Stop("万圣活动参与状态异常")
-    return count, closed, datetime.fromtimestamp(ctx.now, state._CN).date()
+    return count, closed, datetime.fromtimestamp(ctx.now, servertime.CN).date()
 
 
 class CrystalPicker:
@@ -117,7 +118,7 @@ def run(ctx: TaskContext) -> TaskResult:
         ident = activity_id()
         count, closed, day = snapshot(ctx, ident)
         if count == 11:
-            return TaskResult(ID, SKIPPED, "今日已确认获得11个水晶球")
+            return TaskResult(ID, SKIPPED, "今天的 11 个水晶球拿满了")
         if count == 10:
             raise dungeon.Stop("今日已达10个，魔女不再出现，无法补至11个")
         lv, _ = latest_level(ctx.info)
@@ -132,7 +133,7 @@ def run(ctx: TaskContext) -> TaskResult:
         while count < 11 and runs < MAX_RUNS:
             if ctx.stopped or ctx.winding:
                 status = BLOCKED if runs else SKIPPED
-                return TaskResult(ID, status, f"用户停止；今日水晶球{count}/11，已结算{runs}场")
+                return TaskResult(ID, status, f"用户停止；今日水晶球 {count}/11，打了 {runs} 场")
             lv, monster = latest_level(ctx.info)
             picker = CrystalPicker(count, monster)
             ctx.log(f"万圣活动：{lv.name}，今日水晶球{count}/11，第{runs + 1}场")
@@ -153,6 +154,6 @@ def run(ctx: TaskContext) -> TaskResult:
             count = fresh
         if count != 11:
             raise dungeon.Stop(f"已达单次{MAX_RUNS}场上限，今日水晶球{count}/11；请检查{lv.name}魔女掉落")
-        return TaskResult(ID, SUBMITTED, f"今日已确认获得11个水晶球；{lv.name}结算{runs}场")
+        return TaskResult(ID, SUBMITTED, f"今天的 11 个水晶球拿满了；{fought(f'{lv.name}×{runs}')}")
     except (dungeon.Stop, p.AllianceError, data.DataError) as exc:
-        return TaskResult(ID, BLOCKED, f"万圣活动停止：{exc}；已结算{runs}场")
+        return TaskResult(ID, BLOCKED, f"打了 {runs} 场；{exc}")

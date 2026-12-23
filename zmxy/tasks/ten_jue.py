@@ -21,7 +21,7 @@ from __future__ import annotations
 from .. import data, dungeon, online, protocol as p, state
 from . import team_room
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
-from ..taskdef import RECHECK
+from ..taskdef import WITNESS
 from ..online import R_ENTER, R_EXIT_BATTLE, R_EXIT_ROOM, R_LOADING, R_PREPARE, R_ROOM
 
 ID = "ten_jue"
@@ -30,7 +30,6 @@ R_REWARD = "scene.copyHandler.getHaloReward"
 SEAT_SCORE = 1000   # 每个席位的积分上限（HaloDungeon.seat1Integral）
 TIER = 3000  # 固定 3000 分
 MAX_RUNS = 5  # 次数输入框的上限
-WITNESS = "n" + RECHECK  # 断点里的见证：开这一场前的剩余奖励次数 haloRewardCnt
 
 
 @data.cached
@@ -62,7 +61,7 @@ def battle(ctx: TaskContext, room_id: str, dungeon_id: int, uid: str) -> None:
     created = ctx.wait_push("onCreateOnlineCopy", max(ctx.config.timeout, 20.0))
     where, info = online.endpoint(created), online.body(created) or {}
     if where is None:
-        raise p.AllianceError("onCreateOnlineCopy 没有给出完整的 ip、port、instId")
+        raise p.AllianceError("没拿到战斗服务器的地址（onCreateOnlineCopy：ip、port、instId）")
     live = state.num(info.get("copyType", info.get("dungeonId")))
     if live is not None and live != dungeon_id:
         raise p.AllianceError(f"动态副本关卡 {live} 与今天的十绝阵 {dungeon_id} 不一致")
@@ -93,7 +92,7 @@ def one_run(ctx: TaskContext, left: int, uid: str, gains: dungeon.Gains) -> int:
         raise dungeon.Stop(f"创建房间失败：{exc}") from exc
     room_id = team_room.created_room_id(room)
     if not room_id:
-        raise dungeon.Stop("创建房间的响应没有 roomId")
+        raise dungeon.Stop("开房后没拿到房间号（roomId）")
     try:
         battle(ctx, room_id, mid, uid)
     except p.AllianceError as exc:
@@ -147,7 +146,7 @@ def run(ctx: TaskContext) -> TaskResult:
     if isinstance(times, TaskResult):
         return times
     if times == 0:
-        return TaskResult(ID, SKIPPED, "次数留空，不执行")
+        return TaskResult(ID, SKIPPED, "次数是 0，不执行")
     resume = dungeon.resume_done(ctx)
     prior = resume.get("n", 0)  # 暂停前已打完的次数
     left = reward_left(ctx.info)
@@ -164,7 +163,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, SUBMITTED, "暂停前已经打完设置的次数")
     times -= prior
     if left is None:
-        return TaskResult(ID, BLOCKED, "服务器没有返回 haloRewardCnt（免费奖励剩余次数），未开房")
+        return TaskResult(ID, BLOCKED, "读不到免费奖励还剩几次（haloRewardCnt），没有开房")
     if left == 0:
         return TaskResult(ID, SKIPPED, "本周免费奖励次数已用完")
     gains, done, why = dungeon.Gains(), 0, None
@@ -188,8 +187,8 @@ def run(ctx: TaskContext) -> TaskResult:
             if left <= 0:
                 break
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"已完成 {done} 次；{exc}") from exc
-    note = f"十绝阵·勇气 {TIER} 分 完成 {done} 次，剩余奖励次数 {left}" + dungeon.gain_note(gains)
+        raise UncertainOutcome(f"打了 {done} 次；{exc}") from exc
+    note = f"打了 {done} 次（勇气 {TIER} 分），奖励次数还剩 {left}" + dungeon.gain_note(gains)
     if why:
         return TaskResult(ID, SUBMITTED if done else BLOCKED, f"{note}；{why}" if done else why)
     return TaskResult(ID, SUBMITTED, note)

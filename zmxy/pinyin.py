@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import ctypes
 import itertools
+import threading
 from functools import lru_cache
 
 # 字 -> 额外读音（ICU 的默认读音另外保留）
 ALT = {"重": ("chong",), "长": ("chang", "zhang")}
 _MAX_VARIANTS = 64  # 多音字组合上限
+_loading = threading.Lock()
 
 
 @lru_cache(maxsize=1)
-def _icu():
+def _load():
     try:
         lib = ctypes.WinDLL("icu.dll")
         lib.utrans_openU.restype = ctypes.c_void_p
@@ -28,6 +30,19 @@ def _icu():
         return (lib, handle) if handle and status.value <= 0 else None
     except (OSError, AttributeError):
         return None
+
+
+def _icu():
+    """(icu.dll, 转换器)，不可用 = None。只加载一次：后台正在加载就等它（lru_cache 自己不管这个，两个线程同时来会各加载一份）。"""
+    with _loading:
+        return _load()
+
+
+def preload() -> None:
+    """在后台先加载好：第一次加载要一百毫秒，放到敲第一个字时会卡一下。加载时放开 GIL，不卡界面。
+    后台只加载、不转换：同一个转换器不能两个线程同时用，转换只在界面线程做。"""
+    if not _load.cache_info().currsize:
+        threading.Thread(target=_icu, name="pinyin-load", daemon=True).start()
 
 
 @lru_cache(maxsize=None)

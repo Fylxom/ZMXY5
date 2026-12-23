@@ -1,6 +1,7 @@
 """联盟药园（定时页）：采摘、铲除、浇灌。全部离线。"""
 
 import copy
+import threading
 import unittest
 from unittest import mock
 
@@ -68,8 +69,14 @@ class World:
         return out
 
 
-@mock.patch.object(TaskContext, "sleep", lambda ctx, seconds, background=True: True)
+WAITS = []
+
+
+@mock.patch.object(TaskContext, "sleep", lambda ctx, seconds, background=True: WAITS.append(seconds) or not ctx.stopped)
 class GardenTests(unittest.TestCase):
+    def setUp(self):
+        WAITS.clear()
+
     def go(self, world, information=None, **kw):
         conn = Fake(world)
         return run("garden", conn, information if information is not None else info(world.used), **kw), conn
@@ -83,6 +90,77 @@ class GardenTests(unittest.TestCase):
         self.assertEqual(list(world.gardens[ME]), ["1"])  # 没成熟的不铲
         self.assertIn("采摘 经验瑶草", r.detail)
         self.assertIn("铲除 经验瑶草、经验瑶草", r.detail)
+
+    def everything(self):
+        return World({"0": soil(), "1": soil()}, {PAL: {"0": soil(finish=NOW + 30 * HOUR)}})
+
+    def test_success_never_waits(self):
+        r, conn = self.go(self.everything())
+        self.assertEqual((r.status, sum(WAITS)), ("submitted", 0), r.detail)
+        self.assertEqual([len(conn.bodies(n)) for n in (".pick", ".uproot", ".water")], [2, 2, 5])
+
+    def test_too_fast_waits_once_then_resends(self):
+        for name, wait in (("pick", 2), ("uproot", 0.5), ("water", 1)):
+            with self.subTest(name):
+                WAITS.clear()
+                world, seen = self.everything(), []
+
+                def handler(route, body, name=name, world=world, seen=seen):
+                    if route.endswith("." + name):
+                        seen.append(body)
+                        if len(seen) == 2:
+                            return "操作过快"
+                    return world(route, body)
+                conn = Fake(handler)
+                r = run("garden", conn, info())
+                self.assertEqual((r.status, [w for w in WAITS if w]), ("submitted", [wait]), r.detail)
+                self.assertEqual(seen[1], seen[2])  # 重发的是同一步
+                self.assertEqual((world.gardens[ME], world.used), ({}, 5))
+
+    def test_unfamiliar_refusal_is_resent_once_only_right_after_a_success(self):
+        for refused_at, sent in ((2, 3), (1, 1)):  # 第 2 棵被拒：等一会儿重发；第 1 棵就被拒：不是太快，停下
+            world, seen = self.everything(), []
+
+            def handler(route, body, world=world, seen=seen, refused_at=refused_at):
+                if route.endswith(".pick"):
+                    seen.append(body)
+                    if len(seen) == refused_at:
+                        return "没见过的说法"
+                return world(route, body)
+            r = run("garden", Fake(handler), info())
+            self.assertEqual((r.status, len(seen)), ("submitted" if sent == 3 else "blocked", sent), r.detail)
+
+    def test_too_fast_gives_up_after_the_limit(self):
+        world = self.everything()
+        world.refuse["pick"] = "请勿频繁操作"
+        r, conn = self.go(world)
+        self.assertEqual((r.status, len(conn.bodies(".pick")), sum(WAITS)), ("blocked", 4, 6), r.detail)
+
+    def test_stop_while_waiting_does_not_resend(self):
+        for name in ("pick", "water"):
+            stop, world = threading.Event(), World({"0": soil()} if name == "pick" else {}, {PAL: {"0": soil(finish=NOW + 30 * HOUR)}})
+
+            def handler(route, body, name=name, world=world, stop=stop):
+                if route.endswith("." + name):
+                    stop.set()
+                    return "操作过快"
+                return world(route, body)
+            conn = Fake(handler)
+            r = run("garden", conn, info(), stop=stop)
+            self.assertEqual((r.status, len(conn.bodies("." + name))), ("skipped", 1), r.detail)
+
+    def test_unknown_outcome_is_sent_once(self):
+        for name in ("pick", "uproot", "water"):
+            world = self.everything()
+
+            def handler(route, body, name=name, world=world):
+                if route.endswith("." + name):
+                    raise TimeoutError("请求频繁超时")
+                return world(route, body)
+            conn = Fake(handler)
+            with self.assertRaises(UncertainOutcome):
+                run("garden", conn, info())
+            self.assertEqual((len(conn.bodies("." + name)), sum(WAITS)), (1, 0))
 
     def test_waters_growing_allies_until_free_count_runs_out(self):
         world = World(pals={PAL: {"0": soil(finish=NOW + 30 * HOUR, water=3), "1": soil(finish=NOW + 30 * HOUR)}}, used=1)

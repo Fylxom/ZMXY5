@@ -1,18 +1,36 @@
 """秋枫盛典每日流程、在线等待和奖励领取的离线测试。"""
 
-import unittest
 import threading
+import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from zmxy import data, dungeon, protocol as p, quest, state
 from zmxy.core import Session, TaskContext, UncertainOutcome, load_tasks
 from zmxy.tasks import daily_quest
 from zmxy.tasks.events import festival
-from tests.support import Fake, new_session, run, ts
+from tests.support import activity_row, Fake, new_session, run, ts, with_rows
 
 
 NOW = ts(2026, 10, 13)
 FESTIVAL_IDS = (9554003, 9554004, 9554005)
+
+
+def task_row(ident, name, kind, target, goal):
+    return {"id": str(ident), "name": name, "taskType": kind, "targetId": target, "targetNum": goal, "nextTaskId": -1}
+
+
+# 盛典每季换一套编号，不开的时候表里可能没有：这里固定用秋枫盛典那一期的每日挑战。
+FESTIVAL_TABLES = {
+    "Activity": {2057: activity_row("2026/10/9", "2026/12/6")},
+    "HolidayWelfareHelper": {1: {"id": 1, "activityId": 2057, "activityTimeId": "2057", "oneHolidayMoney": 100, "levelMax": 70,
+                                 "initTask_1": "9554001;9554002;9554003;9554004;9554005;9554006"}},
+    "HolidayWelfareTask": {row["id"]: row for row in (
+        task_row(9554001, "在线", 27, "0", "900"), task_row(9554002, "使用关卡道具", 32, "1009;1010;1050", "2;2;2"),
+        task_row(9554003, "连击数", 33, "0", "15"), task_row(9554004, "击败怪物", 40, "0", "36"),
+        task_row(9554005, "使用法宝", 34, "0", "3"), task_row(9554006, "炼丹炉炼制", 28, "0", "1"))},
+    "HolidayWelfare": {1001: {"id": 1001, "levelType": 1, "subType": "-1"}},  # 1 级没有奖励
+}
 
 
 def festival_info(statuses):
@@ -23,17 +41,20 @@ def festival_info(statuses):
     }
 
 
-try:
-    data.path_of("HolidayWelfareHelper")
-except data.DataError:
-    HAS_FESTIVAL_TABLES = False
-else:
-    HAS_FESTIVAL_TABLES = True
+class FestivalTitleTests(unittest.TestCase):
+    def test_title_follows_the_activity_table(self):
+        """2026-12-23 用户反馈：游戏已经是霜华盛典，程序里还叫秋枫盛典。"""
+        from zmxy import taskdef
+        self.addCleanup(taskdef.named_tasks)
+        for name, want in (("2026霜华盛典", "霜华盛典"), ("2027年新春盛典", "新春盛典"), ("", "盛典"), (None, "盛典")):
+            with mock.patch.object(state, "row", side_effect=lambda table, ident, name=name: {"activityId": 9, "name": name}):
+                self.assertEqual(taskdef.named_tasks()[festival.ID].title, want)
+        with mock.patch.object(state, "row", side_effect=data.DataError("没有表")):
+            self.assertEqual(taskdef.named_tasks()[festival.ID].title, "盛典")
 
 
 class FestivalWindowTests(unittest.TestCase):
     def test_window_uses_helper_activity_without_requiring_weekly_snapshot(self):
-        # 窗口路由单测使用独立配置，不依赖9月旧快照是否包含10月活动。
         for is_open in (True, False):
             with mock.patch.object(state, "row", return_value={"activityId": 2057}) as row, \
                  mock.patch.object(state, "activity_open", return_value=is_open) as window:
@@ -48,8 +69,12 @@ class FestivalWindowTests(unittest.TestCase):
             window.assert_not_called()
 
 
-@unittest.skipUnless(HAS_FESTIVAL_TABLES, "测试快照尚未包含秋枫盛典表")
 class FestivalTests(unittest.TestCase):
+    def setUp(self):
+        tables = with_rows(**FESTIVAL_TABLES)
+        tables.start()
+        self.addCleanup(tables.stop)
+
     def test_dungeon_runner_uses_daily_main_elite_priority(self):
         session = Session(p.ClientConfig(uid=1, username="u"))
         session.bind(load_tasks()[festival.ID])
@@ -108,7 +133,7 @@ class FestivalTests(unittest.TestCase):
             result = run("festival", conn, festival_info(current), now=NOW, tasks=("festival",))
 
         self.assertEqual(result.status, "submitted", result.detail)
-        self.assertTrue(result.todo)
+        self.assertEqual(result.todo, "")  # 没完成的目标在在线阶段（最后一步）才提醒
         self.assertEqual(conn.sent, [])
         run_level.assert_called_once()
         self.assertIs(run_level.call_args.args[1], first_main)
@@ -227,15 +252,12 @@ class FestivalTests(unittest.TestCase):
             "return_3": "三品回元露",
             "gem_all": "全部宝石",
         })
-        gem = next((row for row in state.table_rows("Compose") if state.num(row.get("label")) == 46), None)
-        if gem is not None:
-            self.assertEqual(festival._compose_category(gem), "gem_all")
+        gem = next(row for row in state.table_rows("Compose") if state.num(row.get("label")) == 46)
+        self.assertEqual(festival._compose_category(gem), "gem_all")
 
     def test_daily_non_battle_targets_use_client_routes(self):
         helper = state.row("HolidayWelfareHelper", festival.HELPER_ID)
-        page_ids = festival._open_task_ids(helper, NOW) if helper else []
-        rows = {ident: state.row("HolidayWelfareTask", ident) for ident in page_ids}
-        rows = {ident: row for ident, row in rows.items() if row is not None}
+        rows = {ident: state.row("HolidayWelfareTask", ident) for ident in festival._open_task_ids(helper, NOW)}
         action_rows = {
             state.num(row.get("taskType")): (ident, row)
             for ident, row in rows.items()
@@ -246,11 +268,8 @@ class FestivalTests(unittest.TestCase):
             prop_type, ident = state.num(row.get("propType")), state.num(row.get("id"))
             if prop_type in (1009, 1010, 1050) and state.num(row.get("isBattle")) == 1 and ident is not None:
                 props.setdefault(prop_type, ident)
-        if set(action_rows) != {28, 32} or set(props) != {1009, 1010, 1050}:
-            self.skipTest("当前测试表缺少每日非战斗目标或关卡消耗品")
-        item_row = state.row("Compose", 1)
-        if not item_row or item_row.get("consume_type") != "item":
-            self.skipTest("当前测试表缺少一品回元露普通配方")
+        self.assertEqual((set(action_rows), set(props)), ({28, 32}, {1009, 1010, 1050}))
+        self.assertEqual(state.row("Compose", 1)["consume_type"], "item")  # 一品回元露的普通配方
 
         current = {ident: quest.DONE for ident in rows}
         current[action_rows[28][0]] = quest.DOING
@@ -296,16 +315,13 @@ class FestivalTests(unittest.TestCase):
             return session.info
 
         with mock.patch.object(Session, "refresh", refresh):
-            result = run(
-                "festival",
-                conn,
-                info(),
-                options={"items": list(props.values()), "compose": ["return_1"]},
-                now=NOW,
-                tasks=("festival",),
-            )
+            go = lambda stage: run("festival", conn, info(), options={"items": list(props.values()), "compose": ["return_1"]},
+                                   now=NOW, tasks=("festival",), stage=stage)
+            result = go(False)
+            self.assertEqual(conn.bodies("commitQuest"), [])  # 本体只做目标，领奖都在在线阶段
+            claimed = go(True)
 
-        self.assertEqual(result.status, "submitted", result.detail)
+        self.assertEqual((result.status, claimed.status), ("submitted", "submitted"), result.detail + claimed.detail)
         start = conn.routes().index("createSinglePlayerCopy")  # 合成在前，之后只剩关卡道具目标，走主线兜底
         self.assertEqual(conn.routes()[start:start + needed_uses + 2],
                          ["createSinglePlayerCopy", *(["useItem"] * needed_uses), "finishSingleCopy"])
@@ -345,8 +361,7 @@ class FestivalTests(unittest.TestCase):
         with mock.patch.object(Session, "refresh", return_value=info):
             result = run("festival", conn, info, now=NOW, tasks=("daily_quest", "festival"))
 
-        self.assertEqual(result.status, "skipped")
-        self.assertTrue(result.todo)
+        self.assertEqual((result.status, result.todo), ("skipped", ""))
         self.assertEqual(conn.sent, [])
 
 
@@ -772,3 +787,20 @@ class FestivalClaimReadTests(unittest.TestCase):
 
     def test_reply_without_status_reads_after_each_claim(self):
         self.assertEqual(self._claim(False), 3)
+
+
+class FestivalStopTests(unittest.TestCase):
+    def result(self, stopped, composed=False):
+        job = SimpleNamespace(maxed=False, composed=composed, fallback_used=False, reused=None, gains=dungeon.Gains(),
+                              issues=[], ctx=SimpleNamespace(stopped=stopped))
+        return festival._Run.action_result(job)
+
+    def test_partial_stop_is_blocked_and_nothing_done_is_skipped(self):
+        self.assertEqual(self.result(True, composed=True).status, "blocked")
+        self.assertIn("炼丹炉已炼制", self.result(True, composed=True).detail)
+        self.assertEqual(self.result(True).status, "skipped")
+        self.assertEqual(self.result(False, composed=True).status, "submitted")
+
+
+if __name__ == "__main__":
+    unittest.main()

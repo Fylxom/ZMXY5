@@ -3,12 +3,14 @@
 对照客户端 ``modules/garden``（``GardenProxy`` / ``GardenSoilView``）：
 
 * ``getGardenInfo {}`` → ``garden {uid, serverTime, protectEndTime, soil{地块号: {plantId, finishTime, pickNum, wateringNum…}}}``，时间都是毫秒。
-* 采摘 ``pick``：成熟（``finishTime`` ≤ ``serverTime``）且 ``pickNum == 0``（客户端“一键采摘” ``allPicks``），间隔 2 秒。
-* 铲除 ``uproot``：成熟且 ``pickNum > 0``（客户端“一键清除” ``clearDatas`` 不勾“含种子”），间隔 0.5 秒；没成熟的不铲。
+* 采摘 ``pick``：成熟（``finishTime`` ≤ ``serverTime``）且 ``pickNum == 0``（客户端“一键采摘” ``allPicks``）。
+* 铲除 ``uproot``：成熟且 ``pickNum > 0``（客户端“一键清除” ``clearDatas`` 不勾“含种子”）；没成熟的不铲。
   **铲掉以后那棵上还没成熟的果子（要用琼浆催的）就没了**，要催的请先在游戏里催完。
 * 浇灌 ``water``：只能浇别人的（自己药园的菜单里没有这一项）。今日剩余 = ``Garden[1].wateringFreeNum`` − ``everyDaySetting.wateringFreeNum``；
   盟友来自 ``getLeagueInfo`` 的 ``users``，``getGardenSimpleInfo {uids}`` 里有没成熟植物的才进去看（``getFriendGardenInfo {uid}``）；
   开着能量罩的不能浇（“有能量罩保护无法浇灌”），每棵最多浇到 ``GardenPlant.wateringNum`` 次。
+* 每一步之间不等（客户端一键采摘隔 2 秒、一键清除隔 0.5 秒是它自己的定时器，不等回复）；只有被服务器明确拒绝（没执行）
+  才等一会儿重发（``may_resend``）。
 
 三个写请求的请求体都是客户端的 ``removeCdParam`` + ``targetId``：``{plantId, soilIndex, ticket, targetId}``。``ticket`` 是“立即成熟”的点券数，
 只有 ``matureWithTicket`` 用得上（那条路由不声明，守卫也会拦）；这里一律填 0。客户端浇灌时这个字段不是 0，服务器认不认 0 **没在真机上验证**。
@@ -19,11 +21,12 @@
 
 from __future__ import annotations
 
+from itertools import count
 from typing import Any, Callable, Mapping
 
 from .. import daycut, dungeon, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
-from .rewards import with_idle_error
+from .rewards import may_resend, with_idle_error
 
 ID = "garden"
 R_INFO = "scene.gardenHandler.getGardenInfo"
@@ -35,6 +38,7 @@ R_FRIEND = "scene.gardenHandler.getFriendGardenInfo"
 WATER_KEY = "wateringFreeNum"
 MAX_VISITS = 30   # 一次最多进几个盟友的药园
 MAX_REFUSED = 3   # 浇灌被拒绝几次就不再试
+WAITS = {R_PICK: 2, R_UPROOT: 0.5, R_WATER: 1}  # 被拒后等几秒重发，见 may_resend
 
 
 class _Halt(Exception):
@@ -46,12 +50,22 @@ class _Halt(Exception):
 
 
 def _wait(ctx: TaskContext, seconds: float, action: str) -> str | None:
-    """停止或连接中断时不再发送下一步请求。"""
+    """停止或连接中断时不再发送下一步请求。seconds=0：不等，只检查。"""
     if ctx.sleep(seconds):
         return None
     if ctx.stopped:
         return "已被用户停止"
     return with_idle_error(ctx, f"{action}后等待时连接中断")
+
+
+def _again(ctx: TaskContext, exc: p.AllianceError, tries: int, rushed: bool, route: str, action: str) -> bool:
+    """被拒（没执行）：该重发就等一会儿，返回 True；不该重发、重发够了返回 False。"""
+    if not may_resend(exc, tries, rushed):
+        return False
+    ctx.log(f"{action}被拒：{exc}（没有执行），{WAITS[route]:g} 秒后重发")
+    if reason := _wait(ctx, WAITS[route], f"{action}被拒"):
+        raise _Halt(reason)
+    return True
 
 
 def garden_of(response: Any) -> Mapping[str, Any] | None:
@@ -89,7 +103,7 @@ def _act(ctx: TaskContext, route: str, garden: Mapping[str, Any], index: int, so
     return response
 
 
-def _tend_ripe(ctx: TaskContext, garden: Mapping[str, Any], route: str, verb: str, pause: float, wanted: Callable[[Mapping[str, Any]], bool],
+def _tend_ripe(ctx: TaskContext, garden: Mapping[str, Any], route: str, verb: str, wanted: Callable[[Mapping[str, Any]], bool],
                problem: Callable[[Mapping[str, Any], int], str | None], done: list[str], gains: dungeon.Gains | None = None) -> Mapping[str, Any]:
     """按地块号处理成熟且 wanted(地块) 的植物，返回最新的药园；problem(新药园, 地块号) 给出结果对不上的说明。"""
     for index in sorted(soils(garden)):
@@ -99,14 +113,17 @@ def _tend_ripe(ctx: TaskContext, garden: Mapping[str, Any], route: str, verb: st
         if ctx.stopped:
             raise _Halt("已被用户停止")
         name = plant_name(soil)
-        try:
-            garden = garden_of(_act(ctx, route, garden, index, soil, gains))
-        except p.AllianceError as exc:
-            raise _Halt(f"{verb}{name}被拒绝：{exc}") from exc
+        for tries in count():
+            try:
+                garden = garden_of(_act(ctx, route, garden, index, soil, gains))
+                break
+            except p.AllianceError as exc:
+                if not _again(ctx, exc, tries, bool(done), route, f"{verb}{name}"):
+                    raise _Halt(f"{verb}{name}被拒绝：{exc}") from exc
         if issue := problem(garden, index):
             raise _Halt(f"{verb}{name}后{issue}")
         done.append(name)
-        if reason := _wait(ctx, pause, f"{verb}{name}"):
+        if reason := _wait(ctx, 0, f"{verb}{name}"):
             raise _Halt(reason)
     return garden
 
@@ -119,8 +136,8 @@ def tend(ctx: TaskContext, garden: Mapping[str, Any], gains: dungeon.Gains, pick
     def still_there(g: Mapping[str, Any], index: int) -> str | None:
         return "地块上还有植物" if index in soils(g) else None
 
-    garden = _tend_ripe(ctx, garden, R_PICK, "采摘", 2, lambda s: state.num(s.get("pickNum")) == 0, not_picked, picked, gains)
-    _tend_ripe(ctx, garden, R_UPROOT, "铲除", 0.5, lambda s: (state.num(s.get("pickNum")) or 0) > 0, still_there, removed)
+    garden = _tend_ripe(ctx, garden, R_PICK, "采摘", lambda s: state.num(s.get("pickNum")) == 0, not_picked, picked, gains)
+    _tend_ripe(ctx, garden, R_UPROOT, "铲除", lambda s: (state.num(s.get("pickNum")) or 0) > 0, still_there, removed)
 
 
 def water_left(ctx: TaskContext, info: Any = None) -> int | None:
@@ -168,7 +185,7 @@ class _Watering:
 
     def soil(self, garden: Mapping[str, Any], index: int) -> Mapping[str, Any]:
         """把一块地浇到次数用完、浇满或被拒绝，返回最新的药园（下一块地要用）。"""
-        ctx = self.ctx
+        ctx, tries = self.ctx, 0
         while self.left > 0 and not ctx.stopped:
             soil = soils(garden).get(index)
             cap = state.num((state.row("GardenPlant", soil.get("plantId")) or {}).get("wateringNum")) if soil else None
@@ -181,6 +198,12 @@ class _Watering:
                 with ctx.session.claim((ID,)):  # 先占用：请求发出后可能已经用掉；服务器明确拒绝才退回
                     response = _act(ctx, R_WATER, garden, index, soil)
             except p.AllianceError as exc:
+                try:
+                    if _again(ctx, exc, tries, self.done > 0, R_WATER, f"浇灌{plant_name(soil)}"):
+                        tries += 1
+                        continue
+                except _Halt as halt:
+                    raise _Halt(str(halt), watered=self.done) from exc
                 self.refused += 1
                 ctx.log(f"浇灌{plant_name(soil)}被拒绝：{exc}")
                 return garden
@@ -189,13 +212,13 @@ class _Watering:
             garden = garden_of(response)
             if (state.num(soils(garden).get(index, {}).get("wateringNum")) or 0) <= before:
                 raise _Halt(f"浇灌{plant_name(soil)}后浇灌次数没有增加", watered=self.done)
-            self.done += 1
+            self.done, tries = self.done + 1, 0
             fresh = water_left(ctx, response) if state.daily(response) is not None else None
             # 客户端只覆盖回执中出现的每日字段；局部回执可能带有
             # everyDaySetting 却不含 wateringFreeNum，不能让默认 0 把剩余次数重置。
             # 每次已确认浇灌至少扣 1；服务端快照只可进一步减少剩余次数。
             self.left = self.left - 1 if fresh is None else max(0, min(self.left - 1, fresh))
-            if reason := _wait(ctx, 1, f"浇灌{plant_name(soil)}"):
+            if reason := _wait(ctx, 0, f"浇灌{plant_name(soil)}"):
                 raise _Halt(reason, watered=self.done)
         return garden
 
@@ -280,7 +303,7 @@ def run(ctx: TaskContext) -> TaskResult:
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"读不到药园：{exc}")
     if garden is None:
-        return TaskResult(ID, BLOCKED, "药园响应里没有 garden / serverTime，未执行")
+        return TaskResult(ID, BLOCKED, "读不到药园的状态，没有动（缺少 garden、serverTime）")
     gains, parts, stop, note = dungeon.Gains(), [], None, ""
     picked: list[str] = []
     removed: list[str] = []
@@ -292,11 +315,11 @@ def run(ctx: TaskContext) -> TaskResult:
         stop = str(exc)
         watered = exc.watered
         if watered:
-            note = f"已浇灌 {watered} 次"
+            note = f"浇灌 {watered} 次"
     except UncertainOutcome as exc:
         raise UncertainOutcome(f"药园操作结果未知，请登录游戏核对；{exc}") from exc
     if picked:
-        parts.append("采摘 " + "、".join(picked) + (f"（{gains.text()}）" if gains.items else ""))
+        parts.append("采摘 " + "、".join(picked) + dungeon.gain_note(gains))
     if removed:
         parts.append("铲除 " + "、".join(removed))
     if note:
@@ -304,7 +327,7 @@ def run(ctx: TaskContext) -> TaskResult:
     summary, did = "；".join(parts), picked or removed or watered
     if stop:
         status = BLOCKED if did or stop != "已被用户停止" else SKIPPED
-        return TaskResult(ID, status, f"{summary + '；' if summary else ''}停止于 {stop}")
+        return TaskResult(ID, status, f"{summary + '；' if summary else ''}停在 {stop}")
     if ctx.stopped:
         return TaskResult(ID, BLOCKED if did else SKIPPED, summary or "用户停止，未处理药园")
     if not (picked or removed):

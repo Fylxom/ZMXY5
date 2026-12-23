@@ -59,7 +59,7 @@ class RunnerTests(unittest.TestCase):
     def run_tasks(self, specs, day=None):
         registry = {sp.id: sp for sp in specs}
         acc = core.Account("a", p.ClientConfig(uid=1, username="u"), tuple(registry))
-        with mock.patch("zmxy.session.Session", self.FakeSession), mock.patch("zmxy.runner.load_tasks", return_value=registry):
+        with mock.patch("zmxy.session.Session", self.FakeSession), mock.patch("zmxy.taskdef.load_tasks", return_value=registry):
             return core.run_account(acc, day=day)
 
     def test_tasks_after_midnight_are_skipped_except_overnight(self):
@@ -103,10 +103,10 @@ class RunLevelTests(unittest.TestCase):
             made.append(session.now)
             session.now += step
 
-        with mock.patch.object(dungeon, "_lock_reason", return_value=None), \
+        with mock.patch.object(dungeon, "lock_reason", return_value=None), \
              mock.patch.object(dungeon.quota, "of", return_value=quota.Quota(("k",), 10)), \
              mock.patch.object(dungeon, "first_card_is_free", return_value=True), \
-             mock.patch.object(dungeon, "_attempt", side_effect=attempt):
+             mock.patch.object(dungeon, "play", side_effect=attempt):
             done, why = dungeon.run_level(ctx, lv, 10, dungeon.Gains())
         return done, why, made
 

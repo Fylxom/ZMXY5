@@ -6,13 +6,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from . import protocol as p
+from .checks import whole
 
 if TYPE_CHECKING:
-    from .session import TaskContext
+    from .context import TaskContext
 
 # ---------------------------------------------------------------- 结果类型
 
@@ -22,13 +23,14 @@ SUBMITTED, SKIPPED, BLOCKED, ERROR, UNCERTAIN = (
 PAUSED = "paused"  # 需要用户处理后继续（如背包满）：停掉本次所有任务，断点保存，点“继续”从这里接着跑
 FORCE_STOP_HINT = "已强制停止（用户确认）：正在进行的操作结果未知，请登录游戏核对"
 BAG_FULL_HINT = "背包空间不足，已停止所有任务，请清理背包后点「继续」"
-BAG_FULL_WORDS = ("背包空间不足", "背包不足", "背包已满", "背包满", "背包容量不足", "物品栏已满", "道具栏已满")
+BAG_FULL_WORDS = ("背包空间不足", "背包不足", "背包已满", "背包满", "背包容量不足", "物品栏已满", "道具栏已满",
+                  "背包格子")  # “请预留1个材料背包格子”：2026-12-23 账号1 存档1 噩梦翻牌真机见到
 KICK_WORDS = ("服务器踢出了当前会话", "Pomelo 连接尚未完成握手")  # 被顶号后：先收到踢出包，之后再发请求就是“尚未完成握手”
 PROGRESS = "progress"  # 仅用于 emit 的实时进度，不是任务的最终结果，不会出现在 run_account 的返回值里
 TODO = "todo"  # 待处理：要用户自己去做的事（如换采集材料）。只是日志里的提醒行，不是任务结果，不暂停、不影响后面的任务（见 TaskResult.todo）
 STATUS_LABEL = {  # 状态的中文名：电脑界面（日志、定时记录、控制接口）和手机执行器（run.py）共用
     "progress": "进行中", "submitted": "已完成", "skipped": "跳过",
-    "blocked": "已阻止", "error": "出错", "uncertain": "结果未知", "info": "信息", "paused": "已暂停", "todo": "待处理",
+    "blocked": "没做完", "error": "出错", "uncertain": "结果未知", "info": "信息", "paused": "已暂停", "todo": "待处理",
 }
 
 
@@ -40,7 +42,14 @@ def is_kicked(text: object) -> bool:
     return any(w in str(text) for w in KICK_WORDS)
 
 
+def is_buy_cooldown(exc: object) -> bool:
+    """商店说“购买 CD 中，请稍后再试”：等几秒再买就行，没有买成。"""
+    text = str(exc).casefold().replace(" ", "")
+    return "购买cd中" in text and "请稍后再试" in text
+
+
 RECHECK = "?left"  # 断点进度里的“见证”键后缀：{关卡 id}?left = 开这一场之前服务器还剩几次（见 dungeon.run_level）
+WITNESS = "n" + RECHECK  # 不分关卡的任务用的见证：开这一次（场）之前服务器还剩几次
 KICK_RECHECK_HINT = "被顶号时这一场有没有算数，点「继续」后按服务器上的剩余次数自动判断（少了 = 算数，不重打；没少 = 重打）"
 
 
@@ -128,6 +137,26 @@ class Pick:
     text: bool = False                                        # 自由文本输入框；items 仅为保持 Pick 的统一接口
     integer: bool = False                                     # number 输入框只接受整数
 
+    def bad_number(self, value: Any) -> str | None:
+        """数字输入框里填的不对 → 提示文字；没填、不是数字输入框 = None。"""
+        if self.number is None or _blank(value):
+            return None
+        low, high = self.number
+        good = whole(value) if self.integer else isinstance(value, (int, float)) and not isinstance(value, bool)
+        return None if good and low <= value <= high else f"{self.label}请填 {low:g}–{high:g} 的{'整数' if self.integer else '数字'}，或留空"
+
+    def bad_item(self, value: Any, cfg: Mapping[str, Any]) -> str | None:
+        """下拉 / 方块里选了没有的项 → 提示文字；没选、不是选择行 = None。cfg：这个存档的设置。"""
+        if self.number is not None or self.text or _blank(value):
+            return None
+        values = [x for x, _ in self.items(cfg)]
+        if not values:  # 列表还不知道（没读过角色信息；手机上没有界面给的徒弟目录）：说不清对不对，不拦
+            return None
+        if self.single and not self.in_grid:
+            return None if value in values else f"{self.label}没有这一项：{value}（choices 看能选的）"
+        bad = [x for x in (value if isinstance(value, list) else [value]) if x not in values]
+        return f"{self.label}没有这些：{'、'.join(map(str, bad))}（choices 看能选的）" if bad else None
+
 
 @dataclass(frozen=True)
 class Choices:
@@ -144,10 +173,9 @@ class Choices:
     picks: tuple[Pick, ...] = ()                 # 网格下面的附加选择行
     load: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None  # 对话框“读取”按钮：登录后由角色信息算出要存进账号 profile 的内容
     cols: int = 5                                # 网格每行几个方块
-    toggles_left: bool = False                   # 开关靠左紧贴网格下方（默认靠右）
     caption: str = ""                            # 网格上方的小标题
     limit: int = 0                               # 最多选几个；1 = 单选（点另一个会替换），0 = 不限
-    note: str = ""                               # 附加选择行下面的一行说明（如推荐值）
+    note: str = ""                               # 附加选择行下面的说明（如推荐值）；“某个开关的文字：……”开头的一行写到那个开关下面
     pick_total: int = 0                          # 数字型单选行的总和上限（0 = 不限）
     mode_inside: bool = False                    # 任务的 modes 不放在行上，放进对话框里选（世界Boss 的低 / 中 / 高）
     extra: tuple[str, str] = ()                  # 对话框里多一个按钮：(文字, 主窗口上的方法名)，点了调 方法(对话框)
@@ -161,18 +189,22 @@ class Choices:
     def times_label(self) -> str:
         return "次数" if self.items is None else f"每{self.noun}次数"
 
+    def toggle_states(self, opt: Mapping[str, Any]) -> dict[str, bool]:
+        """各开关现在开没开：没存过用默认值。"""
+        defaults = dict(self.toggle_defaults)
+        return {k: bool(opt.get(k, defaults.get(k, False))) for k, _ in self.toggles}
+
     def grid(self, opt: Mapping[str, Any]) -> list[tuple[Any, str]]:
-        """网格现在有哪些格子：网格随开关变的，按 opt 里的开关（没存过用默认值）。"""
+        """网格现在有哪些格子：网格随开关变的，按 opt 里的开关。"""
         if self.toggle_items is not None:
-            defaults = dict(self.toggle_defaults)
-            return self.toggle_items({k: bool(opt.get(k, defaults.get(k, False))) for k, _ in self.toggles})
+            return self.toggle_items(self.toggle_states(opt))
         return self.items() if self.items is not None else []
 
     def over_total(self, opt: Mapping[str, Any]) -> str | None:
         """数字型单选行加起来超了 pick_total：返回提示文字（选择框里点选时也用它挡）。没填的行按它的默认值算。"""
         if not self.pick_total:
             return None
-        total = sum(v for pk in self.picks if not pk.in_grid and _whole(v := opt.get(pk.key, pk.default)))
+        total = sum(v for pk in self.picks if not pk.in_grid and whole(v := opt.get(pk.key, pk.default)))
         return f"三条船合计最多 {self.pick_total} 次" if total > self.pick_total else None
 
     def validate(self, opt: Mapping[str, Any], cfg: Mapping[str, Any], only: set[str] | None = None) -> str | None:
@@ -183,61 +215,48 @@ class Choices:
             return only is None or key in only
 
         if self.times and asked("times") and not _times_ok(opt.get("times"), self.times_max):
-            return f"{self.times_label()}请填 0–{self.times_max} 的整数（0 或留空不执行）"
-        for pk in self.picks:
-            if pk.number is None or not asked(pk.key):
-                continue
-            v, (low, high) = opt.get(pk.key), pk.number
-            kind_ok = _whole(v) if pk.integer else isinstance(v, (int, float)) and not isinstance(v, bool)
-            if not _blank(v) and not (kind_ok and low <= v <= high):
-                return f"{pk.label}请填 {low:g}–{high:g} 的{'整数' if pk.integer else '数字'}，或留空"
-        if any(asked(pk.key) for pk in self.picks) and (over := self.over_total(opt)):
+            return f"{self.times_label()}请填 0–{self.times_max} 的整数（0 = 不执行）"
+        picks = [pk for pk in self.picks if asked(pk.key)]
+        for pk in picks:
+            if why := pk.bad_number(opt.get(pk.key)):
+                return why
+        if picks and (over := self.over_total(opt)):
             return over
         for key, text in self.toggles:
             if asked(key) and key in opt and not isinstance(opt[key], bool):
                 return f"{text}（{key}）要是 true / false"
-        for pk in self.picks:
-            if pk.number is not None or pk.text or not asked(pk.key) or _blank(v := opt.get(pk.key)):
-                continue
-            values = [x for x, _ in pk.items(cfg)]
-            if not values:  # 列表还不知道（没读过角色信息；手机上没有界面给的徒弟目录）：说不清对不对，不拦
-                continue
-            if pk.single and not pk.in_grid:
-                if v not in values:
-                    return f"{pk.label}没有这一项：{v}（choices 看能选的）"
-            elif bad := [x for x in (v if isinstance(v, list) else [v]) if x not in values]:
-                return f"{pk.label}没有这些：{'、'.join(map(str, bad))}（choices 看能选的）"
-        if (self.items is not None or self.toggle_items is not None) and asked(self.option) and self.option in opt:
-            picked = opt[self.option]
-            if not isinstance(picked, list):
-                return f"{self.option} 要写成 [值, …]"
-            profile = cfg.get("profile") or {}
-            known = {v for v, _ in self.grid(opt)}
-            bad = [v for v in picked if v not in known or (self.available is not None and not self.available(v, profile))]
-            if bad:
-                return f"没有这个{self.noun}：{'、'.join(map(str, bad))}"
-            if self.limit and len(picked) > self.limit:
-                return f"最多选 {self.limit} 个"
-        return None
+        for pk in picks:
+            if why := pk.bad_item(opt.get(pk.key), cfg):
+                return why
+        has_grid = self.items is not None or self.toggle_items is not None
+        return self._bad_grid(opt, cfg) if has_grid and asked(self.option) and self.option in opt else None
+
+    def _bad_grid(self, opt: Mapping[str, Any], cfg: Mapping[str, Any]) -> str | None:
+        """网格里选的对不对。"""
+        picked = opt[self.option]
+        if not isinstance(picked, list):
+            return f"{self.option} 要写成 [值, …]"
+        profile = cfg.get("profile") or {}
+        known = {v for v, _ in self.grid(opt)}
+        bad = [v for v in picked if v not in known or (self.available is not None and not self.available(v, profile))]
+        if bad:
+            return f"没有这个{self.noun}：{'、'.join(map(str, bad))}"
+        return f"最多选 {self.limit} 个" if self.limit and len(picked) > self.limit else None
 
 
 def _blank(value: Any) -> bool:
     return value is None or value == ""
 
 
-def _whole(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
 def _times_ok(value: Any, high: int) -> bool:
     """次数：0–上限的整数，留空也行（= 不执行）。"""
-    return _blank(value) or (_whole(value) and 0 <= value <= high)
+    return _blank(value) or (whole(value) and 0 <= value <= high)
 
 
 @dataclass(frozen=True)
 class TaskSpec:
     id: str
-    title: str
+    title: str  # 跟着游戏换名字的（见 title_now）这里写没读到时用的
     run: Callable[["TaskContext"], TaskResult]
     reads: frozenset[str] = frozenset()
     writes: frozenset[str] = frozenset()
@@ -256,8 +275,10 @@ class TaskSpec:
     finale: Callable[["TaskContext"], "TaskResult | None"] | None = None  # 收尾步骤（领取奖励）：本次所有普通任务做完后执行，早于 last 任务；返回的结果并入该任务已有的那一行
     times_max: int = 0  # >0：周常页该任务行上有“次数”输入框（存进 options[任务 id]["times"]，留空 = 不执行），值为上限
     times_default: int = 1  # 次数输入框没存过时的初始值；任务自己读 options 时也用同一个默认
+    times_blank: int | None = None  # 清空次数框后自动填上的数；None = times_default。只管清空，不影响没存过的
     prelude_late: bool = False  # 前置步骤排在其他任务的前置步骤之后（竞技场/斗宠：要等接取日常/限时任务做完）
     window: Callable[[int], bool] | None = None  # 活动页的“识别”：服务器时间（秒）→ 活动是否还在档期内；None = 没有档期（一直显示在活动区）
+    title_now: Callable[[], str] | None = None  # 名字每一季不一样的活动：从数据表读现在叫什么，见 named_tasks
     overnight: bool = False  # 不吃每日次数（刷益灵花、只读查询）：执行跨过 0 点也照常开始，见 daycut
     long_running: bool = False  # 一场要打几分钟的长线任务：运行中点“停止”要弹窗确认，确认后强制停止（见 force_stop）
     force_warning: str = ""  # 强制停止确认框里补充的后果说明
@@ -266,11 +287,17 @@ class TaskSpec:
     reserve_gain: int = 1  # 留次数的任务每天涨几次（上限 = 5 天的量）：上古蛮荒每天 2 次、最多 10 次，要留的次数跟着翻倍
     auto: Callable[["TaskContext"], int | tuple | None] | None = None  # 周常页“自动配置”：登录后只读地算出这个存档现在拥有的最大次数；None = 读不到，不改输入框；返回元组 = 状态说明，原样交给界面（不是次数）
     defer_until: tuple[int, int] | None = None  # 服务器时间（servertime.clock）早于该时刻时，运行器先执行其他任务，到点后再执行
-    after_saves: bool = False  # 有同账号多个存档时，等它们各自的其他任务都结束后再执行（长在线等待）
+    after_saves: Callable[[int], bool] | None = None  # 服务器时间（秒）→ 今天要不要这样做：有同账号多个存档时，等它们各自的其他任务都结束后再登录一次执行（长在线等待）
     stage: Callable[["TaskContext"], "TaskResult | None"] | None = None  # 在线阶段（等在线时长再领奖）：本存档其他任务都做完、terminal 任务之前执行；同账号多个存档时，等所有存档的其他任务做完再重新登录做（和 after_saves 任务同一次登录）。结果并入该任务那一行
     needs: tuple[tuple[str, ...], ...] | None = None  # 必须选了才做的选项：每组里至少一个键不为空；None = 有网格就是网格那一项（见 unpicked）
+    retired: bool = False  # 已弃用：界面上不显示，命令行里还能执行，名字后面注明（见 label）
     recheck: bool = False  # 被顶号打断后重跑能自己按服务器状态判断（开头重读次数 / 状态，被打断的那一步做成了就不会再做）：结果未知照暂停进断点，继续时不问用户
     keys: frozenset[str] = frozenset()  # 选择框 / 档位 / 次数框以外，任务代码自己读、用户可以设的选项名（指定对手的 target_uid……）；见 option_names
+
+    @property
+    def label(self) -> str:
+        """命令行里显示的名字。"""
+        return self.title + ("（已弃用）" if self.retired else "")
 
     def __post_init__(self) -> None:
         for name in ("reads", "writes", "spends", "keys"):
@@ -307,14 +334,14 @@ class TaskSpec:
 
     def validate(self, opt: Mapping[str, Any], cfg: Mapping[str, Any] | None = None, only: set[str] | None = None) -> str | None:
         """这个任务的选项对不对（档位、周常页行上的次数、选择框里的各项，见 Choices.validate）：错了返回提示文字，对了 None。
-        界面上行上的次数框、选择框和命令行 set / run 都用它；only、cfg 同 Choices.validate。"""
+        选择框和命令行 set / run 都用它，周常页行上的次数框直接按 times_max 拦；only、cfg 同 Choices.validate。"""
         def asked(key: str) -> bool:
             return only is None or key in only
 
         if self.modes and asked("mode") and "mode" in opt and opt["mode"] not in {v for v, _ in self.modes}:
             return f"{self.title} 的 mode 只能是 " + " / ".join(v for v, _ in self.modes)
         if self.times_max and asked("times") and not _times_ok(opt.get("times"), self.times_max):
-            return f"次数请填 0–{self.times_max} 的整数（0 或留空不执行）"
+            return f"次数请填 0–{self.times_max} 的整数（0 = 不执行）"
         return self.choices.validate(opt, cfg or {}, only) if self.choices is not None else None
 
 
@@ -366,7 +393,7 @@ DISPLAY_ORDER = (
     "last_rewards", "tree_king_nightmare",
     "pet_brawl", "pvp_match", "pet_catch", "pet_cultivation", "garden",
     "union_boss", "world_boss", "uid_lookup",
-    "time_boat", "limited_time_shop", "speed_develop_gift", "fairy_flag_shop", "tongtian_consult",
+    "time_boat", "time_boat_auto", "limited_time_shop", "speed_develop_gift", "fairy_flag_shop", "tongtian_consult",
     "tongtian_hire", "tongtian_escort",
     "shanfa_like", "alliance",              # 其他
     "teacher_teach", "teacher_learn",
@@ -396,5 +423,13 @@ def load_tasks() -> dict[str, TaskSpec]:
     """导入 tasks 包，触发各任务文件里的 @task 注册。"""
     from . import tasks  # noqa: F401
 
+    return REGISTRY
+
+
+def named_tasks() -> dict[str, TaskSpec]:
+    """load_tasks，再把名字跟着游戏换的任务换成这一季的名字。界面、手机、命令行打开时（数据表已经选好）调一次。"""
+    for tid, spec in list(load_tasks().items()):
+        if spec.title_now is not None and (title := spec.title_now()) != spec.title:
+            REGISTRY[tid] = replace(spec, title=title)
     return REGISTRY
 

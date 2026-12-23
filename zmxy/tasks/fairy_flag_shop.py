@@ -5,7 +5,7 @@
 领取仙魄挪到了藏宝洞任务里（打完藏宝洞顺带领），这里只买。
 界面多选，没选 = 不执行。已购数量按客户端 ShopMallManager 的顺序：周记录 → 日记录 → 永久记录，
 都没有该商品按 0（前提是服务器给了 everyWeekSetting）；读不到、或仙魄买不起所选的全部 → 一件都不买。
-同一件商品一次买满剩余数量（``{shopId, count}``）；服务器报"购买cd中，请稍后再试"说明没有执行，等 1 秒再试，最多 3 次，
+同一件商品一次买满剩余数量（``{shopId, count}``），两件之间不等；服务器报"购买cd中，请稍后再试"说明没有执行，等 1 秒再试，最多 3 次，
 其他失败不重试。请求超时 → ``UncertainOutcome``。
 
 被顶号打断（recheck）：重跑先刷新，按服务器的本周已购数量只买到 35 件，被打断的那一笔买成了就不再买。
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from .. import api, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, TaskContext, TaskResult, UncertainOutcome, task
+from ..taskdef import is_buy_cooldown
 
 ID = "fairy_flag_shop"
 R_BUY = api.R_SHOP_BUY
@@ -56,11 +57,6 @@ def bought(info, item_id: int) -> int | None:
     return 0
 
 
-def cooldown(exc: Exception) -> bool:
-    text = str(exc).casefold().replace(" ", "")
-    return "购买cd中" in text and "请稍后再试" in text
-
-
 @task(ID, "妖幡卷", writes={R_BUY}, spends={R_BUY}, group="周常", recheck=True,
       choices=Choices(catalog, "商品", option="shop_ids"))
 def run(ctx: TaskContext) -> TaskResult:
@@ -80,14 +76,17 @@ def buy(ctx: TaskContext, chosen: list[int]) -> TaskResult:
     if ctx.stopped or ctx.winding:
         return TaskResult(ID, SKIPPED, "用户停止，未购买")
     try:
-        ctx.refresh()
+        info = ctx.reread_if_sent(R_BUY)  # 本周已购只有购买会改：都买满了就不用再读
+        if all((bought(info, i) or 0) >= WEEKLY_LIMIT for i in chosen):
+            return TaskResult(ID, SKIPPED, "选的商品本周都买满了")
+        ctx.refresh()  # 要买：仙魄余额别的任务也会改（藏宝洞刚领的），读最新的
     except p.AllianceError as exc:
         return TaskResult(ID, BLOCKED, f"刷新购买前状态失败，未购买：{exc}")
     if ctx.stopped or ctx.winding:
         return TaskResult(ID, SKIPPED, "用户停止，未购买")
     money = state.num(state.find(ctx.info, "fairyMoney", depth=8))
     if money is None or money < 0:
-        return TaskResult(ID, BLOCKED, "服务器未返回仙魄余额，未发送购买请求")
+        return TaskResult(ID, BLOCKED, "仙魄余额读不到，没有购买")
     plans, total, full = [], 0, []
     for item_id in sorted(chosen, key=ITEM_IDS.index):
         used = bought(ctx.info, item_id)
@@ -100,37 +99,35 @@ def buy(ctx: TaskContext, chosen: list[int]) -> TaskResult:
         plans.append((item_id, row, WEEKLY_LIMIT - used))
         total += (WEEKLY_LIMIT - used) * state.num(row["consume_count"])
     if not plans:
-        return TaskResult(ID, SKIPPED, "所选商品本周均已达到限购 35 件")
+        return TaskResult(ID, SKIPPED, "选的商品本周都买满了")
     if money < total:
-        return TaskResult(ID, BLOCKED, f"仙魄不足（当前 {money}，买满需 {total}），未发送任何购买请求")
+        return TaskResult(ID, BLOCKED, f"仙魄不足（当前 {money}，买满需 {total}），没有买")
     done: list[str] = []
-    first = True
 
     def confirmed() -> str:
         return "、".join(done) or "0 件"
 
     def stopped() -> TaskResult:
-        return TaskResult(ID, SUBMITTED if done else SKIPPED, f"用户停止；已确认购买 {confirmed()}")
+        return TaskResult(ID, SUBMITTED if done else SKIPPED, f"用户停止；买了 {confirmed()}")
 
     try:
         for item_id, row, count in plans:
             for attempt in range(COOLDOWN_RETRIES + 1):
                 if ctx.stopped or ctx.winding:
                     return stopped()
-                if not first and not ctx.sleep(GAP):
+                if not ctx.sleep(GAP if attempt else 0):  # 0 = 不等，只看有没有停止 / 断线
                     if ctx.stopped or ctx.winding:
                         return stopped()
                     reason = ctx.session.idle_error
-                    return TaskResult(ID, BLOCKED, "购买间隔等待时连接中断" + (f"（{reason}）" if reason else "") + f"；已确认购买 {confirmed()}")
-                first = False
+                    return TaskResult(ID, BLOCKED, "购买前连接中断" + (f"（{reason}）" if reason else "") + f"；买了 {confirmed()}")
                 try:
                     api.buy_shop(ctx.request, item_id, count)
                 except p.AllianceError as exc:
-                    if cooldown(exc) and attempt < COOLDOWN_RETRIES:
+                    if is_buy_cooldown(exc) and attempt < COOLDOWN_RETRIES:
                         continue
-                    return TaskResult(ID, BLOCKED, f"购买 {row['name']}×{count} 失败：{exc}；此前已确认 {confirmed()}；本次不再重试")
+                    return TaskResult(ID, BLOCKED, f"购买 {row['name']}×{count} 失败：{exc}；之前买了 {confirmed()}")
                 done.append(f"{row['name']}×{count}")
                 break
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"此前已确认购买 {confirmed()}；{exc}") from exc
-    return TaskResult(ID, SUBMITTED, f"已确认购买 {'、'.join(done)}；共消耗仙魄 {total}")
+        raise UncertainOutcome(f"买了 {confirmed()}；{exc}") from exc
+    return TaskResult(ID, SUBMITTED, f"买了 {'、'.join(done)}；花仙魄 {total}")

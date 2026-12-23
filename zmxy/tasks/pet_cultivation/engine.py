@@ -172,7 +172,7 @@ class Engine(FieldRun):
         """进一次捕捉副本，抓到或葫芦用完就按失败结算。返回抓到的实体编号，没抓到 None。"""
         client = dungeon.random.randint(0, 9999)
         created = self.op('field_step', dungeon.R_CREATE, {'mid': self.capture_mid, 'rnd': client})
-        server = dungeon._find(created, ('rnd', 'random', 'serverRnd', 'server_rnd'))
+        server = dungeon.find_num(created, ('rnd', 'random', 'serverRnd', 'server_rnd'))
         if server is None:
             raise Halt('捕捉房间随机数缺失，未继续')
         self.commit()
@@ -183,7 +183,7 @@ class Engine(FieldRun):
         while caught is None and remaining > 0 and not self.halted:
             reply = api.capture_pet(partial(self.op, 'capture'), pet_catch.GOURD_ID, pet_id)
             pushes = self.ctx.session.drain_pushes()
-            flag = dungeon._find(reply, ('success',))
+            flag = dungeon.find_num(reply, ('success',))
             if flag not in (0, 1):
                 raise Halt('捕捉缺少明确结果，停止且不重发')
             remaining -= 1
@@ -195,7 +195,7 @@ class Engine(FieldRun):
                     raise Halt('捕捉成功但缺少唯一实体，保留并停止')
                 caught = self.add_captured(raw)
             self.commit()
-        self.op('field_step', dungeon.R_FINISH, dungeon._finish_body(client, server, win=False))
+        self.op('field_step', dungeon.R_FINISH, dungeon.finish_body(client, server, win=False))
         self.commit()
         self.ctx.engage(False)
         return caught

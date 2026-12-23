@@ -23,10 +23,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
 
-from ... import data, protocol as p, state
+from ... import data, protocol as p, servertime, state
 from ...core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 
 ID = "pet_cup_guess"
@@ -37,13 +37,12 @@ R_GUESS = "scene.petWorldCupHandler.guessChampion"
 AREAS = 16  # 分区赛赛区数（PwcPkAreaView 标签 16 个）
 SIZES = (16, 8, 4, 2)  # 每轮选手数；第 4 轮（冠军）不能猜
 ROUNDS = ("进 8 强", "进 4 强", "进冠亚军争夺赛", "得冠军")
-_CN = timezone(timedelta(hours=8))
 
 
 def stamp(text: Any) -> int | None:
     """``2026/12/15-21:00:00`` → 时间戳（北京时间）。"""
     try:
-        return int(datetime.strptime(str(text), "%Y/%m/%d-%H:%M:%S").replace(tzinfo=_CN).timestamp())
+        return int(datetime.strptime(str(text), "%Y/%m/%d-%H:%M:%S").replace(tzinfo=servertime.CN).timestamp())
     except ValueError:
         return None
 
@@ -58,7 +57,7 @@ def is_open(now: int | None) -> bool:
         first = stamp(row.get("showTime_group0"))
         ends = [t for g in range(len(SIZES)) if (t := stamp(row.get(f"jingcaiTime_group{g}"))) is not None]
         if now is not None and first is not None and ends:
-            start = datetime.fromtimestamp(first, _CN).replace(hour=0, minute=0, second=0)
+            start = datetime.fromtimestamp(first, servertime.CN).replace(hour=0, minute=0, second=0)
             if start.timestamp() <= now <= max(ends):
                 return True
     return False
@@ -106,7 +105,7 @@ def name(user: Mapping[str, Any]) -> str:
       account_wide=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认能不能竞猜，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认能不能竞猜，没有执行")
     config = ctx.request(R_CONFIG, {})
     helper, cup = config.get("data"), config.get("petWorldCupData")
     area = state.num(helper.get("area")) if isinstance(helper, Mapping) else None
@@ -125,7 +124,7 @@ def run(ctx: TaskContext) -> TaskResult:
     if begin is None or end is None:
         return TaskResult(ID, BLOCKED, f"{stage}这一轮的竞猜时间读不出，未竞猜")
     if not begin <= ctx.now <= end:
-        when = datetime.fromtimestamp(begin if ctx.now < begin else end, _CN).strftime("%m-%d %H:%M")
+        when = datetime.fromtimestamp(begin if ctx.now < begin else end, servertime.CN).strftime("%m-%d %H:%M")
         return TaskResult(ID, SKIPPED, f"{stage}这一轮（竞猜{ROUNDS[group]}）" + (f"{when} 才开始竞猜" if ctx.now < begin else f"竞猜已在 {when} 截止"))
 
     picks: list[tuple[float, int, int, Mapping[str, Any]]] = []
@@ -165,4 +164,4 @@ def run(ctx: TaskContext) -> TaskResult:
     if got != best["rid"]:
         why = "回复里没有这一轮的竞猜记录" if got is None else f"回复里记的竞猜对象是 {got}，不是这个人"
         return TaskResult(ID, BLOCKED, f"{text}；{why}，请登录游戏核对")
-    return TaskResult(ID, SUBMITTED, text + "；服务器已记下")
+    return TaskResult(ID, SUBMITTED, text)

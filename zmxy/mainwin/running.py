@@ -8,6 +8,7 @@ from typing import Any, Callable, Iterable
 
 from .. import core, login, protocol as p
 from ..dialogs import CaptchaDialog
+from ..logtext import fold
 from ..widgets import ask_choice, ask_confirm, notice
 from .rules import READERS, Job, narrow_tasks, run_items, shown_name
 
@@ -22,6 +23,14 @@ def read_error(exc: Exception) -> str:
 
 class RunningMixin:
     def _busy(self, user: str | None = None) -> bool:
+        """这个登录账号（默认当前选中的）现在能不能登录：有执行在跑，或者刚打开、游戏更新还没检查完（表可能要换，见 opening）。"""
+        return self._checking or self._running(user)
+
+    def _busy_why(self, running: str) -> str:
+        """因为 _busy 没做时给用户看的话。running：是因为有执行在跑时怎么说。"""
+        return "正在检查游戏更新，几秒后再试" if self._checking else running
+
+    def _running(self, user: str | None = None) -> bool:
         """这个登录账号（默认当前选中的）有没有执行在跑。别的账号在跑不算：各账号互不影响。"""
         user = self._user() if user is None else user
         return any(user in job.users for job in self.jobs)
@@ -71,7 +80,7 @@ class RunningMixin:
                 self._ask_stop(jobs, live)
                 return
             for job in jobs:
-                self._add_log(self._owner(job.users), "停止", "info", "用户点了停止")
+                self._add_log(self._owner(job.users), "停止", "info", "点了停止")
                 job.stop.set()
             self._hold_after_stop(jobs)
         elif not self._busy() and (self.store.has_resume() or self._has_held()):
@@ -81,7 +90,7 @@ class RunningMixin:
         """同一时刻到点的几个定时排着队：停下这一个，后面的先放着，不然要一个个点停止（用户 2026-12-08）。点“继续”再做。"""
         users = frozenset(u for job in jobs for u in job.users)
         if names := self._hold_queued(users):
-            self._add_log(self._owner(users), "停止", "info", "排队的定时也先不做，点「继续」接着做：" + "、".join(names))
+            self._add_log(self._owner(users), "停止", "info", "排着队的定时先不做，点「继续」再做；" + fold("、".join(names)))
 
     def _ask_stop(self, jobs: list[Job], live: list[core.TaskSpec]) -> None:
         names = "、".join(s.title for s in live)
@@ -95,10 +104,10 @@ class RunningMixin:
             if job not in self.jobs:  # 弹窗期间任务可能已经自己结束
                 continue
             if answer == 1:
-                self._add_log(self._owner(job.users), "停止", "info", "用户选了打完这场再停")
+                self._add_log(self._owner(job.users), "停止", "info", "点了停止：打完这场再停")
                 core.stop_after(job.stop)
             elif any(t in self.specs and self.specs[t].long_running for t in core.engaged(job.stop)):
-                self._add_log(self._owner(job.users), "停止", "info", "用户选了立即停止")  # 斗神大会、灵宠乱斗一场要等几分钟才响应普通停止：强制断开
+                self._add_log(self._owner(job.users), "停止", "info", "点了停止：立即停止")  # 斗神大会、灵宠乱斗一场要等几分钟才响应普通停止：强制断开
                 core.force_stop(job.stop)
             else:
                 job.stop.set()
@@ -108,7 +117,7 @@ class RunningMixin:
         """运行中 = 停止；空闲且有断点（或停止时放着的定时）= 继续；否则停止（灰）。"""
         if not busy and (self.store.has_resume() or self._has_held()):
             self.btn_stop.set_text("继续", "primary")
-            self.btn_stop.set_enabled(True)
+            self.btn_stop.set_enabled(not self._checking)
         else:
             self.btn_stop.set_text("停止", "stop")
             self.btn_stop.set_enabled(busy)
@@ -138,19 +147,19 @@ class RunningMixin:
         self.store.clear_resumes()  # 再次暂停时会重新记下
         self.store.save()
         if accounts:
-            self._launch(accounts, "继续（从断点）")
+            self._launch(accounts, "接着上次没做完的：")
         self._resume_held()
         self._sync_stop_btn(bool(self.jobs))
 
     def _resume_held(self) -> None:
         """停止时放着的定时接回队列；断点那次执行占着账号的，等它做完再轮到。"""
         if names := self._release_held():
-            self._timed_note("定时", "info", "接着做停止时放着的定时：" + "、".join(names))
+            self._timed_note("定时", "info", "接着做上次停止时放着的定时；" + fold("、".join(names)))
             self._tick_timers()
 
     def _jump_to_log(self, stay: bool = False) -> None:
-        """开始执行（或把任务插进正在进行的执行）自动切到日志；时光之舟只兑换时留在周常页（stay），兑换并挑战照常跳，日常页底部的“跳转日志”可关。"""
-        if not stay and self.jump_var.get():
+        """开始执行（或把任务插进正在进行的执行）自动切到日志；时光之舟只兑换时留在周常页（stay），兑换并挑战照常跳。设置窗口里可以关，没存过 = 开。"""
+        if not stay and self._ui().get("jump", True) is not False:
             self.page.set("log")
             self._show_page()
 
@@ -158,12 +167,12 @@ class RunningMixin:
         stop = threading.Event()  # 每次执行各有各的停止标志
         users = {a.config.username for a in accounts}
         first = not any(job.stop is not None for job in self.jobs)  # 之前没有账号在执行：“全部账号”页也显示这次开始
-        self._add_log(self._owner(users), "系统", "info", f"{label_}执行开始", everywhere=first)
+        self._add_log(self._owner(users), "系统", "info", f"{label_}开始执行，共 {sum(len(a.tasks) for a in accounts)} 项", everywhere=first)
         self._jump_to_log(stay)
         self._spawn(lambda: self._work(accounts, stop), users, stop, timed)
 
     def _with_peers(self, accounts: list) -> list:
-        """师徒试炼要同时登录另一个账号。登录信息在这里（主线程）先生成好，工作线程只查表（_peers_ready）。"""
+        """执行项带上按（登录名, 存档）找别的账号的函数（_peers_ready，在主线程里调）。不挑任务，每一项都带：执行途中插进来的任务用的是那次执行的。"""
         if not accounts:
             return []
         peers = self._peers_ready()
@@ -178,6 +187,8 @@ class RunningMixin:
             notice(self, "提示", "请先添加并选择账号")
             return
         specific = bool(only or tasks)  # 单个/指定任务：忽略勾选
+        if not specific:
+            self._auto_open()
         try:
             accounts = run_items(self.store, picked, self._save_accounts(picked, specific), self.specs, self.wide, self._cookie_saver,
                                  only, tasks)  # “其他”账号级任务先于各存档日常任务（和手机执行器同一份规则）
@@ -236,10 +247,10 @@ class RunningMixin:
             why = core.inject(a) if core.hosting(a.config.username) is not None else "这个账号正在执行任务，结束后再试"
             if why is None:
                 inserted = True
-                self._add_log(name, "系统", "info", f"已插入正在进行的执行：{titles}")
+                self._add_log(name, "系统", "info", f"「{titles}」插进正在做的执行里一起做")
             else:
                 refused.append(f"{name}：{why}")
-                self._add_log(name, "系统", "info", f"没有执行「{titles}」：{why}")
+                self._add_log(name, "系统", "info", f"「{titles}」没有执行：{why}")
         return refused, inserted
 
     def _ask_captcha(self, image: bytes) -> str | None:
@@ -262,9 +273,12 @@ class RunningMixin:
             self.events.put(("cookie", (acc, cookie)))
         return save
 
-    def _work(self, accounts: list, stop: threading.Event) -> None:
+    def _work(self, accounts: list, stop: threading.Event, door: core.Door | None = None) -> None:
+        """door：刚读过次数的那次登录，接着用（周常定时）。同账号还有定时排着队，做完先不下线，下一项接着用。"""
+        users = {a.config.username for a in accounts}
         try:
-            results = core.run_batch(accounts, stop=stop,
+            results = core.run_batch(accounts, stop=stop, door=door,
+                                     more=lambda: any(acc.get("username") in users for acc, _slot, _tid in self.timer_queue),
                                      emit=lambda who, r: self.events.put(("result", (who, r))))  # 结果带着执行项：主线程按 who.key 找回存档
             if any(r.status == core.PAUSED or core.kicked_unsure(r) for rs in results.values() for r in rs):
                 unsure = [(key, r.task) for key, rs in results.items() for r in rs if core.kicked_unsure(r)]
@@ -272,18 +286,18 @@ class RunningMixin:
         except core.ForceStop:  # 强制停止的异常恰好落在任务之外：照常收尾
             pass
         except Exception as exc:
-            self.events.put(("fatal", str(exc)))
+            self.events.put(("fatal", f"{type(exc).__name__}: {exc}"))
 
     def _busy_now(self) -> tuple:
         return self._user(), self._busy(), self._can_task(), bool(self.jobs)
 
     def _refresh_busy(self) -> None:
-        """按当前选中账号的状态刷按钮：它在执行就变灰（别的账号在跑不管）；在跑的执行可以插任务时，任务的“执行”照样能点。"""
+        """按当前选中账号的状态刷按钮：它在执行就变灰（别的账号在跑不管）；在跑的执行可以插任务时，“只执行”、兑换、查询照样能点。"""
         self._busy_sig = sig = self._busy_now()
         _user, busy, can, any_job = sig
         self.btn_run.set_enabled(not busy)
         self.btn_one.set_enabled(can and self.picked_task is not None)
         for key, btn in self.exec_btns.items():
             btn.set_enabled(not busy if key in READERS else can)
-        self._sync_stop_btn(busy)
+        self._sync_stop_btn(self._running())
         self.pill.set_busy(any_job)

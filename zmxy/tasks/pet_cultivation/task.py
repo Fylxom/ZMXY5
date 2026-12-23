@@ -125,18 +125,18 @@ def _choice() -> Choices:
         None, button="设置",
         picks=(Pick("harvest_times", "刷取次数（每朵益灵花记1次）", lambda _a: [],
                     number=(0, 1000000), integer=True),),
-        note="目标潜能：VIP3 及以上 3 级，以下 4 级。\n"
-             "3 级：实测约 150 只、2.8 分钟一朵（双宠，2026-11-08）；理论约 120 只、2.3 分钟。\n"
-             "4 级：理论约 1500 只、35 分钟一朵（按 3 级实测推算，未实测）。\n"
-             "只数 = 成功捕获数（含初筛、培养落选，不含没捕到的），均值不保底。\n"
-             "放生：结出益灵花回收后的那只和没达到目标潜能的都放掉，只放本轮新捕的。",
+        # 3 级：实测约 150 只、2.8 分钟一朵（双宠，2026-11-08），理论约 120 只、2.3 分钟；4 级：理论约 1500 只、35 分钟一朵（按 3 级实测推算，未实测）
+        note="捕宠物来培养，潜能养够级数就能回收出益灵花：VIP3 及以上 3 级，以下 4 级。\n"
+             "3 级：实测约 150 只、2.8 分钟一朵（理论约 120 只）\n"
+             "4 级：理论约 1500 只、35 分钟一朵（没实测过）\n"
+             "只数不含没捕到的。回收完的、没养成的都放生，只放这次新捕的。",
     )
 
 
 @task(ID, "刷益灵花", keys={"capture_pet"}, writes={dungeon.R_CREATE, dungeon.R_FINISH, dungeon.R_PICKUP,
        api.R_PET_CAPTURE, api.R_PET_FREE, api.R_SHOP_BUY, R_EQUIP, R_TAKEOFF, R_REMOVE,
        api.R_WAREHOUSE_TO_BAG, api.R_BAG_TO_WAREHOUSE},
-      spends={api.R_SHOP_BUY}, group="周常", choices=_choice(), overnight=True, recheck=True)  # 主线不限次数：跨 0 点照常刷
+      spends={api.R_SHOP_BUY}, group="周常", choices=_choice(), overnight=True, recheck=True, retired=True)  # 主线不限次数：跨 0 点照常刷
 def run(ctx: TaskContext) -> TaskResult:
     from . import harvest  # harvest 要用本模块的工具，这里才导入
     return harvest.run(ctx)

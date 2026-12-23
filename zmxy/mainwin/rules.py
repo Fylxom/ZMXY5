@@ -5,30 +5,28 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from collections import Counter
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping
 
-from .. import core, results
+from .. import core, logtext, results, timeplan
+from ..checks import whole
 from ..taskdef import unpicked
-from ..tasks import boss_raid, fairy_flag_shop, last_rewards, limited_shop, pet_catch, speed_develop, time_boat, uid_lookup
+from ..tasks import fairy_flag_shop, last_rewards, limited_shop, pet_catch, speed_develop, star_seal, time_boat, time_boat_auto, uid_lookup
 
 
 TITLE = "造梦西游5 日常助手"
-GROUP_ORDER = ("日常", "副本", "其他", "活动", "已结束")  # “活动/已结束”是活动页里按“识别”结果分的两块
+ONCE = "每个账号做一次"  # 日常页：账号级任务（行上选用哪个存档）
+GROUP_ORDER = ("日常", "副本", ONCE, "活动", "已结束")  # “活动/已结束”是活动页里按“识别”结果分的两块
 WEEKLY = "周常"  # 单独一页：group="周常" 的任务出现在“周常”页，group="活动" 的在“活动”页，其余在“日常”页
 LIMITED = "活动"
-DISPLAY_ORDER = tuple(  # 周常界面交换世界Boss与上届奖励的位置；执行顺序仍由 core 决定
-    boss_raid.WORLD_ID if tid == last_rewards.ID else last_rewards.ID if tid == boss_raid.WORLD_ID else tid
-    for tid in core.DISPLAY_ORDER
-)
-DISPLAY_RANK = {tid: i for i, tid in enumerate(DISPLAY_ORDER)}
 SAVE_END = results.SAVE_END  # 存档 profile 里的“这个存档做完了”标记 → 任务 id
 ALWAYS_LISTED = ("double_drop", "online_welfare")  # 周期活动常驻活动页，不因识别时档期关闭而归入“已结束”
-TONGTIAN = ("tongtian_hire", "tongtian_escort", "tongtian_consult")  # 通天河：报名雇佣、护送经书、请教
-HIDDEN = ("garden",)  # 界面上不显示的：药园
-OPEN_HOURS = ("pvp_match", "pet_brawl") + TONGTIAN + ("arena_apply", "pet_arena_apply")  # 周常页“有开放时间”那一块（定时在定时页，规则见 timeplan）
-WEEKLY_MODULES = (time_boat.ID, pet_catch.ID, pet_catch.BUY_ID, pet_catch.star_seal.ID, "pet_cultivation")  # 周常页里有自己的模块，不进通用任务表
+HIDDEN = ("garden", "pet_cultivation")  # 界面上不显示的：药园、刷益灵花（已弃用，用户 2026-12-23）
+OPEN_HOURS = timeplan.DAILY + timeplan.TONGTIAN + timeplan.APPLY_TASKS  # 周常页“有开放时间”那一块（定时在定时页，规则见 timeplan）
+WEEKLY_MODULES = (time_boat.ID, time_boat_auto.ID, pet_catch.ID, pet_catch.BUY_ID, star_seal.ID)  # 周常页里有自己的模块，不进通用任务表
 WEEKLY_BOTTOM = (uid_lookup.ID,)  # 周常页最底下单独一块：和定时无关的查询
 READERS = ("limited:read", "weekly:auto", "weekly:auto_run", "time_boat:read")  # exec_btns 里要自己登录的只读按钮：账号在执行时一律不能点
 
@@ -65,6 +63,18 @@ class Job:
     users: frozenset[str]                 # 占着的登录账号
     stop: threading.Event | None = None   # 任务执行的停止标志；None = 只读登录（识别、自动配置、读取）
     timed: frozenset[tuple] = frozenset()  # 每日定时开始的执行：它的执行项（Account.key），结果另外记进定时记录
+    began: float = field(default_factory=time.monotonic)
+    ended: dict[tuple, tuple[str, str, str]] = field(default_factory=dict)  # (执行项的 Account.key, 任务 id) → (显示名, 任务名, 最终状态)
+
+    def summary(self) -> str:
+        """结束时日志里的一句：做成几项、哪几项没做完、用了多久。"""
+        head = "已停止" if self.stop is not None and core.stopping(self.stop) else "执行完了"
+        n = Counter("bad" if status in logtext.PROBLEMS else "skipped" if status == core.SKIPPED else "ok" for _, _, status in self.ended.values())
+        minutes, seconds = divmod(max(1, round(time.monotonic() - self.began)), 60)
+        spent = " ".join(f"{x} {unit}" for x, unit in ((minutes // 60, "小时"), (minutes % 60, "分"), (seconds, "秒")) if x)
+        said = [f"{word} {n[key]} 项" for key, word in (("ok", "做成"), ("skipped", "跳过"), ("bad", "有问题")) if n[key]]
+        bad = "、".join(f"{name}「{title}」" for name, title, status in self.ended.values() if status in logtext.PROBLEMS)
+        return f"{head}：{'，'.join([*said, f'用了 {spent}'])}" + (f"；{logtext.fold('有问题的：' + bad)}" if bad else "")
 
 
 # ---- 哪些算日常、哪些有周常开关（电脑界面、控制接口、定时、手机执行器都看这里）
@@ -131,7 +141,7 @@ def apply_sets(store: Any, acc: dict[str, Any], slot: int, spec: Any, sets: Mapp
     notes = []
     if spec.account_wide:
         cfg = store.wide_cfg(acc.get("username", ""), spec.id, spec.default)
-        if move_record and cfg.get("multi"):  # 和定时表里打勾一样：开着“多存档”时按星期换存档，改成固定这一个
+        if move_record and cfg.get("multi"):  # 和定时页选存档一样：开着“多存档”时按星期换存档，改成固定这一个
             notes.append(f"{spec.title} 是账号级任务：关掉“多存档”（今天是存档 {store.wide_record(cfg)}），执行存档固定为 {slot}")
             cfg["record"], cfg["multi"] = slot, False
         elif move_record and int(cfg.get("record") or 1) != slot:
@@ -225,7 +235,7 @@ def weekly_reads(specs: Mapping[str, Any], run_ids: Iterable[str] | None = None)
 def weekly_plan(store: Any, acc: dict[str, Any], slots: Iterable[int], specs: Mapping[str, Any], wide: Mapping[str, bool], saver: Callable,
                 run_ids: Iterable[str] | None = None, covered: Callable[[str, int], bool] | None = None, peers: Any = None) -> WeeklyPlan:
     """主线程里调。run_ids：要考虑的任务（缺省 = 周常页通用任务表；定时去掉有自己定时项的）；
-    covered(任务, 存档)：归别的定时项管、这里不做的（上古蛮荒定时勾了的存档）；peers：给执行项带上（师徒试炼要登录另一个账号）。"""
+    covered(任务, 存档)：归别的定时项管、这里不做的（上古蛮荒定时选了的存档）；peers：给执行项带上（师徒试炼要登录另一个账号）。"""
     run_ids = tuple(weekly_run_ids(specs) if run_ids is None else run_ids)
     bases, skip, missing = {}, {}, {}
     for slot in slots:
@@ -247,7 +257,7 @@ def weekly_ids(plan: WeeklyPlan, slot: int, value: Mapping[str, Any], counts: Ma
     """一个存档自动配置读到的 → (要执行的任务, 各任务次数)，跳过 plan.skip 里的。
     counts：周常页按钮用次数框里的文字定做不做（次数照设置里存的，次数框一改就存了），这时不另给次数；
     pending：上届奖励还有没有没领的（按钮看存档里记的状态）；None = 看 value 里读到的。"""
-    times = {t: n for t, n in value.items() if isinstance(n, int) and not isinstance(n, bool)}
+    times = {t: n for t, n in value.items() if whole(n)}
     if pending is None:
         state = value.get(last_rewards.ID)
         pending = state[1] if isinstance(state, tuple) and len(state) > 1 else None

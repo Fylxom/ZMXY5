@@ -29,7 +29,6 @@ ROUTE_LEAGUE_INFO = "league.leagueHandler.getLeagueInfo"
 ROUTE_DEVOTE = "scene.leagueHandler.leagueDevote"
 
 
-from .route_names import route_label  # 日志里把路由显示成中文名，见 route_names.py
 
 
 class AllianceError(RuntimeError):
@@ -79,17 +78,30 @@ class PartialBatchError(AllianceError):
         )
 
 
-def _raw_deflate(data: bytes) -> bytes:
+def raw_deflate(data: bytes) -> bytes:
     """Encode the raw DEFLATE stream used by Flash ``ByteArray.compress``."""
 
     compressor = zlib.compressobj(wbits=-15)
     return compressor.compress(data) + compressor.flush()
 
 
-def _raw_inflate(data: bytes) -> bytes:
+MAX_INFLATED = 256 << 20  # 网络来的数据解压后的上限：真实的最大也就几十 MB
+
+
+def inflate(data: bytes, wbits: int = zlib.MAX_WBITS, limit: int = MAX_INFLATED) -> bytes:
+    """zlib.decompress，但解出来超过 limit 就停（zlib.error）：几 MB 的压缩数据能解出几 GB，把内存占满。
+    wbits：-15 = 裸 deflate，31 = gzip，默认 = zlib。"""
+    decoder = zlib.decompressobj(wbits)
+    out = decoder.decompress(data, limit)
+    if not decoder.eof:
+        raise zlib.error("解压后超过上限" if len(out) >= limit else "压缩数据不完整")
+    return out
+
+
+def raw_inflate(data: bytes) -> bytes:
     """Decode the raw DEFLATE stream used by Flash ``ByteArray.uncompress``."""
 
-    return zlib.decompress(data, wbits=-15)
+    return inflate(data, -15)
 
 
 def require_int(value: Any, name: str, *, minimum: int | None = None) -> int:
@@ -106,7 +118,7 @@ def require_int(value: Any, name: str, *, minimum: int | None = None) -> int:
     return result
 
 
-def _read_secret(
+def read_secret(
     data: Mapping[str, Any],
     key: str,
     *,
@@ -220,14 +232,14 @@ class ClientConfig:
             gate_host=gate_host,
             gate_port=gate_port,
             username=str(data.get("username", "")).strip(),
-            password=_read_secret(
+            password=read_secret(
                 data,
                 "password",
                 env_key="password_env",
                 default_env="ZM5_PASSWORD",
             ),
-            token=_read_secret(data, "token", env_key="token_env", default_env="ZM5_TOKEN"),
-            cookie=_read_secret(data, "cookie", env_key="cookie_env", default_env="ZM5_COOKIE"),
+            token=read_secret(data, "token", env_key="token_env", default_env="ZM5_TOKEN"),
+            cookie=read_secret(data, "cookie", env_key="cookie_env", default_env="ZM5_COOKIE"),
             auth_url=str(data.get("auth_url", DEFAULT_AUTH_URL)).strip(),
             uid_url=str(data.get("uid_url", DEFAULT_UID_URL)).strip(),
             login_url=str(data.get("login_url", DEFAULT_LOGIN_URL)).strip(),
@@ -247,7 +259,7 @@ class ClientConfig:
             daily_limit=require_int(
                 data.get("daily_limit", 1), "daily_limit", minimum=1
             ),
-            second_password=_read_secret(
+            second_password=read_secret(
                 data,
                 "second_password",
                 env_key="second_password_env",

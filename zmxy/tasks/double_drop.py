@@ -73,7 +73,7 @@ class _Run:
         self.stopped_early = False
 
     def uncertain_text(self, name: str, exc: UncertainOutcome) -> str:
-        details = [f"已确认领取 {'、'.join(self.got) or '无'}"]
+        details = [f"领了 {'、'.join(self.got) or '0 个'}"]
         if self.done:
             details.append(f"此前已领取：{'、'.join(self.done)}")
         if self.waiting:
@@ -125,7 +125,7 @@ class _Run:
                 return
             used = claimed(ctx.info, aid)
             if used is None:
-                self.failed.append(f"{name}（无法确认已领取次数，未发送请求）")
+                self.failed.append(f"{name}（无法确认已领取次数，没有执行）")
             elif used >= limit:
                 self.done.append(name)
             else:
@@ -135,7 +135,7 @@ class _Run:
     def result(self) -> TaskResult:
         left = self.unprocessed if self.stopped_early else []
         parts = [x for x in (
-            f"已领取 {'、'.join(self.got)}{dungeon.gain_note(self.gains)}" if self.got else "",
+            f"领了 {'、'.join(self.got)}{dungeon.gain_note(self.gains)}" if self.got else "",
             f"今日已领过：{'、'.join(self.done)}" if self.done else "",
             f"待后续确认：{'、'.join(self.waiting)}" if self.waiting else "",
             f"用户停止，尚未领取：{'、'.join(left)}" if left else "",
@@ -149,7 +149,7 @@ class _Run:
 @task(ID, "双倍掉宝", writes={ROUTE_HOLIDAY, quest.R_COMMIT}, group="活动", first=True, window=is_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认节日 buff 是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认节日 buff 是否开放，没有执行")
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已停止，未领取双倍掉宝奖励")
     job = _Run(ctx, holiday_buffs(ctx.now))

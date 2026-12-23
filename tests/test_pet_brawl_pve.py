@@ -8,7 +8,7 @@ from tests.support import Fake, run
 
 LEVELS = [2200101, 2200102, 2200103, 2200104, 2200105, 2200106]
 ROWS = [{"id": c, "prevId": 1 if i == 0 else LEVELS[i - 1], "layerId": 1, "name": f"关{i + 1}"} for i, c in enumerate(LEVELS)]
-HELPER = {"dayNumMax": 2, "challengeTicket": 100}  # 真表 cg1_20261116_2 PetBattleHelperPve / PetBattleDungeonPve（测试快照里没有）
+HELPER = {"dayNumMax": 2, "challengeTicket": 100}  # 真表 cg1_20261116_2 PetBattleHelperPve / PetBattleDungeonPve
 
 
 class Server:
@@ -48,8 +48,7 @@ class Server:
 
 class PetBrawlPveTest(unittest.TestCase):
     def setUp(self):
-        for name, value in (("WAIT_DELAY", (0.0, 0.0)), ("FIGHT_DELAY", (0.0, 0.0)),
-                            ("levels", lambda: [dict(r) for r in ROWS]), ("helper", lambda: dict(HELPER))):
+        for name, value in (("levels", lambda: [dict(r) for r in ROWS]), ("helper", lambda: dict(HELPER))):
             patcher = mock.patch.object(pve, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -68,7 +67,7 @@ class PetBrawlPveTest(unittest.TestCase):
         self.assertEqual(self.entered(conn), LEVELS + [2200106, 2200106])
         self.assertEqual(server.count, 2)
         self.assertTrue(r.day_done)
-        self.assertIn("今日免费次数剩 0", r.detail)
+        self.assertIn("今天免费次数还剩 0", r.detail)
 
     def test_never_enters_a_cleared_level_without_free_runs(self):
         conn, r = self.go(Server(copy=LEVELS, count=2))

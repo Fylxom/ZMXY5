@@ -4,7 +4,8 @@
 开始前逐项核对（任何一项读不到就不请求）：服务器记录里该关 ``passNum>0``；战力 ≥ ``Sweep`` 表该关 ``powerMin``
 （登录快照不够时再读一次 ``characterHandler.getPower`` 取 p1/p2 较大者）；``sweepEnergy`` 够扣
 （``ConsumeConfig[7]`` 每次 10）；与手打共用的神兽森林免费次数（``quota.of``）> 0。
-每次响应里的新 ``passNum`` 用于下一次请求，与客户端 SweepProxy 一致；两次扫荡间隔 1 秒。
+每次响应里的新 ``passNum`` 用于下一次请求，与客户端 SweepProxy 一致；两次扫荡之间不等，
+只有被服务器明确拒绝（没执行）才等 ``GAP`` 秒重发（``may_resend``）。
 选项同其他副本：``levels`` + ``times``；模式在行上点按选择（扫荡 / 手打，默认扫荡）。
 被顶号打断：和手打一样，每次扫荡前在断点里记见证 ``{关卡}?left`` = 扫荡前的免费剩余次数，继续时由 ``dungeon.settle_rechecks``
 按重新登录读到的次数判断那一次算没算（少了 = 算了，不重扫；没少 = 重扫；读不到 = 不扫）。手打和扫荡的见证格式相同，换了模式也能接上。
@@ -16,12 +17,12 @@ from .. import daycut, dungeon, api, protocol as p, quota, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome
 from ..taskdef import RECHECK
 from . import special
-from .rewards import with_idle_error
+from .rewards import may_resend, with_idle_error
 
 ID = "forest"
 R_SWEEP = "scene.copyHandler.sweep"
 R_POWER = api.R_POWER
-GAP = 1.0
+GAP = 1.0  # 被拒后等几秒重发，见 may_resend
 TYPES, BOSS = (25,), False
 
 
@@ -68,7 +69,7 @@ def run(ctx: TaskContext) -> TaskResult:
     if not ctx.options.get("levels"):
         return TaskResult(ID, SKIPPED, "没有选择关卡")
     if times == 0:
-        return TaskResult(ID, SKIPPED, "每关次数留空，不执行")
+        return TaskResult(ID, SKIPPED, "每关次数是 0，不执行")
     levels = []
     for raw_mid in ctx.options["levels"]:
         lv = special.level_of(TYPES, BOSS, state.num(raw_mid) or 0)
@@ -100,13 +101,11 @@ def run(ctx: TaskContext) -> TaskResult:
                 why = f"{lv.name}：{why}"
                 break
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"{'，'.join(parts) or '尚无完成的关卡'}；{exc}") from exc
-    text = ("已扫荡 " + "、".join(parts)) if parts else ""
-    if gains.items:
-        text += f"；获得 {gains.text()}"
+        raise UncertainOutcome((f"扫荡 {'、'.join(parts)}；" if parts else "") + str(exc)) from exc
+    text = (f"扫荡 {'、'.join(parts)}" if parts else "") + dungeon.gain_note(gains)
     if why:
         status = BLOCKED if failed else SUBMITTED if parts else SKIPPED
-        return TaskResult(ID, status, f"{text + '；' if text else ''}停止于 {why}")
+        return TaskResult(ID, status, f"{text + '；' if text else ''}停在 {why}")
     return TaskResult(ID, SUBMITTED if parts else SKIPPED, text or "没有可用的免费次数")
 
 
@@ -125,7 +124,7 @@ def sweep_level(ctx: TaskContext, lv: dungeon.Level, times: int, energy: int, co
     q = quota.of(ctx.info, lv.mid)
     if q.left is None:
         return (0, energy), f"无法确认免费次数（{q.why}），未请求扫荡", True
-    spent, done = ctx.session.spent, 0
+    spent, done, tries = ctx.session.spent, 0, 0
     ctx.log(f"{lv.name} 扫荡 0/{times}")
     while done < times:
         if ctx.stopped:
@@ -136,10 +135,10 @@ def sweep_level(ctx: TaskContext, lv: dungeon.Level, times: int, energy: int, co
             return (done, energy), why, False
         if energy < cost:
             return (done, energy), f"速通能量 {energy} 不足 {cost}", False
-        if not ctx.sleep(GAP):
+        if not ctx.sleep(GAP if tries else 0):  # 0 = 不等，只看有没有停止 / 断线
             if ctx.stopped:
                 return (done, energy), "已被用户停止", False
-            return (done, energy), with_idle_error(ctx, "扫荡间隔等待时连接中断"), True
+            return (done, energy), with_idle_error(ctx, "扫荡前连接中断"), True
         witness = f"{lv.mid}{RECHECK}"
         ctx.progress[witness] = int(q.left - spent[q.key])  # 见证：这次扫荡前的免费剩余次数（上面已确认 > 0）；被顶号时留在断点里
         try:
@@ -147,6 +146,10 @@ def sweep_level(ctx: TaskContext, lv: dungeon.Level, times: int, energy: int, co
                 response = ctx.request(R_SWEEP, {"mid": lv.mid, "type": 0, "passNum": pass_num})
         except p.AllianceError as exc:
             ctx.progress.pop(witness, None)
+            if may_resend(exc, tries, rushed=done > 0):
+                tries += 1
+                ctx.log(f"{lv.name} 扫荡被拒：{exc}（没有执行），{GAP:g} 秒后重发")
+                continue
             return (done, energy), f"服务器拒绝扫荡：{exc}", True
         ctx.progress.pop(witness, None)
         gains.add(response, ctx.session.drain_pushes())
@@ -156,6 +159,6 @@ def sweep_level(ctx: TaskContext, lv: dungeon.Level, times: int, energy: int, co
         new_pass = state.num(updated.get("passNum")) if updated else None
         if new_pass is not None and new_pass > 0:
             pass_num = new_pass
-        done += 1
+        done, tries = done + 1, 0
         ctx.log(f"{lv.name} 扫荡 {done}/{times}")
     return (done, energy), "", False

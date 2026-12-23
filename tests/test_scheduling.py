@@ -19,16 +19,19 @@ from tests.support import close_window
 from zmxy import core, entry, scheduling, store, timeplan, timerlog
 
 try:
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
+except ImportError:
+    QApplication = None
+else:
     from zmxy import gui
+    from zmxy.mainwin.rules import Job
     from zmxy.dialogs import ChoiceDialog
     from zmxy.instance import Instance
     from zmxy.mainwin import events, rules
     from zmxy.tasks import boss_raid, chapter_role, last_rewards
     from zmxy.widgets import Card
-except ImportError:
-    QApplication = None
 
 
 class ScheduleTests(unittest.TestCase):
@@ -106,6 +109,13 @@ class ScheduleTests(unittest.TestCase):
         fake.assert_not_called()
         cls.return_value.save.assert_not_called()
 
+    def test_minute_check_does_not_import_what_only_running_or_registering_needs(self):
+        """每分钟唤起一次：界面、联网、登记任务计划用的模块都不该跟着导入。"""
+        code = "import sys, zmxy.entry, zmxy.globalcfg, zmxy.store; print(*sys.modules)"
+        out = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(__file__).parents[1], capture_output=True, text=True, check=True).stdout.split()
+        self.assertIn("zmxy.scheduling", out)
+        self.assertEqual([m for m in ("PySide6", "ssl", "http.client", "subprocess", "xml.etree.ElementTree", "zmxy.session", "zmxy.protocol", "zmxy.core") if m in out], [])
+
     def test_due_preflight_passes_background_flag_without_saving_done(self):
         fake = mock.Mock()
         # _trace_crashes 会写真实设置目录的 crash_log.txt，测试里不能真跑
@@ -180,7 +190,7 @@ class BackgroundTests(unittest.TestCase):
     def test_background_round_uses_saved_slot_and_options_logs_and_never_shows_window(self):
         accounts = []
 
-        def execute(items, *, emit, stop):
+        def execute(items, *, emit, stop, **_):
             accounts.extend(items)
             emit(items[0], core.TaskResult("pvp_match", core.PROGRESS, "正在执行"))
             emit(items[0], core.TaskResult("pvp_match", core.SUBMITTED, "离线完成"))
@@ -197,8 +207,14 @@ class BackgroundTests(unittest.TestCase):
         self.assertFalse(self.win.isVisible())
         text = self.log.read_text(encoding="utf-8")
         self.assertIn("离线完成", text)
-        self.assertIn("执行结束", text)
+        self.assertIn("执行完了：做成 1 项", text)
+        self.assertRegex(text, r"用了 \d+ 秒")
         self.assertEqual(globalcfg_mod().due(store.Store(self.store.path)), [])
+
+    def test_time_spent_is_told_to_the_second(self):
+        for seconds, said in ((0.2, "1 秒"), (45.4, "45 秒"), (59.6, "1 分"), (351, "5 分 51 秒"), (3723, "1 小时 2 分 3 秒")):
+            with self.subTest(seconds), mock.patch("zmxy.mainwin.rules.time.monotonic", return_value=1000 + seconds):
+                self.assertEqual(Job(frozenset(), began=1000).summary(), f"执行完了：用了 {said}")
 
     def test_recognizing_returning_limited_event_moves_it_up_but_leaves_switch_off(self):
         acc = self.store.accounts[0]
@@ -213,24 +229,8 @@ class BackgroundTests(unittest.TestCase):
         self.assertNotIn("cloud_ladder", self.win._ended_ids())
         self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf"])
 
-    def test_reopen_switch_on_turns_back_only_switches_closed_by_ending(self):
-        acc = self.store.accounts[0]
-        self.store.save_cfg(acc, 2)["tasks"] = ["pet_elf", "cloud_ladder"]
-        self.store.save_cfg(acc, 3)["tasks"] = ["pet_elf"]  # 用户自己没开
-        self.store.save_cfg(acc, 4)["tasks"] = ["cloud_ladder"]  # 这个存档没开“重新开放自动打开”
-        self.store.data["limited"] = {"at": 0, "ended": []}
-        self.store.set_reopen(acc, 2, True)
-        self.store.set_reopen(acc, 3, True)
-        with mock.patch.object(self.win, "_build_limited"), mock.patch.object(self.win, "on_select"):
-            self.win._on_limited({"at": 1, "ended": ["cloud_ladder"]})
-            self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf"])
-            self.win._on_limited({"at": 2, "ended": []})  # 重新开放：开关开着 → 打开回来
-        self.assertEqual(self.store.save_view(acc, 2)["tasks"], ["pet_elf", "cloud_ladder"])
-        self.assertEqual(self.store.save_view(acc, 3)["tasks"], ["pet_elf"])
-        self.assertEqual(self.store.save_view(acc, 4)["tasks"], [])  # 按存档：没开的不动
-
     def test_reopen_switch_follows_selected_save(self):
-        """活动页“重新开放自动打开”按存档：换存档时开关跟着变，点开关只改当前存档（用户 2026-12-15）。"""
+        """活动页“自动打开活动”按存档：换存档时开关跟着变，点开关只改当前存档（用户 2026-12-15）。"""
         acc = self.store.accounts[0]
         self.win.current = 0
         self.win.acc_slots[self.win._acc_key(acc)] = 2
@@ -246,33 +246,118 @@ class BackgroundTests(unittest.TestCase):
         self.win.on_select()
         self.assertTrue(self.win.reopen_var.get())
 
-    def test_manually_reopened_switch_is_not_auto_reopened_later(self):
-        tid = "double11_dog"
-        self.store.set_reopen(self.store.accounts[0], 2, True)
-        self.win.current = 0
-        self.win.acc_slots[self.win._acc_key(self.store.accounts[0])] = 2
-        self.win.on_select()
-        self.win.task_vars[tid].set(True)
-        self.win.save_tasks()
-        self.win._on_limited({"at": 1, "ended": [tid]})
-        self.win.task_vars[tid].set(True)  # 用户手动打开又关掉：归用户管
-        self.win.save_tasks()
-        self.win.task_vars[tid].set(False)
-        self.win.save_tasks()
-        self.win._on_limited({"at": 2, "ended": [tid]})
-        self.win._on_limited({"at": 3, "ended": []})
-        self.assertFalse(self.win.task_vars[tid].get())
+    def _activities(self, **windows):
+        """活动页只留这几个活动，各自给定开放时段 [(起, 止), …]（天）。"""
+        from zmxy.taskdef import TaskSpec
+        day = 86400
+        specs = [TaskSpec(id=tid, title=self.win.specs[tid].title, run=None, group="活动", account_wide=self.win.specs[tid].account_wide,
+                          window=lambda now, spans=spans: any(a * day <= now < b * day for a, b in spans)) for tid, spans in windows.items()]
+        for patch in (mock.patch.object(self.win, "limited_specs", specs), mock.patch.object(self.win, "_build_limited")):
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def test_save_end_reset_reopens_that_save_when_switch_on(self):
-        acc = self.store.accounts[0]
-        key = chapter_role.END
-        task_id = rules.SAVE_END[key]
-        self.store.save_cfg(acc, 2).update(tasks=[task_id], profile={})
+    def _on(self, slot):
+        return sorted(self.store.save_view(self.store.accounts[0], slot).get("tasks", ()))
+
+    def test_auto_open_opens_all_ongoing_once_per_run(self):
+        """用户 2026-12-23：开着就打开全部进行中的活动；用户关掉的这一次不再开，返场再开。"""
+        acc, day = self.store.accounts[0], 86400
+        self._activities(cloud_ladder=[(10, 20), (40, 50)], danfang=[(15, 60)], hallowmas=[(1, 5)])
+        self.store.save_cfg(acc, 2)["tasks"] = ["pet_elf"]
+        self.store.save_cfg(acc, 3)["tasks"] = ["pet_elf"]  # 没开这个开关
         self.store.set_reopen(acc, 2, True)
-        self.win._on_save_end((acc, 2, {key: True}))
-        self.assertEqual(self.store.save_view(acc, 2)["tasks"], [])
-        self.win._on_save_end((acc, 2, {key: False}))
-        self.assertEqual(self.store.save_view(acc, 2)["tasks"], [task_id])
+        self.store.data["limited"] = {"at": 1, "ended": ["danfang"]}
+        self.win._auto_open(12 * day)
+        self.assertEqual((self._on(2), self._on(3)), (["cloud_ladder", "pet_elf"], ["pet_elf"]))
+        self.store.save_cfg(acc, 2)["tasks"] = ["pet_elf"]  # 用户关掉
+        self.win._auto_open(16 * day)  # 新开的打开，关掉的不动
+        self.assertEqual(self._on(2), ["danfang", "pet_elf"])
+        self.assertEqual(self.store.data["limited"]["ended"], [])
+        self.win._auto_open(41 * day)  # 中间没识别到结束也算返场
+        self.assertEqual(self._on(2), ["cloud_ladder", "danfang", "pet_elf"])
+
+    def test_auto_open_toggle_opens_now_and_starts_over(self):
+        acc = self.store.accounts[0]
+        self._activities(cloud_ladder=[(0, 99999)])
+        self.win.current = 0
+        self.win.acc_slots[self.win._acc_key(acc)] = 2
+        self.win.on_select()
+        for _ in range(2):  # 关掉再打开这个开关 = 重新全部打开
+            self.win.reopen_var.set(True)
+            self.win._reopen_toggled()
+            self.assertEqual(self._on(2), ["cloud_ladder"])
+            self.assertTrue(self.win.task_vars["cloud_ladder"].get())
+            self.win.task_vars["cloud_ladder"].set(False)
+            self.win.save_tasks()
+            self.win._auto_open()
+            self.assertEqual(self._on(2), [])
+            self.win.reopen_var.set(False)
+            self.win._reopen_toggled()
+
+    def test_auto_open_click_redraws_page(self):
+        """真点开关：活动页在开关自己的回调里重画，不出错，新画的开关是开着的。"""
+        acc = self.store.accounts[0]
+        self.store.data["limited"] = {"at": 1, "ended": ["christmas"]}
+        self.win.current = 0
+        self.win.acc_slots[self.win._acc_key(acc)] = 2
+        self.win.on_select()
+        with mock.patch("zmxy.results._is_open", side_effect=lambda spec, now: spec.id == "christmas"):
+            QTest.mouseClick(self.win.reopen_var, Qt.LeftButton)
+            QApplication.processEvents()
+        self.assertEqual(self._on(2), ["christmas"])
+        self.assertTrue(self.win.reopen_var.get() and self.win.task_vars["christmas"].get())
+        self.assertNotIn("christmas", self.win._ended_ids())
+
+    def test_auto_open_account_wide_follows_its_save(self):
+        acc = self.store.accounts[0]
+        self._activities(pet_cup_guess=[(0, 99999)])
+        cfg = self.store.wide_cfg(acc["username"], "pet_cup_guess")
+        cfg.update(on=False, record=3)
+        for slot in (2, 3):
+            self.store.save_cfg(acc, slot)
+        self.store.set_reopen(acc, 2, True)
+        self.win._auto_open()
+        self.assertFalse(cfg["on"])  # 存档 2 不是它的执行存档
+        self.store.set_reopen(acc, 3, True)
+        self.win._auto_open()
+        self.assertTrue(cfg["on"])
+
+    def test_auto_open_runs_before_start_and_daily_timer(self):
+        acc = self.store.accounts[0]
+        self.win.current = 0
+        with mock.patch.object(self.win, "_auto_open") as go, mock.patch.object(self.win, "_begin"), \
+             mock.patch.object(self.win, "_launch"), mock.patch.object(self.win, "_confirm_start", return_value=False), \
+             mock.patch("zmxy.mainwin.running.notice"):
+            self.win.start(only="pet_elf")
+            go.assert_not_called()  # 只执行一个任务：不动开关
+            self.win.start()
+            self.assertEqual(go.call_count, 1)
+            cfg = globalcfg_mod()
+            with mock.patch.object(self.win, "_clock_slots", return_value=([2], False)):
+                self.win._run_timed(acc, 2, cfg.PREFIX + cfg.DAILY)
+            self.assertEqual(go.call_count, 2)
+
+    def test_new_season_clears_old_end_mark(self):
+        """2026-12-23 盛典换季：上一季的“做完了”不能让新一季继续显示“已结束”，自动打开也不能跳过它。"""
+        from zmxy import results
+        acc, key, tid = self.store.accounts[0], "festival_end", "festival"
+        season = [(1, "1@old")]
+        self._activities(festival=[(0, 99999)])
+        self.win.current = 0
+        self.win.acc_slots[self.win._acc_key(acc)] = 2
+        self.store.save_cfg(acc, 2).update(tasks=[tid], profile={})
+        self.store.set_reopen(acc, 2, True)
+        self.store.data["limited"] = {"at": 1, "ended": []}
+        self.win.on_select()
+        with mock.patch.object(results, "_season", side_effect=lambda t: season[0] if t == tid else None):
+            self.win._on_save_end((acc, 2, {key: True}))
+            self.win._auto_open()
+            self.assertEqual(self._on(2), [])  # 这一季做完了：不打开
+            self.assertIn(tid, self.win._ended_ids())
+            season[0] = (2, "2@new")
+            self.assertNotIn(tid, self.win._ended_ids())
+            self.win._auto_open()
+        self.assertEqual(self._on(2), [tid])
 
     def test_first_login_after_table_update_recognizes_once(self):
         from zmxy import data, runner
@@ -328,62 +413,78 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.store.save_view(acc, 2)["tasks"], [])
         self.assertFalse(self.store.save_view(acc, 2)["profile"][key])
 
+    def _picked(self):
+        """定时页展开的那一项里：{(账号, 存档)}（选了的, 选了但做不了的）。"""
+        rows = [(acc["username"], row) for acc, row in self.win.timer_people]
+        return {(u, n) for u, row in rows for n in row.on}, {(u, n) for u, row in rows for n in row.stuck}
+
+    def _says(self, item):
+        """定时页一行外面写的（什么时候, 谁来做）。"""
+        return tuple(w.text() for w in self.win.timer_says[item])
+
     def test_timer_page_builds_and_saves_settings(self):
-        """定时页（账号栏最上面的“定时”）：所有定时项一页，改了直接存进 store.data["global"]。"""
+        """定时页（账号栏最上面的“定时”）：一项一行，点开改时间、选存档，改了直接存进 store.data["global"]。"""
         from zmxy import globalcfg
         self.win.show_global()
         self.assertTrue(self.win.global_view)
         self.assertIs(self.win.stack.currentWidget(), self.win.pages["global"])
-        self.assertEqual(sorted(self.win.global_clocks), sorted(globalcfg.AT_ITEMS))
-        cup, err = self.win.global_clocks["pet_cup_guess"], self.win.global_errors["pet_cup_guess"]
+        self.assertEqual(list(self.win.timer_rows), list(globalcfg.ITEMS))
+        self.assertFalse(any(row.fold.on for row in self.win.timer_rows.values()))
+        globalcfg.section(self.win.store, "pet_cup_guess")["on"] = True
+        self.win._fold_timer("pet_cup_guess")
+        cup = self.win.global_clocks["pet_cup_guess"]
         cup.set("09:00")  # 敲的时候不判断、不存
-        self.assertEqual(err.text(), "")
         self.assertEqual(globalcfg.section(self.win.store, "pet_cup_guess")["at"], "20:00")
-        cup.on_leave()  # 离开输入框：照存，红字说明不执行
-        self.assertEqual(err.text(), "设定时间超出范围，不执行")
+        cup.on_leave()  # 离开输入框：照存，外面那行写明不执行
+        self.assertIn("设定时间超出范围，不执行", self._says("pet_cup_guess")[0])
         self.assertEqual(globalcfg.section(self.win.store, "pet_cup_guess")["at"], "09:00")
-        self.assertNotIn(err, [cup.parentWidget().layout().itemAt(i).widget() for i in range(cup.parentWidget().layout().count())]
-                         if cup.parentWidget() and cup.parentWidget().layout() else [])
         cup.set("19:45")
         cup.on_leave()
         self.assertEqual(globalcfg.section(self.win.store, "pet_cup_guess")["at"], "19:45")
+        self.assertTrue(self._says("pet_cup_guess")[0].endswith("19:45"))
         self.win._save_session("pet_brawl", "noon")
-        self.win._save_delay("pet_brawl", "abc")  # 写错的分钟数不覆盖
+        self.win._save_delay("pet_brawl", "")  # 清空了还没填新的：不覆盖
         self.win._save_delay("pet_brawl", "12")
         cfg = globalcfg.section(store.Store(self.store.path), "pet_brawl")
         self.assertEqual((cfg["session"], cfg["delay"]), ("noon", 12))
-        self.win._toggle_global_day("world_boss", mock.Mock(on=True), 2)
-        self.assertEqual([n for _, n in globalcfg.rows(self.win.store)], [2])  # 只列出勾了的存档（斗神勾了存档 2）
         acc = self.store.accounts[0]
-        self.win.row_slot.set("存档 4")
-        self.win._add_row()
-        self.win.row_slot.set("存档 6")
-        self.win._add_row()
-        self.assertEqual([n for _, n in globalcfg.rows(self.win.store)], [2, 4, 6])
+        self.win._fold_timer("world_boss")  # 一次只展开一项
+        self.assertEqual([item for item, row in self.win.timer_rows.items() if row.fold.on], ["world_boss"])
+        self.win._toggle_global_day("world_boss", mock.Mock(on=True), 2)
         self.win._toggle_cell("pet_brawl", acc, 4)
-        self.win._toggle_cell("world_boss", acc, 6)  # 账号级：勾在存档 6 → 页面上的选存档也改成 6
-        self.assertTrue(self.win.table_chips[("world_boss", "u", 6)].on)
+        self.win._toggle_cell("world_boss", acc, 6)  # 账号级：选存档 6 → 页面上的选存档也改成 6
+        self.assertEqual(self._picked()[0], {("u", 6)})
         self.assertEqual(self.win._wide_cfg(acc, "world_boss")["record"], 6)
-        self.win._toggle_cell("world_boss", acc, 4)  # 换到存档 4：存档 6 那格跟着取消
-        self.assertFalse(self.win.table_chips[("world_boss", "u", 6)].on)
+        self.win._toggle_cell("world_boss", acc, 4)  # 换到存档 4：存档 6 跟着取消
+        self.assertEqual(self._picked()[0], {("u", 4)})
         saved = store.Store(self.store.path).data
         self.assertEqual(saved["global"]["pet_brawl"]["accounts"]["u"], {"slots": [4]})
         self.assertEqual(saved["global"]["world_boss"]["weekdays"], [2])
         self.assertIs(saved["global"]["world_boss"]["accounts"]["u"]["on"], True)
         self.assertEqual(saved["wide"]["u"]["world_boss"]["record"], 4)
-        self.win._toggle_column("arena_apply")  # 整列：一个都没勾 → 全勾
-        self.assertEqual(globalcfg.entry(self.win.store, "arena_apply", "u")["slots"], [2, 4, 6])
-        self.win._toggle_column("arena_apply")  # 有勾 → 全取消
-        self.assertEqual(globalcfg.entry(self.win.store, "arena_apply", "u")["slots"], [])
-        self.win._remove_row("u", 6)
-        self.assertEqual([n for _, n in globalcfg.rows(self.win.store)], [2, 4])
+        self.win._fold_timer("world_boss")  # 再点一下收起
+        self.assertIsNone(self.win.timer_open)
         self.win.current = 0
         self.win.global_view = False
         self.win.on_select()
         self.assertIsNot(self.win.stack.currentWidget(), self.win.pages["global"])  # 点账号回到原来的页面
 
+    def test_turning_on_an_item_nobody_does_unfolds_it(self):
+        """刚打开、还没选存档：直接展开让人选；选过的打开不展开；没打开的外面只留名字。"""
+        from zmxy import globalcfg
+        self.store.data["global"] = {}
+        self.win.show_global()
+        self.assertEqual(self._says(globalcfg.DAILY), ("", ""))
+        self.win._toggle_global(globalcfg.DAILY)
+        self.assertEqual((self.win.timer_open, self._says(globalcfg.DAILY)), (globalcfg.DAILY, ("每天 06:00", "还没选存档")))
+        globalcfg.entry(self.store, globalcfg.BOAT, "u")["slots"] = [2]
+        self.win._toggle_global(globalcfg.BOAT)
+        self.assertEqual((self.win.timer_open, self._says(globalcfg.BOAT)[1][:11]), (globalcfg.DAILY, "定时账号 · 存档 2"))
+        self.win._toggle_global(globalcfg.BOAT)
+        self.assertEqual(self._says(globalcfg.BOAT), ("", ""))
+
     def test_unpicked_not_done_and_marked(self):
-        """规则 1：该选的没选就不做；定时页表里勾了的那一格标橙色，鼠标停上去写着是哪几个。"""
+        """规则 1：该选的没选就不做；定时页外面写做不了，展开后那个存档标橙色、下面写着缺什么。"""
         from zmxy import globalcfg
         acc = self.store.accounts[0]
         acc["saves"]["1"] = {"tasks": ["wish_pool", "fulushou"], "options": {}}
@@ -397,20 +498,126 @@ class BackgroundTests(unittest.TestCase):
         accounts = self.win._daily_accounts(acc, [1])
         self.assertEqual([a.tasks for a in accounts], [("wish_pool",)])
         self.assertEqual(self.win._ancient_accounts(acc, [1]), [])
-        globalcfg.add_row(self.win.store, "u", 1)
+        globalcfg.section(self.win.store, globalcfg.DAILY).update(on=True, accounts={})
         self.win.show_global()
+        self.win._fold_timer(globalcfg.DAILY)
         self.win._toggle_cell(globalcfg.DAILY, acc, 1)
-        chip = self.win.table_chips[(globalcfg.DAILY, "u", 1)]
-        self.assertTrue(chip.on and chip.warn)
-        self.assertIn("福禄寿", chip._tip.text)
-        self.assertFalse(self.win.table_chips[(globalcfg.ANCIENT, "u", 1)].warn)  # 没勾的不标
+        self.assertEqual(self._picked(), ({("u", 1)}, {("u", 1)}))
+        self.assertTrue(self._says(globalcfg.DAILY)[1].endswith("，做不了"))
+        self.assertEqual(self.win.timer_stuck.text(), "福禄寿没选关，橙色的到点不做")  # 上面已经标出是哪些，不再念一遍
+        with mock.patch.object(self.win, "missing_picks", side_effect=lambda _item, _acc, slot: ["甲没选"] if slot == 1 else ["乙没选"]):
+            for slot in (2, 3):
+                self.win._toggle_cell(globalcfg.DAILY, acc, slot)
+            self.assertEqual(self.win.timer_stuck.text(), "甲没选，到点不做：定时账号 存档 1\n乙没选，到点不做：定时账号 存档 2、3")
+            for slot in (2, 3):
+                self.win._toggle_cell(globalcfg.DAILY, acc, slot)
         acc["saves"]["1"]["options"]["fulushou"] = {"levels": [1]}
         self.assertEqual(self.win.missing_picks(globalcfg.DAILY, acc, 1), [])
-        self.win._render_table()  # 回到定时页时重画
-        self.assertFalse(self.win.table_chips[(globalcfg.DAILY, "u", 1)].warn)
+        self.win.refresh_global_status()  # 回到定时页时重写
+        self.assertEqual((self._picked()[1], self.win.timer_stuck.text(), self._says(globalcfg.DAILY)[1]), (set(), "", "定时账号 · 存档 1"))
         self.assertTrue(self.win._unpicked(acc, None, "world_boss"))  # 账号级：选项按登录账号存
         self.win._wide_cfg(acc, "world_boss").setdefault("options", {})["world_boss"] = {"levels": [1]}
         self.assertFalse(self.win._unpicked(acc, None, "world_boss"))
+
+    def _three_saves(self):
+        """两个账号三个设好的存档：u 的存档 1、2，v 的存档 1；定时项全开、一个存档都没选。"""
+        from zmxy import globalcfg
+        self.store.accounts[0]["saves"] = {"1": {"tasks": ["fulushou"], "weekly": ["ancient_wilderness"], "options": {}},
+                                           "2": {"tasks": ["fulushou"], "weekly": ["star_maze"], "options": {"fulushou": {"levels": [1]}}}}
+        self.store.accounts.append({"username": "v", "name": "第二个", "saves": {"1": {"tasks": [], "weekly": ["demon_tower"], "options": {}}}})
+        self.store.data["global"] = {}
+        for item in globalcfg.ITEMS:
+            globalcfg.section(self.store, item)["on"] = True
+
+    def test_pick_all_leaves_picked_accounts_alone(self):
+        """全选：还没选的账号选上账号栏上写的那个存档（账号级的 = 它自己选的存档），已经选了的不动；清空全部取消。"""
+        from zmxy import globalcfg
+        self._three_saves()
+        first, second = self.store.accounts
+        self.win.acc_slots[self.win._acc_key(second)] = 3
+        globalcfg.entry(self.store, globalcfg.DAILY, "u")["slots"] = [1, 2]
+        self.win._wide_cfg(first, "world_boss")["record"] = 2
+        self.win._wide_cfg(second, "world_boss").update(multi=True, week=[8] * 7)  # 按星期换存档的：改成固定这一个
+        self.win.show_global()
+        for item, want in ((globalcfg.DAILY, {("u", 1), ("u", 2), ("v", 3)}), ("world_boss", {("u", 2), ("v", 8)})):
+            with self.subTest(item):
+                self.win._fold_timer(item)
+                self.win._pick_all(item, True)
+                self.assertEqual(self._picked()[0], want)
+                self.win._pick_all(item, False)
+                self.assertEqual(self._picked()[0], set())
+                self.assertEqual(globalcfg.targets(self.store, item), [])
+        self.assertFalse(self.win._wide_cfg(second, "world_boss")["multi"])
+
+    def test_ancient_timer_changes_what_weekly_still_has_to_do(self):
+        """上古蛮荒归它自己的定时项管以后，周常那一行做不了的原因跟着变：不再是蛮荒没选关，而是没别的可做。"""
+        from zmxy import globalcfg
+        self._three_saves()
+        acc = self.store.accounts[0]
+        globalcfg.entry(self.store, globalcfg.WEEKLY, "u")["slots"] = [1]
+        self.win.show_global()
+        self.win._fold_timer(globalcfg.WEEKLY)
+        self.assertIn("上古蛮荒没选关", self.win.timer_stuck.text())
+        self.win._toggle_cell(globalcfg.ANCIENT, acc, 1)
+        self.assertIn("周常页一个任务都没打开", self.win.timer_stuck.text())
+
+    def test_entering_timer_page_again_shows_what_changed_elsewhere(self):
+        """离开定时页以后在别处改了账号名、账号、存档、时间、该选的没选、开打时间、服务器时间差：再进来看到的都是新的，展开着的那项还展开着。"""
+        from zmxy import globalcfg, servertime, unionplan
+        from PySide6.QtWidgets import QLabel
+        self._three_saves()
+        acc = self.store.accounts[0]
+        for item in (globalcfg.DAILY, globalcfg.UNION):
+            globalcfg.entry(self.store, item, "u")["slots"] = [1]
+        texts = lambda: [w.text() for w in self.win.pages["global"].findChildren(QLabel)]
+        with mock.patch.object(servertime, "known", return_value=False):
+            self.win.show_global()
+        self.win._fold_timer(globalcfg.DAILY)
+        self.assertIn("福禄寿没选关", self.win.timer_stuck.text())
+        self.assertTrue(any("按本机时间；" in t for t in texts()))
+        self.win.select(0)  # 离开定时页
+        acc["name"] = "改了名"
+        acc["saves"]["1"]["options"]["fulushou"] = {"levels": [1]}
+        self.store.accounts.append({"username": "w", "name": "新来的", "saves": {}})
+        globalcfg.entry(self.store, globalcfg.DAILY, "w")["slots"] = [3]
+        globalcfg.section(self.store, globalcfg.DAILY)["at"] = "07:35"
+        now = servertime.clock()
+        with mock.patch.object(unionplan, "known", side_effect=lambda cfg, names, now: [(key, "2026-12-26 20:00") for key in names]), \
+                mock.patch.object(servertime, "known", return_value=True), mock.patch.object(servertime, "offset", return_value=9.0), \
+                mock.patch.object(servertime, "clock", return_value=now):
+            self.win.show_global()
+            self.assertEqual([row.name for _, row in self.win.timer_people], ["改了名", "第二个", "新来的"])
+            self.assertEqual(self._picked(), ({("u", 1), ("w", 3)}, set()))
+            self.assertEqual(self._says(globalcfg.DAILY), ("每天 07:35", "2 个存档"))
+            self.assertEqual(self.win.global_clocks[globalcfg.DAILY].get(), "07:35")
+            self.assertEqual(self._says(globalcfg.UNION)[0], "12/26 20:00 开打前 3 分钟")
+            self.assertIn("按服务器时间，比本机快 9 秒", texts())
+            self.win._fold_timer(globalcfg.UNION)
+            self.assertIn("12/26 20:00 开打：改了名 · 存档 1", self.win.timer_note.text())
+
+    def test_time_boat_runs_before_daily_and_only_logs_in_when_it_may_exchange(self):
+        from zmxy import globalcfg, servertime, state
+        acc = self.store.accounts[0]
+        acc["saves"]["2"] = {"tasks": ["wish_pool"], "options": {"forest": {"levels": [300101]}, "time_boat": {"counts": {"2": 12}}}}
+        self.assertEqual(self.win.missing_picks(globalcfg.BOAT, acc, 2), ["九宫玄塔没选关", "噩梦关卡没选关"])
+        for item in (globalcfg.DAILY, globalcfg.BOAT):
+            globalcfg.section(self.store, item)["on"] = True
+            globalcfg.entry(self.store, item, "u")["slots"] = [2]
+        at = lambda day: datetime(2026, 12, day, 12, tzinfo=servertime.CN).timestamp()
+        with mock.patch.object(state, "growth_table_week", return_value=(3, datetime(2026, 12, 28, 23, 59, 59))), \
+                mock.patch("zmxy.online.known_growth_week", return_value=None):
+            with mock.patch.object(servertime, "now", return_value=at(23)):
+                [item] = self.win._boat_accounts(acc, [2])
+                self.assertEqual((item.tasks, item.options["forest"]), (("time_boat_auto",), {"levels": [300101]}))
+        with mock.patch.object(state, "growth_table_week", return_value=(4, datetime(2027, 1, 4, 23, 59, 59))), \
+                mock.patch("zmxy.online.known_growth_week", return_value=None), mock.patch.object(servertime, "now", return_value=at(30)):
+            self.assertEqual(self.win._boat_accounts(acc, [2]), [])  # 翅膀光环周、噩梦没选关：不登录
+        started = []
+        with mock.patch.object(globalcfg, "due", return_value=[globalcfg.DAILY, globalcfg.BOAT]), \
+                mock.patch.object(self.win, "_run_timed", side_effect=lambda a, s, tid: started.append(tid) or True):
+            self.win._tick_timers()
+        self.assertEqual(started, [globalcfg.queue_id(globalcfg.BOAT)])  # 同一账号一次一个：先时光之舟
+        self.assertEqual([q[2] for q in self.win.timer_queue], [globalcfg.queue_id(globalcfg.DAILY)])
 
     def test_weekly_switches(self):
         """周常页每个任务一个开关（世界Boss有自己的定时，没有）；存在存档的 "weekly"，“自动配置并执行”只做打开的。"""
@@ -452,8 +659,8 @@ class BackgroundTests(unittest.TestCase):
         with mock.patch.object(self.win, "_launch"), mock.patch.object(timerlog, "write") as write:
             self.win._run_timed(acc, None, "world_boss")
             self.win._run_timed(acc, None, "world_boss")  # 下一次是到点排的
-        self.assertIn("立即执行，开始执行", write.call_args_list[0].args[3])
-        self.assertIn("到点，开始执行", write.call_args_list[1].args[3])
+        self.assertIn("立即执行，开始做", write.call_args_list[0].args[3])
+        self.assertIn("到点，开始做", write.call_args_list[1].args[3])
 
     def test_timer_page_opens_after_background_registered(self):
         """后台定时已登记（真实程序启动后的常态）再点“定时”：页面要真的切过去（11-09 用户截图：标题变了、下面还是日常页）。"""
@@ -469,8 +676,8 @@ class BackgroundTests(unittest.TestCase):
     def test_open_hour_tasks_are_on_weekly_page(self):
         """有开放时间的任务回到周常页“有开放时间”那一块（手动执行在这里，定时在定时页）；世界Boss、联盟Boss在周常那一块。"""
         for tid in rules.OPEN_HOURS + (boss_raid.WORLD_ID, "union_boss"):
-            self.assertIn(tid, self.win.exec_btns)
-        self.assertNotIn("garden", self.win.exec_btns)
+            self.assertTrue(self.win.pages["weekly"].isAncestorOf(self.win.task_labels[tid]), tid)
+        self.assertNotIn("garden", self.win.task_labels)
         self.assertIn("uid_lookup", self.win.exec_btns)  # 周常页最底下
         self.assertNotIn("timed", self.win.pages)
 
@@ -481,6 +688,21 @@ class BackgroundTests(unittest.TestCase):
             card = card.parentWidget()
         widgets = [layout.itemAt(i).widget() for i in range(layout.count()) if layout.itemAt(i).widget() is not None]
         self.assertIs(widgets[-1], card)
+
+    def test_uid_result_stays_in_the_log_after_its_window_closes(self):
+        """2026-12-23 用户要求：资料窗口关掉后，从日志那一行再打开对应的。"""
+        who = SimpleNamespace(key=("u", 2), name="账号1 · 存档 2", slot=2, wide=False)
+        popups = [{"title": "UID 7", "text": "七"}, {"title": "UID 8", "text": "八"}]
+        seen = []
+        self.win.background = False
+        with mock.patch.object(self.win, "isVisible", return_value=True), \
+             mock.patch.object(self.win, "_show_uid_popup", side_effect=lambda popup: seen.append((popup, len(self.win.table.rows)))):
+            before = len(self.win.table.rows)
+            for n, popup in enumerate(popups):
+                self.win._on_result((who, core.TaskResult("uid_lookup", core.SUBMITTED, f"UID {n} 查询完成", popup=popup)))
+        self.assertEqual(seen, [(popups[0], before + 1), (popups[1], before + 2)])  # 弹窗开着时日志那一行已经写好
+        self.assertEqual(list(self.win.table.papers.values()), popups)
+        self.assertEqual(self.win.table.on_open, self.win._show_uid_popup)
 
     def test_network_failure_schedules_retry(self):
         from zmxy import globalcfg
@@ -494,7 +716,7 @@ class BackgroundTests(unittest.TestCase):
         self.win._on_result((item, result))
         retry = globalcfg.section(self.store, "pvp_match")["retry"]
         self.assertEqual(retry[globalcfg.retry_key("u", 2)]["n"], 1)
-        self.assertIn("第 1 次重试", self.log.read_text(encoding="utf-8"))
+        self.assertIn("再试（第 1 次）", self.log.read_text(encoding="utf-8"))
         wrong = core.TaskResult("login", core.ERROR, "登录/进入角色失败：账号或密码有误：密码错误")
         self.win._on_result((item, wrong))
         self.assertEqual(retry[globalcfg.retry_key("u", 2)]["n"], 1)  # 密码错不重试
@@ -502,18 +724,19 @@ class BackgroundTests(unittest.TestCase):
     def test_world_boss_is_weekly_task_with_auto_count(self):
         tid = boss_raid.WORLD_ID
         self.assertIn(tid, self.win.weekly_ids)
-        self.assertIn(tid, self.win.auto_ids)
+        self.assertIsNotNone(self.win.specs[tid].auto)
         self.assertIn(tid, self.win.count_vars)
         self.assertIn(tid, self.win.weekly_run_ids)
         self.assertNotIn(tid, rules.HIDDEN)
         self.assertNotIn(tid, self.win.mode_vars)
         self.assertNotIn(tid, self.win.wide_labels)
-        card = self.win.task_labels[tid]
-        while card is not None and not isinstance(card, Card):
-            card = card.parentWidget()
-        layout = self.win.page_lays["weekly"]
-        card_index = next(i for i in range(layout.count()) if layout.itemAt(i).widget() is card)
-        self.assertEqual(layout.itemAt(card_index - 1).layout().itemAt(0).widget().text(), "周常")
+        def card_of(task):
+            card = self.win.task_labels[task]
+            while card is not None and not isinstance(card, Card):
+                card = card.parentWidget()
+            return card
+        self.assertIsNotNone(card_of(tid))
+        self.assertIs(card_of(tid), card_of("ten_jue"))  # 和十绝阵等周常任务在同一块，不在“有开放时间”那块
 
         acc = self.store.accounts[0]
         cfg = self.win._wide_cfg(acc, tid)
@@ -623,11 +846,10 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(launch.call_count, 1)
         [account] = launch.call_args.args[0]
         self.assertEqual((account.tasks, account.config.record_index), (("alliance",), 6))
-        self.assertIn("定时·联盟贡献", launch.call_args.args[1])
+        self.assertIn("定时「联盟贡献」", launch.call_args.args[1])
 
     def _clock(self, h, m):
         """可以往后拨的服务器时间：self.now。"""
-        from datetime import datetime
         from zmxy import servertime
         self.now = datetime(2026, 11, 10, h, m)
         self.enterContext(mock.patch.object(servertime, "clock", side_effect=lambda *a: self.now))
@@ -652,7 +874,7 @@ class BackgroundTests(unittest.TestCase):
             self.win.timed_names.add(item.key)
             self.win._on_result((item, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
             self.win.timed_names.discard(item.key)
-            self.assertIn("00:20 第 1 次重试", self.log.read_text(encoding="utf-8"))
+            self.assertIn("00:20 再试（第 1 次）", self.log.read_text(encoding="utf-8"))
             self.now += timedelta(minutes=5)
             with mock.patch.object(self.win, "_net_ready", return_value=False):  # 网络还没恢复：到点了也先不登录
                 self.win._tick_timers()
@@ -672,7 +894,7 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual((again.tasks, again.config.record_index), (("alliance",), 6))
             self.win.timed_names.add(again.key)
             self.win._on_result((again, core.TaskResult("login", core.ERROR, self.NET_FAIL)))
-            self.assertIn("00:35 第 2 次重试", self.log.read_text(encoding="utf-8"))
+            self.assertIn("00:35 再试（第 2 次）", self.log.read_text(encoding="utf-8"))
             self.net_back()
             self.now += timedelta(minutes=30)
             self.win._tick_timers()
@@ -723,7 +945,6 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual([a.tasks for a in launch.call_args.args[0]], [("vip_gift",)])
 
     def test_clock_retry_does_not_cross_midnight(self):
-        from datetime import datetime
         globalcfg = globalcfg_mod()
         self.store.data["global"] = {}
         self.assertEqual(globalcfg.schedule_retry(self.store, "alliance", "u#", datetime(2026, 11, 10, 23, 50)), "23:55")
@@ -767,11 +988,107 @@ class BackgroundTests(unittest.TestCase):
         globalcfg.entry(self.store, "alliance", "u")["on"] = True  # 联盟贡献归它自己的定时
         with mock.patch.object(self.win, "_launch") as launch:
             self.win._tick_timers()
-            self.win._tick_timers()  # 同一账号一次只开始一个：联盟贡献先，下一轮日常和活动
-        calls = {c.args[1]: c.args[0] for c in launch.call_args_list}
-        daily = next(v for k, v in calls.items() if "日常和活动" in k)
-        self.assertEqual([(a.config.record_index + 1, a.tasks) for a in daily],
-                         [(2, ("vip_gift",)), (1, ("fulushou",)), (3, ("growth_road", "wish_pool"))])
+        [call] = launch.call_args_list  # 同时到点的合成一次；联盟贡献只做一遍
+        self.assertEqual([(a.config.record_index + 1, a.tasks) for a in call.args[0]],
+                         [(2, ("vip_gift", "alliance")), (1, ("fulushou",)), (3, ("growth_road", "wish_pool"))])
+        self.assertEqual(self.win.timer_queue, [])
+
+    # ---- 同时到点的合成一次执行
+    def _arm_together(self):
+        """日常和活动（存档 1、2）、联盟贡献（账号级，存档 2）、上古蛮荒（存档 2、3）同时到点。"""
+        self._at(12, 0)
+        globalcfg = self._arm_global(globalcfg_mod().DAILY)
+        level = self.win.specs["ancient_wilderness"].choices.items()[0][0]
+        saves = self.store.accounts[0]["saves"]
+        saves["1"] = {"tasks": ["wish_pool"]}
+        saves["2"] = {"tasks": ["wish_pool"], "options": {"ancient_wilderness": {"levels": [level], "times": 9}}}
+        saves["3"] = {"options": {"ancient_wilderness": {"levels": [level]}}}
+        self.store.data["wide"] = {"u": {"vip_gift": {"on": True, "record": 2}, "alliance": {"on": True, "record": 2}}}
+        for item, slots in ((globalcfg.DAILY, [1, 2]), (globalcfg.ANCIENT, [2, 3])):
+            globalcfg.section(self.store, item).update(on=True, at="00:00", growth=False)
+            globalcfg.entry(self.store, item, "u")["slots"] = slots
+        globalcfg.section(self.store, globalcfg.ALLIANCE).update(on=True, at="00:00")
+        globalcfg.entry(self.store, globalcfg.ALLIANCE, "u")["on"] = True
+        return globalcfg
+
+    def _run_together(self, results, press_stop=False):
+        """跑一次合并执行：results(执行项) → 它的结果（空 = 没轮到这一项）。返回这次的执行项。"""
+        ran = []
+
+        def execute(items, *, emit, stop, **_):
+            ran.append(items)
+            out = {item.key: got for item in items if (got := results(item))}
+            for item in items:
+                for r in out.get(item.key, ()):
+                    emit(item, r)
+            if press_stop:
+                stop.set()
+            return out
+        with mock.patch.object(core, "run_batch", side_effect=execute):
+            self.win._tick_timers()
+            self.drain()
+        [items] = ran
+        return items
+
+    @staticmethod
+    def _all_done(item):
+        return [core.TaskResult(t, core.SUBMITTED, "好了") for t in item.tasks]
+
+    def test_timers_due_together_log_in_once_per_save(self):
+        globalcfg = self._arm_together()
+        items = self._run_together(self._all_done)
+        self.assertEqual([(a.slot, a.wide, a.tasks) for a in items],
+                         [(2, True, ("vip_gift", "alliance")), (1, False, ("wish_pool",)), (2, False, ("wish_pool", "ancient_wilderness")),
+                          (3, False, ("ancient_wilderness",))])
+        self.assertEqual(len({a.key for a in items}), len(items))
+        self.assertEqual([(a.options["ancient_wilderness"].get("plan"), "times" in a.options["ancient_wilderness"]) for a in items[2:]],
+                         [("all", False)] * 2)  # 上古蛮荒照定时的规矩：次数进角后现算
+        self.assertEqual((self.win.timer_queue, self.win.timed_left, self.win.timed_items), ([], {}, {}))
+        self.assertEqual(self.store.data[self.win.PENDING], [])
+        text = self.log.read_text(encoding="utf-8")
+        self.assertIn(f"「{self.win._title(globalcfg.queue_id(globalcfg.ANCIENT))}」到点，和「{self.win._title(globalcfg.queue_id(globalcfg.DAILY))}」一起做", text)
+
+    def test_joined_timers_not_reached_run_alone_after_an_interruption(self):
+        """存档 2 日常里被中断：后面没轮到的上古蛮荒单独排队再做，不混进日常的断点；已经做过的联盟贡献不再排。"""
+        globalcfg = self._arm_together()
+
+        def results(item):
+            return self._all_done(item) if item.wide or item.slot == 1 else [core.TaskResult("wish_pool", core.PAUSED, "被顶号")] if item.slot == 2 else []
+        self._run_together(results)
+        tid = globalcfg.queue_id(globalcfg.ANCIENT)
+        self.assertEqual([(s, t) for _a, s, t in self.win.timer_queue], [(2, tid), (3, tid)])
+        self.assertEqual([(a.slot, a.tasks) for a in self.store.resume_accounts(self.win.wide, lambda acc: None)], [(2, ("wish_pool",))])
+        items = self._run_together(self._all_done)  # 单独做：还是每个存档一次登录
+        self.assertEqual([(a.slot, a.tasks) for a in items], [(2, ("ancient_wilderness",)), (3, ("ancient_wilderness",))])
+        self.assertEqual(self.win.timer_queue, [])
+
+    def test_stop_holds_the_joined_timers_not_reached(self):
+        """点停止：没轮到的先放着，点“继续”再做。"""
+        globalcfg = self._arm_together()
+        self._run_together(lambda item: self._all_done(item) if item.wide else [core.TaskResult(t, core.SKIPPED, "已被用户停止") for t in item.tasks] if item.slot == 2 else [],
+                           press_stop=True)
+        self.assertEqual(self.win.timer_queue, [])
+        self.assertTrue(self.win._has_held())
+        self.win._release_held()
+        tid = globalcfg.queue_id(globalcfg.ANCIENT)
+        self.assertEqual([(s, t) for _a, s, t in self.win.timer_queue], [(2, tid), (3, tid)])
+
+    def test_crash_keeps_the_joined_timers_not_reached(self):
+        """合并执行做到一半程序没了：没做完的跟着做的那几项仍记在“排队没开始”里，重开后接着做。"""
+        globalcfg = self._arm_together()
+        with mock.patch.object(self.win, "_launch"):
+            self.win._tick_timers()
+        rows = store.Store(self.store.path).data[self.win.PENDING]
+        self.assertEqual({(r["slot"], r["tid"]) for r in rows},
+                         {(globalcfg.WIDE_SLOT, globalcfg.queue_id(globalcfg.ALLIANCE)), (2, globalcfg.queue_id(globalcfg.ANCIENT)), (3, globalcfg.queue_id(globalcfg.ANCIENT))})
+
+    def test_joined_login_failure_retries_every_timer_of_that_save(self):
+        globalcfg = self._arm_together()
+        fail = core.TaskResult("login", core.ERROR, "登录/进入角色失败：连接游戏服务器失败（网络）：timed out")
+        self._run_together(lambda item: [fail] if item.slot == 2 and not item.wide else self._all_done(item))
+        key = globalcfg.retry_key("u", 2)
+        self.assertEqual([(globalcfg.section(self.store, item).get("retry") or {}).get(key, {}).get("n") for item in (globalcfg.DAILY, globalcfg.ANCIENT)], [1, 1])
+        self.assertEqual(self.win.timer_queue, [])  # 约了重试，不另外排队
 
     def test_weekly_reads_counts_then_runs(self):
         """“周常”：选中的星期到点，先自动配置（只读），再执行次数大于 0 的；读到的次数存回存档；世界Boss有自己的定时项，不在这里做。"""
@@ -794,8 +1111,20 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(accounts[1].options["demon_tower"]["times"], 3)
         self.assertEqual(self.store.accounts[0]["saves"]["2"]["options"]["star_maze"]["times"], 0)
 
+    def test_weekly_runs_on_the_login_that_read_the_counts(self):
+        """读次数和执行共用登录：最先要执行的存档（账号级养成福利在存档 1）放到最后读，读完不下线接着做。"""
+        globalcfg = self._arm_global(globalcfg_mod().WEEKLY)
+        globalcfg.section(self.store, globalcfg.WEEKLY)["weekdays"] = list(range(7))
+        globalcfg.entry(self.store, globalcfg.WEEKLY, "u")["slots"] = [1, 2]
+        with mock.patch.object(core, "read_auto", return_value={}) as reader, mock.patch.object(self.win, "_work") as work:
+            self.win._tick_timers()
+            self.drain()
+        self.assertEqual([c.args[0].slot for c in reader.call_args_list], [2, 1])
+        [(accounts, _stop, door)] = [c.args for c in work.call_args_list]
+        self.assertEqual(accounts[0].slot, 1)
+        self.assertEqual({c.kwargs["door"] for c in reader.call_args_list}, {door})
+
     def _at(self, h, m):
-        from datetime import datetime
         from zmxy import servertime
         self.enterContext(mock.patch.object(servertime, "clock", return_value=datetime(2026, 11, 10, h, m)))
 
@@ -859,7 +1188,7 @@ class BackgroundTests(unittest.TestCase):
             self.drain_net()
         launch.assert_not_called()
         self.assertEqual(len(self.win.timer_queue), 1)
-        self.assertIn("网络还没连上", self.log.read_text(encoding="utf-8"))
+        self.assertIn("没联网", self.log.read_text(encoding="utf-8"))
         self.win._net_checked = -1e9  # 不等 15 秒
         with mock.patch.object(netcheck, "reachable", return_value=True), mock.patch.object(self.win, "_launch") as launch:
             self.win._tick_timers()
@@ -952,6 +1281,19 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(store.Store(self.store.path).data["timer_pending"], [])  # 开始了就从设置里去掉
         self.assertIn("接着做", self.log.read_text(encoding="utf-8"))
 
+    def test_next_queued_timer_starts_as_soon_as_the_account_is_free(self):
+        """同账号前一项一结束就接着做排队的，不等 5 秒一次的检查。"""
+        job = Job(frozenset({self.store.accounts[0]["username"]}), None, frozenset())
+        self.win.jobs.append(job)
+        with mock.patch.object(self.win, "_launch") as launch:
+            self.win._pump()  # 到点了，账号正忙：排队
+            launch.assert_not_called()
+            self.assertEqual(len(self.win.timer_queue), 1)
+            self.win.events.put(("jobdone", job))
+            self.win._pump()
+        self.assertEqual(launch.call_args.args[0][0].tasks, ("pvp_match",))
+        self.assertEqual(self.win.timer_queue, [])
+
     def test_pending_from_a_finished_period_is_dropped(self):
         with mock.patch.object(self.win, "_busy", return_value=True), mock.patch.object(self.win, "_launch"):
             self.win._tick_timers()
@@ -1006,7 +1348,7 @@ class BackgroundTests(unittest.TestCase):
 
         def first(_data):
             seen.append("first")
-            QTimer.singleShot(3000, lambda: (timeout.append(True), dlg.reject()))  # 兜底：卡住了也别让测试挂死
+            QTimer.singleShot(3000, dlg, lambda: (timeout.append(True), dlg.reject()))  # 兜底：卡住了也别让测试挂死
             dlg.exec()
 
         def second(_data):

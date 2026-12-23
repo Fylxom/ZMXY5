@@ -1,4 +1,4 @@
-"""设置（账号栏右上角“设置”）：顶部检查更新和下载进度；“更新”自动检查、下载线路和测速；“关于”发布仓库、数据文件夹。
+"""设置（账号栏最下面的“设置”）：顶部检查更新和下载进度；常规；更新（自动检查、预览版、下载线路和测速）；手机技能、数据文件夹、发布仓库。
 更新的检查 / 下载在后台线程里做，结果放进 events 队列（update_check / update_progress / update_ready）。规则见 appupdate。"""
 
 from __future__ import annotations
@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -14,8 +14,8 @@ from PySide6.QtWidgets import QApplication, QGridLayout, QLabel, QVBoxLayout, QW
 
 from .. import appupdate
 from ..store import settings_path
-from ..widgets import (RED, SUB, TEXT, Card, Dialog, LinkRow, ProgressBar, RButton, Segmented, Switch, TextButton, ask_choice,
-                       ask_confirm, divider, hbox, hint, label, notice, set_fg, tip, vbox)
+from ..widgets import (RED, SUB, TEXT, Card, Dialog, LinkRow, NoteLabel, ProgressBar, RButton, Segmented, Switch, TextButton, ask_choice,
+                       ask_confirm, hbox, hint, label, notice, set_fg, tip, vbox)
 from .rules import TITLE
 
 
@@ -23,8 +23,7 @@ WIDTH = 440  # 设置页内容宽度：固定，长说明在里面换行，不�
 
 
 class SettingsDialog(Dialog):
-    """三块：顶部（程序名、版本、检查更新、下载进度）、更新（自动检查、下载线路和测速）、关于（发布仓库、数据文件夹）。
-    每块一张卡片，一行一项、细线隔开；长说明收进“说明”浮层，不占版面。"""
+    """每块一张卡片，一行一项；长说明收进小问号。从源码运行时没有更新可查，“检查更新”和“更新”那一块都不出现。"""
 
     def __init__(self, app: Any) -> None:
         super().__init__(app, "设置", (22, 20, 22, 18))
@@ -32,19 +31,19 @@ class SettingsDialog(Dialog):
         self.probing: set[str] = set()
         self.body.addWidget(self._hero())
         self.body.addSpacing(16)
-        self.body.addWidget(self._section("更新", [self._auto_row(), self._preview_row(), self._table_restart_row(), self._mirror_row()]))
+        self.body.addWidget(self._section("常规", [self._jump_row(), self._table_restart_row()]))
         self.body.addSpacing(16)
+        if appupdate.enabled():
+            self.body.addWidget(self._section("更新", [self._auto_row(), self._preview_row(), self._mirror_row()]))
+            self.body.addSpacing(16)
         repo = LinkRow("GitHub 发布仓库", appupdate.page_url().removeprefix("https://"),
                        lambda: QDesktopServices.openUrl(QUrl(appupdate.page_url())))
         tip(repo, "在浏览器里打开：新版本、更新说明、部分源码都在这里")
         folder = LinkRow("数据文件夹", "打开", self._open_folder)
         tip(folder, f"账号设置、日志、定时记录都在这里，备份时整个复制即可\n{settings_path().parent}")
-        self.body.addWidget(self._section("关于", [repo, folder], pad=4))
-        self.body.addSpacing(16)
         phone = LinkRow("导出手机技能", "", lambda: app.open_phone_export(self))
         tip(phone, "导出在手机上做日常用的技能包")
-        self.body.addWidget(self._section("手机", [phone], pad=4))
-        self.buttons("关闭", self.accept, cancel=None)
+        self.body.addWidget(self._section("其他", [phone, folder, repo]))
         self.on_return = self.accept
         if app._update_cancel is not None:  # 打开设置时正在下载（启动时自动检查后点了“立即更新”）
             self.show_downloading(True)
@@ -52,7 +51,7 @@ class SettingsDialog(Dialog):
     # ---- 搭界面
     def _hero(self) -> QWidget:
         """顶部：程序名 + 版本，右边“检查更新”；下面是下载进度条和状态（有内容才显示）。"""
-        card = Card(padx=18, pady=16)
+        card = Card(padx=14, pady=16)
         card.setFixedWidth(WIDTH)
         col = card.box()
         top = hbox(spacing=12)
@@ -60,10 +59,10 @@ class SettingsDialog(Dialog):
         names.setSpacing(3)
         names.addWidget(label(TITLE, 13, TEXT, True))
         version = appupdate.current_version()
-        names.addWidget(label(f"版本 {version}" if version else "源码运行 · 不检查更新", 9, SUB))
+        names.addWidget(label(f"版本 {version}" if version else "从源码运行", 9, SUB))
         top.addLayout(names, 1)
         self.check_btn = RButton("检查更新", self._check, "primary", height=32, size=10, width=96)
-        self.check_btn.set_enabled(appupdate.enabled())
+        self.check_btn.setVisible(appupdate.enabled())
         top.addWidget(self.check_btn, 0, Qt.AlignVCenter)
         col.addLayout(top)
         self.bar_box = QWidget()  # 进度条连同上面的间距一起藏：不下载时顶部不留空
@@ -72,81 +71,73 @@ class SettingsDialog(Dialog):
         bar_lay.addWidget(self.bar)
         self.bar_box.setVisible(False)
         col.addWidget(self.bar_box)
-        self.status = label("", 9, SUB)  # 检查 / 下载更新的进度和结果；空 = 不显示
-        self.status.setWordWrap(True)
-        self.status.setContentsMargins(0, 8, 0, 0)
-        self.status.setVisible(False)
-        col.addWidget(self.status)
+        self.status = NoteLabel("", width=WIDTH - 28, terms=False)  # 检查 / 下载更新的进度和结果；没有就连上面的间距一起藏
+        self.status_box = QWidget()
+        vbox(self.status_box, margins=(0, 6, 0, 0)).addWidget(self.status)
+        self.status_box.setVisible(False)
+        col.addWidget(self.status_box)
         return card
 
     @staticmethod
-    def _section(title: str, rows: list[QWidget], pad: int = 0) -> QWidget:
-        """一块：小标题 + 卡片，卡片里各行之间一条细线。"""
+    def _section(title: str, rows: list[QWidget]) -> QWidget:
+        """一块：小标题 + 卡片，一行一项。"""
         box = QWidget()
         col = vbox(box, spacing=0)
-        col.addWidget(label(title, 9, SUB), 0)
-        col.addSpacing(6)
-        card = Card(padx=4 + pad, pady=4 + pad)
+        name = label(title, 9, SUB)
+        name.setContentsMargins(14, 0, 0, 0)
+        col.addWidget(name)
+        col.addSpacing(5)
+        card = Card(padx=4, pady=4)
         card.setFixedWidth(WIDTH)
         inner = card.box()
-        for i, row in enumerate(rows):
-            if i:
-                inner.addSpacing(pad)
-                inner.addWidget(divider())
-                inner.addSpacing(pad)
+        for row in rows:
             inner.addWidget(row)
         col.addWidget(card)
         return box
 
-    def _auto_row(self) -> QWidget:
+    @staticmethod
+    def _switch_row(title: str, on: bool, save: Callable[[bool], None], note: str = "") -> QWidget:
+        """一行开关：名称（长说明收进小问号）……开关。"""
         row = QWidget()
-        lay = hbox(row, spacing=8, margins=(10, 10, 10, 10))
-        lay.addWidget(label("启动时自动检查更新"))
+        lay = hbox(row, spacing=6, margins=(10, 8, 10, 8))
+        lay.addWidget(label(title))
+        if note:
+            lay.addWidget(hint(note))
         lay.addStretch(1)
-        self.auto = Switch(self.app._update_cfg().get("auto", True) is not False, self._toggle_auto)
-        lay.addWidget(self.auto)
+        switch = Switch(on, lambda: save(switch.get()))
+        lay.addWidget(switch)
         return row
+
+    def _jump_row(self) -> QWidget:
+        return self._switch_row("执行后跳到日志", self.app._ui().get("jump", True) is not False, lambda on: self._keep(self.app._ui(), "jump", on))
+
+    def _auto_row(self) -> QWidget:
+        return self._switch_row("启动时检查更新", self.app._update_cfg().get("auto", True) is not False, lambda on: self._keep(self.app._update_cfg(), "auto", on))
 
     def _preview_row(self) -> QWidget:
-        row = QWidget()
-        lay = hbox(row, spacing=6, margins=(10, 10, 10, 10))
-        lay.addWidget(label("接收预览版"))
-        lay.addWidget(hint("打开后，检查更新时预览版也算：新功能先拿到，但可能还有问题。\n关着只收正式版。"))
-        lay.addStretch(1)
-        self.preview = Switch(self.app._update_cfg().get("preview") is True, self._toggle_preview)
-        lay.addWidget(self.preview)
-        return row
+        return self._switch_row("接收预览版", self.app._update_cfg().get("preview") is True, lambda on: self._keep(self.app._update_cfg(), "preview", on),
+                                "能先用到新功能，但可能还有问题。关着只收正式版。")
 
     def _table_restart_row(self) -> QWidget:
-        row = QWidget()
-        lay = hbox(row, spacing=6, margins=(10, 10, 10, 10))
-        lay.addWidget(label("游戏更新后自动重启"))
-        lay.addWidget(hint("游戏每周更新后，程序要重开才会换上新的数据表（养成周留次数、活动开放时间都靠它）。\n"
-                           "打开：没有任务在执行、也没有打开的窗口时自动重开一次。\n关着：弹窗提醒自己重开。"))
-        lay.addStretch(1)
-        self.table_restart = Switch(self.app._update_cfg().get("table_restart", True) is not False, self._toggle_table_restart)
-        lay.addWidget(self.table_restart)
-        return row
+        return self._switch_row("游戏更新后自动重启", self.app._update_cfg().get("table_restart", True) is not False,
+                                lambda on: self._keep(self.app._update_cfg(), "table_restart", on),
+                                "游戏每周更新后，这个程序要重开一次，才知道新的活动时间和养成周。\n"
+                                "打开：没有任务在做时自动重开。\n关着：弹窗提醒你重开。")
 
-    def _toggle_table_restart(self) -> None:
-        self.app._update_cfg()["table_restart"] = self.table_restart.get()
-        self.app.store.save()
-
-    def _toggle_preview(self) -> None:
-        self.app._update_cfg()["preview"] = self.preview.get()
+    def _keep(self, cfg: dict[str, Any], key: str, value: Any) -> None:
+        cfg[key] = value
         self.app.store.save()
 
     def _mirror_row(self) -> QWidget:
         """下载线路：右边是分段选择，左边一个“测速”；测完每段正下方写这条线路的速度。"""
         row = QWidget()
         grid = QGridLayout(row)
-        grid.setContentsMargins(10, 10, 10, 10)
+        grid.setContentsMargins(10, 6, 10, 6)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(3)
         name = hbox(spacing=6)
         name.addWidget(label("下载线路"))
-        name.addWidget(hint("国内直连 GitHub 很慢或连不上时选镜像。\n“测速”会经每条线路下载新版程序的开头 1 MB，看哪条快；"
-                            "还没有发布版本时只能看通不通。"))
+        name.addWidget(hint("直连很慢或连不上时换镜像。点“测速”看哪条快。"))
         name.addStretch(1)
         grid.addLayout(name, 0, 0, Qt.AlignVCenter)
         grid.setColumnStretch(0, 1)
@@ -171,7 +162,7 @@ class SettingsDialog(Dialog):
     # ---- 状态
     def show_status(self, text: str) -> None:
         self.status.setText(text)
-        self.status.setVisible(bool(text))
+        self.status_box.setVisible(bool(text))
 
     def show_progress(self, frac: float | None) -> None:
         self.bar.set(frac)
@@ -183,13 +174,8 @@ class SettingsDialog(Dialog):
         if on:
             self.bar.set(0)
 
-    def _toggle_auto(self) -> None:
-        self.app._update_cfg()["auto"] = self.auto.get()
-        self.app.store.save()
-
     def _pick_mirror(self) -> None:
-        self.app._update_cfg()["mirror"] = self.mirror.get()
-        self.app.store.save()
+        self._keep(self.app._update_cfg(), "mirror", self.mirror.get())
 
     def _probe(self) -> None:
         """三条线路同时测（各自一个后台线程），结果陆续回来，见 show_probe。"""
@@ -360,8 +346,7 @@ class SettingsMixin:
 
     def _on_update_progress(self, data: tuple[int, int]) -> None:
         done, total = data
-        if hasattr(self, "_ctl_update_progress"):  # 命令行 update install 在等
-            self._ctl_update_progress(done, total)
+        self._ctl_update_progress(done, total)  # 命令行 update install 可能在等
         parts = [f"正在下载 {done / 1048576:.1f}" + (f" / {total / 1048576:.1f} MB" if total else " MB")]
         spent = time.monotonic() - self._update_started
         slow = False
@@ -395,7 +380,7 @@ class SettingsMixin:
         if dlg is not None:
             dlg.show_downloading(False)
         if isinstance(result, str):
-            if hasattr(self, "_ctl_update_ready") and self._ctl_update_ready(release, "已取消下载" if cancelled else result):
+            if self._ctl_update_ready(release, "已取消下载" if cancelled else result):
                 self._update_status("已取消下载" if cancelled else result)
                 return
             if cancelled:
@@ -408,12 +393,12 @@ class SettingsMixin:
             appupdate.install(result)
         except appupdate.UpdateError as exc:
             self._update_status(str(exc))
-            if hasattr(self, "_ctl_update_ready") and self._ctl_update_ready(release, str(exc)):
+            if self._ctl_update_ready(release, str(exc)):
                 return
             notice(getattr(self, "settings_dlg", None) or self, "更新失败", str(exc))
             return
         self._update_status(f"{release.tag} 已下载好，重启程序后生效")
-        if hasattr(self, "_ctl_update_ready") and self._ctl_update_ready(release, None):
+        if self._ctl_update_ready(release, None):
             return
         if self.jobs or self.timer_queue or self.timed_names:  # 下载期间开始了执行：不打断，下次启动就是新版
             notice(getattr(self, "settings_dlg", None) or self, "更新好了", f"新版本 {release.tag} 已经放好，任务正在执行，下次打开程序就是新版本。")

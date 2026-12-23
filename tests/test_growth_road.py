@@ -1,3 +1,5 @@
+"""成长之路：任务进度、领奖和放在最后做的次序。全部离线。"""
+
 import unittest
 from unittest import mock
 
@@ -92,7 +94,17 @@ class GrowthRoadTests(unittest.TestCase):
         conn = FakeConn({g.quest.R_COMMIT: "不可领取"})
         r = self.run_task(conn, info([(990001, 2), (990002, 2)], day=100))
         self.assertEqual(r.status, "blocked")
-        self.assertEqual(len(conn.sent), 1)
+        self.assertEqual([route for route, _ in conn.sent], [g.quest.R_COMMIT] * 2)  # 几项一起领：一项被拒不影响另一项，但不接着领奖励
+
+    def test_quests_go_together_then_rewards_together(self):
+        """一起领；其中一项被拒，领到的照样计数，被拒的不重发。"""
+        for refused, status, batches in ((None, "submitted", [2, 2]), (990002, "blocked", [2])):
+            conn, sizes = FakeConn({g.quest.R_COMMIT: lambda b, bad=refused: "不可领取" if b["qId"] == bad else {}}), []
+            conn.request_many = lambda route, bodies, c=conn, n=sizes: n.append(len(bodies)) or [c.request(route, b) for b in bodies]
+            r = self.run_task(conn, info([(990001, 2), (990002, 2)], day=60))
+            self.assertEqual((r.status, sizes), (status, batches), r.detail)
+            self.assertIn(f"成长任务 {1 if refused else 2} 项", r.detail)
+            self.assertEqual(len(conn.sent), len({str(x) for x in conn.sent}))
 
     def test_doing_but_reached_is_tried_after_ready_ones(self):
         """像万兽秘境 990033 那样（测试表里没有它，用同样 1/1 的 990016）：状态还是进行中、进度够了也试领；990029 进度 1/2 不领。"""
@@ -126,7 +138,7 @@ class OrderTests(unittest.TestCase):
         reg = {"a": fake("a", True), "b": fake("b", False), "c": fake("c", False)}
         session = mock.MagicMock()
         session.__enter__.return_value = session
-        with mock.patch("zmxy.runner.load_tasks", return_value=reg), mock.patch("zmxy.session.Session", return_value=session):
+        with mock.patch("zmxy.taskdef.load_tasks", return_value=reg), mock.patch("zmxy.session.Session", return_value=session):
             core.run_account(core.Account("x", p.ClientConfig(uid=1, username="u"), tasks=("a", "b", "c")))
         self.assertEqual(calls, ["b", "c", "a"])
 

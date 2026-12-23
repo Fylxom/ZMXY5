@@ -30,7 +30,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, SKIPPED, "已停止，未聚灵")
     left = free_remaining(ctx.info)
     if left is None:
-        return TaskResult(ID, BLOCKED, "无法确认普通聚灵池免费次数，未发送请求")
+        return TaskResult(ID, BLOCKED, "无法确认普通聚灵池免费次数，没有执行")
     if left <= 0:
         return TaskResult(ID, SKIPPED, "今日免费聚灵次数已用完")
     try:
@@ -39,4 +39,4 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, f"聚灵失败：{exc}")
     gains = dungeon.Gains()
     gains.add(resp, ctx.session.drain_pushes())
-    return TaskResult(ID, SUBMITTED, f"已聚灵 1 次{dungeon.gain_note(gains)}")
+    return TaskResult(ID, SUBMITTED, f"免费聚灵 1 次{dungeon.gain_note(gains)}")

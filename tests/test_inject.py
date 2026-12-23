@@ -16,11 +16,16 @@ def account(tasks, slot=1, options=None):
     return Account("n", replace(p.ClientConfig(uid=1, username="u"), record_index=slot - 1), tasks=tuple(tasks), options=options or {})
 
 
+def active():
+    """正在执行的任务 id。"""
+    return set(activity._ACTIVE.values())
+
+
 class InjectTests(unittest.TestCase):
     def go(self, specs, tasks, stop=None):
         fake = mock.MagicMock()
         fake.__enter__.return_value = fake
-        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake), \
+        with mock.patch("zmxy.taskdef.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake), \
                 mock.patch("zmxy.core.TaskContext.sleep", lambda ctx, s, background=True: (self.idle.append(core.hosting("u")), True)[1]):
             return core.run_account(account(tasks), stop=stop)
 
@@ -37,11 +42,11 @@ class InjectTests(unittest.TestCase):
             self.assertEqual(core.inject(account(["host"])), "任务已经在执行或排队中")
             seen.append("wait")
             self.assertTrue(ctx.wait(5))
-            seen.append(("back", core.active_tasks()))
+            seen.append(("back", active()))
             return core.TaskResult("host", "submitted")
 
         def other(ctx):
-            seen.append(("b", dict(ctx.options), core.active_tasks()))
+            seen.append(("b", dict(ctx.options), active()))
             self.assertIsNone(core.hosting("u"))  # 插进来的任务在做：界面锁着，做完才放开
             ctx.wait(1)  # 插进来的任务里不再嵌套
             return core.TaskResult("b", "submitted")
@@ -78,7 +83,7 @@ class InjectTests(unittest.TestCase):
             return core.TaskResult("b", "submitted")
 
         specs = {"host": core.TaskSpec("host", "host", host, hosts=True), "b": core.TaskSpec("b", "b", b)}
-        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake),                 mock.patch("zmxy.core.TaskContext.sleep", lambda self, s, background=True: True):
+        with mock.patch("zmxy.taskdef.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake),                 mock.patch("zmxy.core.TaskContext.sleep", lambda self, s, background=True: True):
             core.run_account(account(["host"]), emit=lambda who, r: emitted.append((who.name, who.slot, r.task)))
         self.assertEqual(seen, [("换到", 2), ("b", True), "换回", ("host", True)])
         self.assertEqual(emitted, [("存档2", 2, "b"), ("n", 1, "host")])  # 插进来的任务记在它自己的执行项（存档 2）名下
@@ -262,7 +267,7 @@ class LendLoginTests(unittest.TestCase):
             return core.TaskResult("a", "submitted")
 
         specs = {"a": core.TaskSpec("a", "a", first), "b": core.TaskSpec("b", "b", lambda ctx: (seen.append("b"), core.TaskResult("b", "submitted"))[1])}
-        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
+        with mock.patch("zmxy.taskdef.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
             res = core.run_account(account(["a", "b"]))
         self.assertEqual(seen, ["lend", "b"])
         self.assertEqual([r.status for r in res], ["submitted", "submitted"])
@@ -291,7 +296,6 @@ class ScopedForceStopTests(unittest.TestCase):
             t.start()
         while len(ready) < 2:
             time.sleep(0.01)
-        self.assertEqual(core.active_tasks(mine), {"a"})
         self.assertEqual(core.force_stop(mine), 1)
         threads[0].join(2)
         self.assertEqual((hit.get("a"), hit.get("b"), other.is_set()), (True, None, False))

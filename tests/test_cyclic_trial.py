@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tests.support import FakeConn, new_session, run
+from tests.support import CN, FakeConn, new_session, run
 from zmxy.tasks import cyclic_trial as cyclic
 
 
@@ -15,8 +15,7 @@ class CyclicTrialTests(unittest.TestCase):
 
     def at(self, text):
         from datetime import datetime
-        from zmxy import state
-        return int(datetime.strptime(text, "%Y/%m/%d %H:%M").replace(tzinfo=state._CN).timestamp())
+        return int(datetime.strptime(text, "%Y/%m/%d %H:%M").replace(tzinfo=CN).timestamp())
 
     def test_open_until_challenge_deadline_not_until_delisting(self):
         with mock.patch.object(cyclic.state, "row", return_value=self.ACTIVITY), \
@@ -153,7 +152,7 @@ class CyclicTrialTests(unittest.TestCase):
             result = run(cyclic.ID, conn, info, options={"mode": "13"})
         self.assertEqual(result.status, "submitted")
         self.assertEqual(conn.sent, [(cyclic.R_REWARD, {"id": reward})])
-        self.assertIn("自动领取 1 个奖励", result.detail)
+        self.assertIn("领了 1 个奖励", result.detail)
 
     def climb(self, end, stop=None):
         """从第 0 层开始打；end(已打层数) 决定结算响应，返回 (结果, 连接)。"""

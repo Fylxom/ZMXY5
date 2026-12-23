@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from .. import api, protocol as p, state
+from .. import api, protocol as p, servertime, state
 from ..uid import sheet
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 
@@ -12,10 +12,7 @@ R_LOOK = api.R_OFFLINE_USER_INFO
 
 
 SIDES = (("1p", "1P"), ("2p", "2P"))  # 查这个角色存档的 1P 还是 2P：entityId 的 _c0 / _c1，也就是请求里的 index
-NOTE = ("不填角色编号：查对方现在用的角色。\n"
-        "要查对方别的存档：填角色编号，再选 1P/2P。角色编号 = 对方账号里第几个创建的角色，从 0 数起；"
-        "删掉的角色也占一个号，所以和存档在第几格无关。\n"
-        "不知道编号就先不填查一次，结果里会写对方现在这个角色的编号。")
+NOTE = "角色编号不填：查对方现在用的角色。\n查别的角色才填：第 1 个创建的是 0，第 2 个是 1，删掉的也算。"
 
 
 def target_name(role: int, index: int) -> str:
@@ -60,6 +57,6 @@ def run(ctx: TaskContext) -> TaskResult:
         elif not rid:
             note = f"对方现在的角色是 {got}"
     query = "，".join(x for x in (target_name(role, index) if rid else "", note) if x)
-    data = sheet.build(uid, response, datetime.now(state._CN).isoformat(timespec="seconds"), query=query)
-    return TaskResult(ID, SUBMITTED, f"{target} 查询完成" + (f"；{note}" if note else "") + "；分类结果已在程序内弹窗显示",
+    data = sheet.build(uid, response, datetime.now(servertime.CN).isoformat(timespec="seconds"), query=query)
+    return TaskResult(ID, SUBMITTED, f"{target} 查询完成" + (f"；{note}" if note else ""),
                       popup={"title": f"UID资料查询 · {target}", "text": data.text(), "sheet": data})

@@ -24,6 +24,7 @@ from typing import Any, Mapping
 
 from .. import data, dungeon, protocol as p, quota, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..logtext import folds
 from ..taskdef import RECHECK
 
 LIMITED = "活动"
@@ -37,10 +38,10 @@ MAX_FREE = 10  # 表里的每日免费次数超过这个值就当作读错了
 def free_attempts(ctx: TaskContext, task_id: str, label: str, limit: int | None, counter: str) -> tuple[int, TaskResult | None]:
     """今日还能免费做几次；不能确定或没有次数时一并给出要返回的结果。"""
     if limit is None or not 1 <= limit <= MAX_FREE:
-        return 0, TaskResult(task_id, BLOCKED, f"数据表没有给出{label}的每日免费次数，未发送请求")
+        return 0, TaskResult(task_id, BLOCKED, f"数据表没有给出{label}的每日免费次数，没有执行")
     used = state.used(ctx.info, counter)
     if used is None:
-        return 0, TaskResult(task_id, BLOCKED, f"服务器未返回 everyDaySetting.{counter}，无法确认{label}今日已用次数，未发送请求")
+        return 0, TaskResult(task_id, BLOCKED, f"读不到{label}今天用了几次（everyDaySetting.{counter}），没有执行")
     left = limit - used - ctx.session.spent[(task_id,)]
     if left <= 0:
         return 0, TaskResult(task_id, SKIPPED, f"{label}今日免费次数已用完（{min(used, limit)}/{limit}）")
@@ -204,7 +205,7 @@ def run_cloud(ctx: TaskContext) -> TaskResult:
                 ctx.progress.pop(key, None)
             gains.add(response, ctx.session.drain_pushes())
             if not isinstance(response.get("operate"), list):
-                return TaskResult(CLOUD_ID, BLOCKED, "云梯夺宝请求已响应，但没有返回 operate 行动列表；结果不确定，未重试", profile=mark())
+                return TaskResult(CLOUD_ID, BLOCKED, "扔了一次，但没读到走了几格，结果不确定，不再扔（缺少 operate）", profile=mark())
             done += 1
             used = state.used(response, "cloudLadderCount") if state.daily(response) is not None else None
             if had_again and left > 0:  # 两种都有：看服务器扣的是不是每日次数（回执没带就只读刷新一次）
@@ -233,11 +234,11 @@ def run_cloud(ctx: TaskContext) -> TaskResult:
             end = end if latest is None else latest
             if end:
                 break
-        extra = (f"（含“再来一次”{bonus} 次）" if bonus else "") + (f"：{'；'.join(moves)}" if moves else "") + "".join(f"；{o}" for o in odd)
+        extra = (f"；{folds(f'第 {i} 次：{x}' for i, x in enumerate(moves, 1))}" if moves else "") + "".join(f"；{o}" for o in odd)
         if stopped and not done:
             head = stopped.detail
         else:
-            head = f"每日免费挑战 ×{done - bonus}{extra}" + ("；已走到终点，这一段结束" if end else "")
+            head = f"免费扔了 {done} 次" + (f"（含再来一次 {bonus} 次）" if bonus else "") + ("；已走到终点" if end else "") + extra
         quiet = stopped.status if stopped else SKIPPED
     taken, why = _claim_stages(ctx, cloud, gains)  # 今天没次数 / 已到终点也检查：达到了还没领的阶段奖励都领掉
     note = head + (f"；领取阶段奖励 {'、'.join(map(str, taken))} 格" if taken else "") + dungeon.gain_note(gains)
@@ -317,7 +318,7 @@ def run_bobing(ctx: TaskContext) -> TaskResult:
         if ctx.stopped:
             break
         if not roll(0):
-            return TaskResult(BOBING_ID, BLOCKED, "中秋博饼请求已响应，但缺少 bcId/points 结果；状态不确定，未重试")
+            return TaskResult(BOBING_ID, BLOCKED, "博了一次，但没读到结果，不确定算没算，不再博（缺少 bcId、points）")
         free += 1
     rolls, name, note = (0, "骰子", "") if ctx.stopped else _dice_rolls(ctx)  # 免费的用完了：接着用背包里的骰子，不碰点券
     for _ in range(rolls):
@@ -325,7 +326,7 @@ def run_bobing(ctx: TaskContext) -> TaskResult:
             break
         try:
             if not roll(1):
-                why = f"用{name}博饼的请求已响应，但缺少 bcId/points 结果；状态不确定，未重试"
+                why = f"用{name}博了一次，但没读到结果，不确定算没算，不再博（缺少 bcId、points）"
                 break
         except p.AllianceError as exc:
             why = f"用{name}博饼被拒绝：{exc}"
@@ -364,14 +365,14 @@ def _red_recharge_claims(info: Mapping[str, Any]) -> tuple[list[str] | None, str
     if records is None:
         records = {}
     if not isinstance(records, Mapping):
-        return None, "服务器返回的 rechargeActivity 结构无法识别"
+        return None, "充值活动的数据读不懂（rechargeActivity）"
     pending: list[str] = []
     for record in records.values():
         if not isinstance(record, Mapping) or state.num(record.get("activityId")) != RED_ACTIVITY:
             continue
         status, record_id = state.num(record.get("status")), record.get("id")
         if status is None or record_id in (None, ""):
-            return None, "金秋送福充值记录缺少 id/status，未领取丰稔箱"
+            return None, "充值记录不全，丰稔箱没有领（缺少 id、status）"
         if status != 2:
             pending.append(str(record_id))
     return pending, None
@@ -405,7 +406,7 @@ class _RedBoxes:
             return True
         used = state.used(self.info, "redPacketFreeGiftDayNum")
         if used is None:
-            self.issues.append("服务器未返回 everyDaySetting.redPacketFreeGiftDayNum，未开每日免费箱")
+            self.issues.append("读不到每日免费箱开了几个（everyDaySetting.redPacketFreeGiftDayNum），没有开")
             return True
         if used >= limit or self.ctx.stopped:
             return True
@@ -423,7 +424,7 @@ class _RedBoxes:
         batch_id = pending[-1] if pending else ""
         gift_day = state.num(self.row.get("rechargeGiftDay"))
         if gift_day is None:
-            self.issues.append("RedPacket 表缺少 rechargeGiftDay，无法确认充值箱是否开放")
+            self.issues.append("不知道充值箱哪天开放（RedPacket.rechargeGiftDay），没有开")
         if gift_day is None or gift_day <= 0:
             return True, batch_id
         for record_id in reversed(pending):  # 客户端 getRecId 返回最后一个待领奖记录
@@ -450,7 +451,7 @@ class _RedBoxes:
             updated = response.get("redPacket") if isinstance(response, Mapping) else None
             tickets, opened = _red_packet_counts(updated)
             if tickets is None or opened is None or opened <= before:
-                self.issues.append("金秋丰稔点券箱响应未确认 consumeCnt 增加，停止后续领取且不重试")
+                self.issues.append("金秋丰稔点券箱领没领到不确定，后面的不再领（consumeCnt 没有增加）")
                 break
             self.ticket += 1
         known = tickets is not None and opened is not None  # 读不到时上面已经记了“未确认”，不再算还剩几箱
@@ -461,7 +462,7 @@ class _RedBoxes:
         """金秋丰稔箱优先按客户端顺序领取充值记录，再领取累计消耗点券解锁的箱子。"""
         tickets, opened = _red_packet_counts(self.info.get("redPacket"))
         if tickets is None or opened is None:
-            self.issues.append("服务器未返回有效的 redPacket 状态，无法确认丰稔箱次数")
+            self.issues.append("读不到丰稔箱还能开几次（redPacket），没有开")
             return
         go_on, batch_id = self.recharge_boxes()
         cost = state.num(self.row.get("consumeTicketGift"))
@@ -491,7 +492,7 @@ def run_red(ctx: TaskContext) -> TaskResult:
     被顶号（recheck）：重跑重新进角，这三个数都在登录信息里，领成功服务器就改（客户端 getRedGiftBack 同样只靠响应更新它们），
     被打断那一箱领到了就不会再领；领不到照常再领。"""
     if ctx.now is None:
-        return TaskResult(RED_ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，未发送请求")
+        return TaskResult(RED_ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，没有执行")
     if not state.activity_open(RED_ACTIVITY, ctx.now):
         return TaskResult(RED_ID, SKIPPED, "活动未开放")
     # 同一账号的其他任务可能先于本任务更新过状态；真实连接重新进角读取服务器快照。
@@ -524,7 +525,7 @@ def pair_level(helper_type: int, difficulty: str) -> dungeon.Level | str:
     if len(mids) != 2 or difficulty not in LEVELS:
         return "活动的关卡配置无效"
     mid = mids[LEVELS.index(difficulty)]
-    group, lv = quota._helper_group(mid), dungeon.plain_level(mid, dungeon.SPECIAL)
+    group, lv = quota.helper_group(mid), dungeon.plain_level(mid, dungeon.SPECIAL)
     if group is None or set(group[1]) != set(mids) or lv is None:
         return "共享免费次数规则无法确认"
     return lv

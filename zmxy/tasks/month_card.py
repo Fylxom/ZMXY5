@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Mapping
 
-from .. import dungeon, protocol as p, state
+from .. import dungeon, protocol as p, servertime, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 
 ID = "month_card"
@@ -39,7 +39,7 @@ def active_cards(info: Mapping[str, Any], now: int) -> list[Mapping[str, Any]] |
 
 
 def today_key(now: int) -> str:
-    d = datetime.fromtimestamp(now, state._CN)
+    d = datetime.fromtimestamp(now, servertime.CN)
     return f"{d.year}/{d.month}/{d.day}"
 
 
@@ -71,4 +71,4 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, f"未领取：{msg}")
     gains = dungeon.Gains()
     gains.add(resp, ctx.session.drain_pushes())
-    return TaskResult(ID, SUBMITTED, f"已领取月卡奖励{dungeon.gain_note(gains)}")
+    return TaskResult(ID, SUBMITTED, f"领了月卡奖励{dungeon.gain_note(gains)}")

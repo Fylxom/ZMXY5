@@ -1,9 +1,10 @@
 """竞技场 / 斗宠大会报名（定时页）。全部离线。"""
 
 import unittest
-
 from datetime import datetime
+from unittest import mock
 
+from zmxy.tasks import arena_apply
 from tests.support import CN, Fake, run
 
 
@@ -12,6 +13,7 @@ def ts(y, m, d, h=12, mi=0, sec=0):
 
 
 
+SAT_NOON = ts(2026, 10, 3, 12, 30)
 FRI_AFTER, FRI_BEFORE, SUN_LATE, SUN_AFTER = ts(2026, 10, 9, 16, 0, 1), ts(2026, 10, 9, 15, 59), ts(2026, 10, 11, 21, 59), ts(2026, 10, 11, 22, 1)
 WEEK = lambda **kw: {"everyWeekSetting": kw}
 
@@ -53,6 +55,44 @@ class ArenaApplyTests(unittest.TestCase):
         for info, now in (({}, FRI_AFTER), (WEEK(), None)):
             r, conn = self.go("arena_apply", info, now)
             self.assertEqual((r.status, conn.routes()), ("blocked", []), r.detail)
+
+
+class ApplyWindowTests(unittest.TestCase):
+    class Context:
+        def __init__(self, now, info):
+            self.now, self.info, self.sent = now, info, []
+
+        def request(self, route, body):
+            self.sent.append((route, body))
+            return {"code": 200}
+
+    def test_apply_window_rejects_invalid_calendar_values_and_handles_week_wrap(self):
+        for value in ("0-12:00:00", "8-12:00:00", "5-24:00:00", "5-12:60:00", "5-12:00:60"):
+            self.assertIsNone(arena_apply._offset(value), value)
+        monday = int(datetime(2026, 10, 5, 0, 30, tzinfo=CN).timestamp())
+        self.assertTrue(arena_apply.in_apply_window(
+            {"applyStartTime": "7-22:00:00", "applyEndTime": "1-01:00:00"}, monday))
+
+    def test_invalid_weekly_registration_count_blocks_without_writing(self):
+        ctx = self.Context(SAT_NOON, {"everyWeekSetting": {"applyForArenaTime": "bad"}})
+        with mock.patch.object(arena_apply.state, "row", return_value={"applyStartTime": "5-16:00:00", "applyEndTime": "7-22:00:00"}):
+            result = arena_apply.apply(ctx, "arena_apply", "竞技场", 1, arena_apply.R_ARENA, "applyForArenaTime")
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(ctx.sent, [])
+
+    def test_registered_weekly_arena_is_not_submitted_again(self):
+        ctx = self.Context(SAT_NOON, {"everyWeekSetting": {"applyForArenaTime": 1}})
+        with mock.patch.object(arena_apply.state, "row", return_value={"applyStartTime": "5-16:00:00", "applyEndTime": "7-22:00:00"}):
+            result = arena_apply.apply(ctx, "arena_apply", "竞技场", 1, arena_apply.R_ARENA, "applyForArenaTime")
+        self.assertEqual(result.status, "skipped")
+        self.assertEqual(ctx.sent, [])
+
+    def test_missing_weekly_setting_blocks_registration(self):
+        ctx = self.Context(SAT_NOON, {})
+        with mock.patch.object(arena_apply.state, "row", return_value={"applyStartTime": "5-16:00:00", "applyEndTime": "7-22:00:00"}):
+            result = arena_apply.apply(ctx, "arena_apply", "竞技场", 1, arena_apply.R_ARENA, "applyForArenaTime")
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(ctx.sent, [])
 
 
 if __name__ == "__main__":

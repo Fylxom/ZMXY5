@@ -8,15 +8,13 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QSizePolicy, QWidget
-
-from .. import core, globalcfg, netcheck, runner, scheduling, servertime, timeplan, timerlog, unionplan
+from .. import batch, core, globalcfg, netcheck, online, runner, scheduling, servertime, timeplan, timerlog, unionplan
+from ..logtext import fold
 from ..store import login_key, split_login
-from ..taskdef import unpicked
-from ..widgets import STATUS_LABEL, SUB, WARN, RButton, hbox, label, repaint_after_show, set_fg, set_tip, vbox
-from .parts import bring_front, copy_all_button, text_view
-from .rules import WeeklyPlan, is_daily_task, weekly_items, weekly_on, weekly_plan, weekly_run_ids
+from ..taskdef import STATUS_LABEL, unpicked
+from ..tasks import time_boat_auto
+from ..widgets import SUB, WARN, set_fg, set_tip
+from .rules import Job, WeeklyPlan, is_daily_task, weekly_items, weekly_on, weekly_plan, weekly_run_ids
 from .running import read_error
 
 NET_TRUST = 120  # 秒：确认联网后这么久内不再查
@@ -25,6 +23,17 @@ NET_GIVE_UP = 60 * 60  # 秒：一直没联网，等这么久就放弃这一轮
 NET_GAP = 300  # 秒：两次看网络隔了这么久 = 中间电脑睡着了，等网络从醒来重新算
 
 Queued = tuple[dict[str, Any], "int | None", str]  # (账号条目, 存档（账号级 / 按时刻的定时项 = None）, 任务 id 或 global:定时项)
+# 同账号同时排着的这几项合成一次执行，每个存档只登录一次（和客户端一样）；日常排最前。周常要先读次数、时光之舟要赶在日常前，各自单独做，接着用留着的登录（core.Door）
+TOGETHER = tuple(globalcfg.queue_id(item) for item in (globalcfg.DAILY, globalcfg.ALLIANCE, globalcfg.ANCIENT))
+
+
+def join_items(accounts: list[core.Account]) -> list[core.Account]:
+    """同一个存档（同样是不是账号级）的几个执行项合成一项：任务接在一起，选项以后面的为准（上古蛮荒定时带着自己的次数计划）。"""
+    out: dict[tuple, core.Account] = {}
+    for a in accounts:
+        have = out.get(a.key)
+        out[a.key] = a if have is None else replace(have, tasks=tuple(dict.fromkeys(have.tasks + a.tasks)), options={**have.options, **a.options})
+    return list(out.values())
 
 
 class TimersMixin:
@@ -64,7 +73,7 @@ class TimersMixin:
     def _idle_reason(self) -> str:
         names = globalcfg.unpicked_items(self.store)
         if names:
-            return f"后台定时未启用：{'、'.join(names)} 开着，但下面的表里没勾存档"
+            return f"后台定时未启用：{'、'.join(names)} 开着，但还没选存档"
         return "后台定时未启用：没有开着的定时项"
 
     def _show_schedule(self) -> None:
@@ -87,29 +96,6 @@ class TimersMixin:
     def _on_timed_note(self, data: tuple[str, str, str]) -> None:
         self._timed_note(*data)
 
-    def open_timer_log(self) -> None:
-        """“记录”：最近几天定时执行的全部记录（文本，可以划选复制）。已经开着就提到最前并刷新。"""
-        win = self.timer_log_win
-        if win is None:
-            win = self.timer_log_win = QWidget(self, Qt.Window)
-            repaint_after_show(win)
-            win.setWindowTitle(f"定时记录 · 最近 {timerlog.KEEP_DAYS} 天")
-            win.resize(820, 500)
-            col = vbox(win)
-            win.text = text_view()
-            col.addWidget(win.text, 1)
-            foot = hbox(margins=(10, 6, 10, 6))
-            where = label(str(timerlog.path()), 9, SUB)
-            where.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            where.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            foot.addWidget(where, 1)
-            foot.addWidget(RButton("刷新", self.open_timer_log, "ghost", height=24, size=9))
-            foot.addWidget(copy_all_button(win.text))
-            col.addLayout(foot)
-        win.text.setPlainText(timerlog.read() or "还没有定时执行的记录")
-        bring_front(win)
-        win.text.verticalScrollBar().setValue(win.text.verticalScrollBar().maximum())
-
     # ---- 到点
     PENDING = "timer_pending"  # store.data 里：到点了、还在排队没开始的定时项（程序重开后接着做）
     HELD = "timer_held"  # store.data 里：用户点停止时还在排队的定时项，点“继续”再接着做（见 _hold_queued）
@@ -125,7 +111,7 @@ class TimersMixin:
     def _save_pending(self) -> None:
         """把排队的存进设置。2026-11-20 22:20 开机：报名和日常同时到点、先记成“做过了”，报名排在账号1 的日常后面，
         22:25 程序闪退，队列只在内存里、跟着没了，这一届竞技场 / 斗宠就再也没报名。"""
-        rows = self._queue_rows(self.timer_queue)
+        rows = self._queue_rows(self.timer_queue + self._left_queue(self.timed_left))  # 合并执行里还没轮到的也算没开始
         if self.store.data.get(self.PENDING, []) != rows:
             self.store.data[self.PENDING] = rows
             self.store.save()
@@ -168,7 +154,7 @@ class TimersMixin:
         runner.on_union = lambda user, slot, start: self.events.put(("union", (user, slot, start)))  # 进角时顺带记下联盟Boss开打时间
         names = self._requeue(self.store.data.get(self.PENDING))
         if names:
-            self._timed_note("定时", "info", "上次程序关掉时还在排队的接着做：" + "、".join(names))
+            self._timed_note("定时", "info", "接着做上次关程序时还在排队的定时；" + fold("、".join(names)))
 
     def _on_union(self, data: tuple[str, int, str | None]) -> None:
         """执行任务时某个存档进角：记下它看到的联盟Boss开打时间（定时页“联盟Boss”按它到点，见 unionplan）。"""
@@ -199,6 +185,8 @@ class TimersMixin:
     def _tick_timers(self) -> None:
         """看一眼有没有到点的定时项：一个登录账号一次只开始一个，账号正在执行的留在队列里等它结束。
         排队的随时存进设置（_save_pending），程序重开后接着做。"""
+        if self._checking:  # 刚打开、游戏更新还没检查完：检查完会马上再来看
+            return
         if not getattr(self, "_pending_restored", False):
             self._restore_pending()
         items = globalcfg.due(self.store)
@@ -215,23 +203,60 @@ class TimersMixin:
             due += self._retry_due(item, key)
         for acc, _slot, tid in due:
             if self._busy(acc.get("username", "")):
-                self._timed_note(self.store.label(acc), "info", f"「{self._title(tid)}」到点了，账号正在执行，结束后补做")
+                self._timed_note(self.store.label(acc), "info", f"「{self._title(tid)}」到点了，等这个账号做完手上的再做")
         self.timer_queue += due
         if self.timer_queue and not self._net_ready():
             self._save_pending()
             return  # 开机刚登录时网络常常还没连上：等联网再登录，不然必然失败、当天也不会再做
-        self.timer_queue.sort(key=lambda q: q[2] != globalcfg.UNION)  # 联盟Boss有时限：和别的定时一起排着时先做（用户 2026-12-15）
-        waiting, started = [], set()
+        # 联盟Boss有时限：和别的定时一起排着时先做（用户 2026-12-15）；时光之舟排在日常前面：噩梦要用刚领的 90 分钟双倍掉宝率
+        first = (globalcfg.UNION, globalcfg.queue_id(globalcfg.BOAT))
+        self.timer_queue.sort(key=lambda q: first.index(q[2]) if q[2] in first else len(first))
+        waiting, started, joined = [], set(), []
         for queued in self.timer_queue:
-            acc, slot, tid = queued
-            user = acc.get("username", "")
-            if not any(a is acc for a in self.store.accounts):  # 等的时候账号被删了
+            user = queued[0].get("username", "")
+            if not any(a is queued[0] for a in self.store.accounts) or any(q is queued for q in joined):  # 等的时候账号被删了 / 已经合进前面那次执行
                 continue
-            if user in started or not self._run_timed(acc, slot, tid):
+            lead, *also = self._together(queued)
+            if user in started or not (self._run_timed(*lead, also) if also else self._run_timed(*lead)):
                 waiting.append(queued)
             else:
                 started.add(user)
+                joined += [lead, *also]
         self.timer_queue = waiting
+        self._save_pending()
+
+    def _together(self, queued: Queued) -> list[Queued]:
+        """和 queued 一起做的（含它自己），打头的排最前：同账号此刻排着的 TOGETHER 那几项。账号在忙时不合并（要插进正在进行的执行的只能一项）。"""
+        acc, _slot, tid = queued
+        if tid not in TOGETHER or self._busy(acc.get("username", "")):
+            return [queued]
+        return sorted((q for q in self.timer_queue if q[0] is acc and q[2] in TOGETHER), key=lambda q: TOGETHER.index(q[2]))
+
+    # ---- 合并执行：打头的那项以外，记着哪些还没轮到
+    @staticmethod
+    def _left_queue(left: dict[tuple[str, str], tuple[dict[str, Any], set[tuple[tuple, str]]]]) -> list[Queued]:
+        """还没轮到的 → 单独排队时的写法（按存档；账号级 = WIDE_SLOT）。"""
+        return [(acc, slot, tid) for (_user, tid), (acc, pairs) in left.items()
+                for slot in sorted({globalcfg.WIDE_SLOT if key[2] else key[1] for key, _task in pairs})]
+
+    def _joined_result(self, who: core.Account, r: core.TaskResult) -> None:
+        """一个任务有了结果：不再算没轮到。没执行就跳过的（停止、前面中断）还算；登录都没登上的整个存档算过了（重试另外约，见 _timed_failed）。"""
+        for _acc, pairs in self.timed_left.values():
+            if r.task == "login":
+                pairs -= {p for p in pairs if p[0] == who.key}
+            elif not any(n in (r.detail or "") for n in batch.NOT_RUN):
+                pairs.discard((who.key, r.task))
+
+    def _settle_joined(self, job: Job) -> None:
+        """合并执行结束了还没轮到的：用户点了停止的先放着，点“继续”再做；别的原因中断的单独排队再做——和原来分开执行时一样。"""
+        left = {k: self.timed_left.pop(k) for k in list(self.timed_left) if k[0] in job.users}
+        if not left:
+            return
+        rest = self._left_queue(left)
+        self.timer_queue += rest
+        if rest and job.stop is not None and core.stopping(job.stop):
+            names = self._hold_queued(job.users)
+            self._add_log(self._owner(job.users), "停止", "info", "没轮到的定时先不做，点「继续」再做；" + fold("、".join(dict.fromkeys(names))))
         self._save_pending()
 
     def _item_due(self, item: str, manual: bool = False) -> list[Queued]:
@@ -300,7 +325,7 @@ class TimersMixin:
         if not ok:
             if not self._net_noted:
                 self._net_noted = True
-                self._timed_note("—", "info", f"定时任务到点了，但网络还没连上；联网后再补做（每 {NET_RETRY} 秒看一次）")
+                self._timed_note("—", "info", "定时到点了，但没联网，联网后补做；" + fold(f"每 {NET_RETRY} 秒看一次"))
             return
         self._net_ok_until = time.monotonic() + NET_TRUST
         if self._net_noted:
@@ -311,9 +336,9 @@ class TimersMixin:
     def _timed_full(self, who: core.Account, r: core.TaskResult) -> None:
         """按开放时段的定时任务回报“今天已做满”：记下这个存档，这一天后面的场次不再登录（timeplan.mark_full）。"""
         queued = self.timed_items.get(who.key)
-        if queued is None or not r.day_done or r.status == core.PROGRESS or r.task not in timeplan.SESSION_TASKS:
+        if not queued or not r.day_done or r.status == core.PROGRESS or r.task not in timeplan.SESSION_TASKS:
             return
-        acc, slot, _tid = queued
+        acc, slot, _tid = queued[-1]
         if r.task in globalcfg.WIDE_ITEMS:
             slot = None  # 账号级：表里按账号记
         timeplan.mark_full(globalcfg.section(self.store, r.task), servertime.clock().strftime("%Y-%m-%d"),
@@ -324,12 +349,15 @@ class TimersMixin:
         """定时登录时网络失败：给这个存档约好下一次，记进定时记录。按开放时段的在同一时段里重试（timeplan.schedule_retry）；
         按时刻的当天重试（globalcfg.schedule_retry），只重做这一个存档 / 账号级部分。"""
         queued = self.timed_items.get(who.key)
-        if queued is None or r.task != "login" or r.status != core.ERROR or not timeplan.network_failure(r.detail or ""):
+        if not queued or r.task != "login" or r.status != core.ERROR or not timeplan.network_failure(r.detail or ""):
             return
-        acc, slot, tid = queued
         # 刚确认的“联网了”不可信（2026-11-16 00:15 电脑没联网，网络检测却过了：解析和连网关都没报错，登录 4399 时 SSLEOF）：
         # 作废它，下次登录（包括下面约的重试）先等网络真的通了；一直不通就照 _net_ready 的规矩等，按时刻的会再到点
         self._net_ok_until = 0.0
+        for q in queued:
+            self._retry_later(*q)
+
+    def _retry_later(self, acc: dict[str, Any], slot: int | None, tid: str) -> None:
         item = globalcfg.kind_of(tid)
         if tid not in timeplan.TIMER_IDS and item is None:
             return
@@ -343,17 +371,18 @@ class TimersMixin:
         n = ((cfg.get("retry") or {}).get(key) or {}).get("n")
         where = self.store.label(acc) + (f" · 存档 {slot}" if item is not None and slot else "")
         self._timed_note(where, "info", f"「{self._title(tid)}」连不上服务器，" +
-                         (f"{at} 第 {n} 次重试" if at else "重试次数用完或" + ("今天" if item else "这个时段") + "来不及了，这次不做了"))
+                         (f"{at} 再试（第 {n} 次）" if at else "这次不做了；" + fold("重试次数用完了，或者" + ("今天" if item else "这个时段") + "来不及了")))
 
     def _on_timed_net(self, data: tuple[core.Account, str]) -> None:
         """周常定时的自动配置（只读登录）连不上：和执行时登录失败一样约重试。"""
         who, detail = data
         self._timed_failed(who, core.TaskResult("login", core.ERROR, detail))
 
-    def _clock_parts(self, acc: dict[str, Any], accounts: list, tid: str) -> dict[tuple, tuple[dict[str, Any], int, str]]:
-        """按时刻的定时项：执行项（Account.key）→ (账号条目, 存档 / 账号级 = WIDE_SLOT, 定时队列 id)，登录时网络失败只重做这一项。
+    def _note_items(self, acc: dict[str, Any], accounts: list, tid: str) -> None:
+        """按时刻的定时项：记下执行项（Account.key）→ (账号条目, 存档 / 账号级 = WIDE_SLOT, 定时队列 id)，登录时网络失败只重做这一项。
         是不是账号级看执行项的 wide，不看名字。"""
-        return {a.key: (acc, globalcfg.WIDE_SLOT if a.wide else a.slot, tid) for a in accounts}
+        for a in accounts:
+            self.timed_items.setdefault(a.key, []).append((acc, globalcfg.WIDE_SLOT if a.wide else a.slot, tid))
 
     # ---- 按养成周（周常、上古蛮荒）：新的养成周开始那天等游戏更新
     def _growth_wait(self, item: str) -> bool:
@@ -364,7 +393,7 @@ class TimersMixin:
         if clock.hour * 60 + clock.minute < globalcfg.CHECK_FROM:
             at = globalcfg.schedule_check(self.store, item, clock)
             self.store.save()
-            self._timed_note("定时", "info", f"{title}：新的养成周今天开始，游戏一般早上更新，先不做；{at} 起每 {globalcfg.RETRY_MINUTES} 分钟看一次")
+            self._timed_note("定时", "info", f"「{title}」等游戏更新，{at} 起每 {globalcfg.RETRY_MINUTES} 分钟看一次；" + fold("新的养成周今天开始，游戏一般早上更新"))
             return True
         self._check_growth(item)
         return True
@@ -377,7 +406,6 @@ class TimersMixin:
         self._global_checking = True
 
         def work() -> None:
-            from .. import online
             waiting = True
             try:
                 give_up = time.monotonic() + NET_GIVE_UP
@@ -397,7 +425,7 @@ class TimersMixin:
         if waiting:
             at = globalcfg.schedule_check(self.store, item)
             self.store.save()
-            self._timed_note("定时", "info", f"{globalcfg.TITLES[item]}：新的养成周今天开始，游戏还没更新，先不做；" + (f"{at} 再看一次" if at else "今天不再看"))
+            self._timed_note("定时", "info", f"「{globalcfg.TITLES[item]}」等游戏更新，" + (f"{at} 再看一次" if at else "今天不再看了") + "；" + fold("新的养成周今天开始，游戏还没更新"))
             self.refresh_global_status()
             return
         self.timer_queue += self._item_due(item)
@@ -420,30 +448,51 @@ class TimersMixin:
             return "立即执行"
         return "到点"
 
-    def _run_timed(self, acc: dict[str, Any], slot: int | None, tid: str) -> bool:
-        """到点执行一项，不弹任何框。返回 False = 账号正在执行，下次再试。"""
+    def _clock_slots(self, acc: dict[str, Any], slot: int | None, item: str) -> tuple[list[int], bool] | None:
+        """按时刻的定时项这次做哪些存档、做不做账号级部分；不用做了 = None。存档用定时里选的。"""
+        found = next((slots for a, slots in globalcfg.targets(self.store, item) if a.get("username") == acc.get("username", "")), None)
+        if found is None:  # 等的时候被关掉了
+            return None
+        if slot is None:
+            return found, True
+        if slot == globalcfg.WIDE_SLOT:  # 重试 / 没轮到的单独做：只做账号级部分，或只做这一个存档
+            return [], True
+        return ([slot], False) if slot in found else None
+
+    def _clock_accounts(self, acc: dict[str, Any], slot: int | None, tid: str) -> list:
+        """按时刻的定时项（周常除外）这次的执行项，任务和选项用页面上的；没有要做的 = 空，为什么已经记了一条。"""
+        name, title, item = self.store.label(acc), self._title(tid), globalcfg.kind_of(tid)
+        picked = self._clock_slots(acc, slot, item)
+        if picked is None:
+            return []
+        if item == globalcfg.DAILY:
+            self._auto_open()
+        try:
+            accounts = (self._daily_accounts(acc, *picked) if item == globalcfg.DAILY
+                        else self._ancient_accounts(acc, picked[0]) if item == globalcfg.ANCIENT
+                        else self._boat_accounts(acc, picked[0]) if item == globalcfg.BOAT
+                        else self.store.wide_accounts([acc], self.wide, self._cookie_saver, globalcfg.ALLIANCE))
+        except Exception as exc:
+            self._timed_note(name, "error", f"「{title}」没有执行：{exc}")
+            return []
+        if not accounts and item != globalcfg.BOAT:  # 时光之舟每个存档为什么不做已经各记了一条
+            self._timed_note(name, "info", f"「{title}」选中的存档都没有勾选任务，没有执行")
+        return accounts
+
+    def _run_timed(self, acc: dict[str, Any], slot: int | None, tid: str, also: "list[Queued] | tuple" = ()) -> bool:
+        """到点执行一项，不弹任何框。返回 False = 账号正在执行，下次再试。also：同账号一起做的另外几项（见 _together）。"""
         name, title, user = self.store.label(acc), self._title(tid), acc.get("username", "")
         item = globalcfg.kind_of(tid)
-        clock_parts: dict = {}
+        parts: list[tuple[str, list]] = []  # 按时刻的：[(定时队列 id, 它的执行项)]
         try:
-            if item is not None:  # 按时刻的定时项：存档用定时里选的，任务和选项用页面上的
-                found = dict((a.get("username"), s) for a, s in globalcfg.targets(self.store, item))
-                if user not in found:  # 等的时候被关掉了
+            if item == globalcfg.WEEKLY:  # 周常重做时先自动配置（只读次数），做过的不会再做；账号级部分失败就整个账号再来
+                picked = self._clock_slots(acc, slot or None, item)
+                return picked is None or self._run_weekly_timed(acc, picked[0])
+            if item is not None:
+                parts = [(q[2], got) for q in ((acc, slot, tid), *also) if (got := self._clock_accounts(*q))]
+                if not parts:
                     return True
-                slots, wide = found[user], True
-                if slot is not None:  # 网络失败后的重试：只做失败的那个存档；WIDE_SLOT = 只做账号级部分
-                    if slot != globalcfg.WIDE_SLOT and slot not in slots:
-                        return True
-                    slots, wide = ([], True) if slot == globalcfg.WIDE_SLOT else ([slot], False)
-                if item == globalcfg.WEEKLY:  # 周常重做时先自动配置（只读次数），做过的不会再做；账号级部分失败就整个账号再来
-                    return self._run_weekly_timed(acc, slots or found[user])
-                accounts = (self._daily_accounts(acc, slots, wide) if item == globalcfg.DAILY
-                            else self._ancient_accounts(acc, slots) if item == globalcfg.ANCIENT
-                            else self.store.wide_accounts([acc], self.wide, self._cookie_saver, globalcfg.ALLIANCE))
-                clock_parts = self._clock_parts(acc, accounts, tid)
-                if not accounts:
-                    self._timed_note(name, "info", f"「{title}」选中的存档都没有勾选任务，没有执行")
-                    return True
+                accounts = join_items([a for _tid, got in parts for a in got])
             elif slot is None:  # 账号级任务：用它自己在页面上选的存档
                 if self._unpicked(acc, None, tid):
                     self._timed_note(name, "info", f"「{title}」该选的没选（{self._pick_word(tid)}），没有执行")
@@ -462,15 +511,18 @@ class TimersMixin:
             if len(accounts) != 1 or core.hosting(user) is None or core.inject(accounts[0]) is not None:
                 return False
             self.timed_inserted.add((accounts[0].key, tid))
-            self.timed_items[accounts[0].key] = (acc, slot, tid)  # 结果回来时要知道是哪个存档（做满了没有）
-            self._timed_note(name, "info", f"「{title}」{self._start_word(user, tid)}，已插入正在进行的执行")
+            self.timed_items.setdefault(accounts[0].key, []).append((acc, slot, tid))  # 结果回来时要知道是哪个存档（做满了没有）
+            self._timed_note(name, "info", f"「{title}」{self._start_word(user, tid)}，插进正在做的执行里一起做")
             return True
         if item is None:  # 登录时网络失败要知道是哪个定时，好约重试
-            self.timed_items.update({a.key: (acc, slot, tid) for a in accounts})
-        else:
-            self.timed_items.update(clock_parts)
-        timerlog.write(name, "定时", STATUS_LABEL["info"], f"「{title}」{self._start_word(user, tid)}，开始执行")
-        self._launch(accounts, f"定时「{title}」", stay=True, timed=frozenset(a.key for a in accounts))  # 不抢页面：留在用户正在看的那一页
+            self.timed_items.update({a.key: [(acc, slot, tid)] for a in accounts})
+        for i, (part, got) in enumerate(parts or [(tid, [])]):
+            self._note_items(acc, got, part)
+            if i:
+                self.timed_left[(user, part)] = (acc, {(a.key, t) for a in got for t in a.tasks})
+            timerlog.write(name, "定时", STATUS_LABEL["info"], f"「{self._title(part)}」{self._start_word(user, part)}，" + (f"和「{self._title(parts[0][0])}」一起做" if i else "开始做"))
+        titles = "".join(f"「{self._title(part)}」" for part, _got in parts) or f"「{title}」"
+        self._launch(accounts, f"定时{titles}：", stay=True, timed=frozenset(a.key for a in accounts))  # 不抢页面：留在用户正在看的那一页
         return True
 
     def _daily_accounts(self, acc: dict[str, Any], slots: list[int], wide: bool = True) -> list:
@@ -496,7 +548,7 @@ class TimersMixin:
         """“日常和活动”管的任务：不是周常（rules.is_daily_task，和“开始”同一条）、没有自己的定时项，联盟贡献没归“联盟贡献”定时管。"""
         return is_daily_task(self.specs.get(t)) and t not in timeplan.TIMER_IDS and not globalcfg.covers(self.store, acc, t)
 
-    # ---- 该选的没选（规则 1）：定时不做这些任务，定时页表里把这一格标出来
+    # ---- 该选的没选（规则 1）：定时不做这些任务，定时页在那一行标出来
     def _unpicked(self, acc: dict[str, Any], slot: int | None, tid: str) -> bool:
         """slot = None：账号级任务（选项按登录账号存）。"""
         spec = self.specs.get(tid)
@@ -521,6 +573,8 @@ class TimersMixin:
         if item == globalcfg.DAILY:
             sv = self.store.save_view(acc, slot)
             tids = [t for t in sv.get("tasks", ()) if t in self.specs and t not in self.wide and self._daily_keep(acc, t)]
+        elif item == globalcfg.BOAT:
+            return time_boat_auto.missing(self.store.save_view(acc, slot).get("options") or {})
         elif item == globalcfg.ANCIENT or (item in globalcfg.WIDE_ITEMS and item in timeplan.TIMER_IDS):
             tids = [item]
         else:
@@ -543,6 +597,18 @@ class TimersMixin:
             out.append(replace(base, tasks=(globalcfg.ANCIENT,), options={globalcfg.ANCIENT: options}, tidy=None))
         return out
 
+    def _boat_accounts(self, acc: dict[str, Any], slots: list[int]) -> list:
+        """“时光之舟”：选中的存档只做 time_boat_auto（换几次任务登录后自己算）；不登录就知道今天没有能换的，不登录。"""
+        saver, now, out = self._cookie_saver(acc), servertime.now(), []
+        for slot in slots:
+            opts = self.store.save_view(acc, slot).get("options") or {}
+            why = "、".join(time_boat_auto.missing(opts)) if not time_boat_auto.wanted(opts) else time_boat_auto.idle(opts, now, online.known_growth_week(now))
+            if why:
+                self._timed_note(self.store.slot_name(self.store.label(acc), slot), "info", f"「时光之舟」{why}，不登录")
+                continue
+            out.append(replace(self.store.to_account(acc, saver, slot), tasks=(globalcfg.BOAT,), tidy=None))
+        return out
+
     def _run_weekly_timed(self, acc: dict[str, Any], slots: list[int]) -> bool:
         """“周常”到点：选中的存档依次做“自动配置并执行”（先只读次数，再执行次数大于 0 的周常、两个商店、没领的上届奖励）；
         有自己定时项的（世界Boss、通天河等）跳过。返回 False = 账号正在执行，等它结束。"""
@@ -558,8 +624,8 @@ class TimersMixin:
         stop = threading.Event()
         bases = list(plan.bases.values())
         names = frozenset([a.key for a in bases] + [a.key for a in plan.wides])
-        self.timed_items.update(self._clock_parts(acc, bases + plan.wides, globalcfg.queue_id(globalcfg.WEEKLY)))
-        self._add_log("—", "系统", "info", "定时「周常」执行开始")
+        self._note_items(acc, bases + plan.wides, globalcfg.queue_id(globalcfg.WEEKLY))
+        self._add_log(name, "系统", "info", "定时「周常」：开始执行，先自动配置", everywhere=not any(job.stop is not None for job in self.jobs))
         word = self._start_word(user, globalcfg.queue_id(globalcfg.WEEKLY))
         timerlog.write(name, "定时", STATUS_LABEL["info"], f"「周常」{word}，先自动配置再执行")
         self._jump_to_log(stay=True)
@@ -567,13 +633,19 @@ class TimersMixin:
         return True
 
     def _weekly_work(self, plan: WeeklyPlan, acc: dict[str, Any], reserve: bool, stop: threading.Event) -> None:
-        """工作线程：每个存档先自动配置（只读），再一起执行。读到的次数交给主线程存（auto_store）。"""
+        """工作线程：每个存档先自动配置（只读），再一起执行。读到的次数交给主线程存（auto_store）。
+        最后读的那个存档不下线，执行时接着用；所以最先要执行的存档（账号级任务的）放到最后读。"""
+        with core.Door(acc.get("username", "")) as door:
+            self._weekly_read_run(plan, acc, reserve, stop, door)
+
+    def _weekly_read_run(self, plan: WeeklyPlan, acc: dict[str, Any], reserve: bool, stop: threading.Event, door: core.Door) -> None:
         values = {}
-        for slot, base in plan.bases.items():
+        first = plan.wides[0].slot if plan.wides else None
+        for slot, base in sorted(plan.bases.items(), key=lambda kv: 0 if kv[0] == door.slot else 2 if kv[0] == first else 1):
             if stop.is_set():
                 return
             try:
-                values[slot] = core.read_auto(base, plan.reads, reserve)
+                values[slot] = core.read_auto(base, plan.reads, reserve, door=door)
             except Exception as exc:
                 why = read_error(exc)
                 self.events.put(("timed_note", (base.name, "error", f"「周常」自动配置失败，这个存档不执行：{why}")))
@@ -585,4 +657,4 @@ class TimersMixin:
         for slot in idle:
             self.events.put(("timed_note", (plan.bases[slot].name, "info", "「周常」没有需要执行的任务")))
         if accounts and not stop.is_set():
-            self._work(accounts, stop)
+            self._work(accounts, stop, door)

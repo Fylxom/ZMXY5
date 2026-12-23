@@ -1,9 +1,10 @@
-import time
+"""联盟Boss：进场、上报伤害、奖励和断点。全部离线。"""
+
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.support import Fake, run
+from tests.support import UNION_LEAST, Fake, run
 from zmxy import servertime
 from zmxy.tasks import union_boss as u
 
@@ -81,7 +82,7 @@ class UnionBossTests(unittest.TestCase):
         self.assertEqual(conn.routes()[-1], "exitLeagueCopy")
         goal = HP * 0.14
         self.assertLessEqual(conn.mine, goal)
-        self.assertGreater(conn.mine, goal * 0.97)
+        self.assertGreater(conn.mine, goal * UNION_LEAST)
         self.assertGreaterEqual(conn.times[0], conn.opens + u.FIRST[0][1])
         self.assertIn("第 3 名", res.detail)
 
@@ -100,6 +101,19 @@ class UnionBossTests(unittest.TestCase):
         self.assertEqual(res.status, "submitted", res.detail)
         half = HP * 0.14 / 2 / u.AHEAD
         self.assertTrue(half * 0.75 <= seen[0] <= half * 1.25, (seen, half))
+
+    def test_no_pause_when_too_late_to_catch_up(self):
+        """快打完时抽到停十几秒：剩下的时间补不回来（改前 14% 的目标有时只打到 13.3%），不停；来得及补的照停。"""
+        fight = u.Fight(SimpleNamespace(), 14, HP, 0, 0)
+        fight.total = fight.goal  # 不落后；下面的 elapsed 给得够大，轮到短停就一定停
+        for lost, rest, stops in ((0.70, 19.0, True), (0.80, 19.0, False), (0.80, 6.0, True), (0.90, 6.0, False)):
+            with self.subTest(lost=lost, rest=rest), mock.patch.object(u.r, "PAUSE", ((0.0, rest), (1.0, rest))):
+                self.clock += 100.0
+                fight.hp = HP * (1 - lost)
+                fight.hps = [(self.clock - 20.0, fight.hp + HP * 0.1), (self.clock, fight.hp)]  # 每秒掉 0.5%
+                calm = fight.calm
+                self.assertEqual(fight.pause(self.clock, 100.0), rest if stops else None)
+                self.assertEqual(fight.calm, self.clock + rest + u.r.CALM if stops else calm)
 
     def test_reports_like_the_client(self):
         """血量多的时候至少隔 5 秒报一次；Boss 剩 1%–10% 时 1 秒，≤ 1% 时每下都发。"""

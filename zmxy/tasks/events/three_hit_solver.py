@@ -303,5 +303,3 @@ def predicted_first_merges(rules: Rules, cells: Sequence, a: int, b: int) -> lis
     return sorted(g[0] for g in rules.groups(after))
 
 
-def flatten(board: Iterable[Sequence[int]]) -> Board:
-    return [v for row in board for v in row]

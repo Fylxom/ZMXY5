@@ -1,11 +1,11 @@
 """每日开放时段（state.in_windows）：只认“时:分:秒”，读不懂就返回 None，由任务停下提示。"""
 
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
-from zmxy import state
+from zmxy import servertime, state
 
-CN = timezone(timedelta(hours=8))
+CN = servertime.CN
 
 
 def at(h, m):

@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")  # 下标 = datetime.weekday()
 CN = timezone(timedelta(hours=8))
 _lock = threading.Lock()
 _offset: float | None = None

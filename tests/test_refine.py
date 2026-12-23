@@ -1,26 +1,28 @@
 """自动洗练：法宝（免费洗炼，按成长值 / 祝福筛选）、羽毛、精魄。全部离线。"""
 
 import copy
+import threading
 import unittest
 from unittest import mock
 
 from zmxy import protocol as p
 from zmxy import state
-from zmxy.core import BLOCKED, SKIPPED, SUBMITTED, Session, UncertainOutcome
+from zmxy.core import BLOCKED, SKIPPED, SUBMITTED, Session, TaskContext, UncertainOutcome
 from zmxy.tasks import refine as rf
+from zmxy.tasks.rewards import BUSY_RETRIES
 from tests import support
 from tests.support import Fake
 
-WORLD: list = [None]  # 这次 run 用的进角信息：Server 把留下来的洗炼结果写回去，洗完重新读取时读得到
+WORLD: list = [None]  # 这次 run 用的进角信息：Server 把留下来的洗炼结果写回去（服务器上的样子）
 
 
-def run(task_id, conn, world, options=None):
-    WORLD[0] = world
-    return support.run(task_id, conn, world, options)
+def run(task_id, conn, world, options=None, session=None):
+    WORLD[0] = world  # 服务器那份；登录时读到的是另一份，不会跟着服务器变
+    return support.run(task_id, conn, copy.deepcopy(world), options, session=session)
 
 
 def reread(session):
-    """重新读取：服务器现在的样子另拷一份（真的重新进角也是拿到一份新的，不会跟着服务器变）。"""
+    """开头的重新读取：服务器现在的样子另拷一份（真的重新进角也是拿到一份新的，不会跟着服务器变）。"""
     session.info = copy.deepcopy(WORLD[0])
     return session.info
 
@@ -89,7 +91,7 @@ class Server:
     def __init__(self, key, rolls, choose=True):
         """choose：羽毛的免费洗炼能不能选保留原属性（响应里的 needReplace）；False = 洗出来直接覆盖。"""
         self.key, self.rolls, self.choose, self.conn = key, list(rolls), choose, Fake(self.handle)
-        self.pending, self.lie = None, None  # lie：重新读取时读到的和洗炼结果不一样（只写回这个）
+        self.pending = None
 
     def keep(self):
         """留下刚洗出来的：写回进角信息里的那一件（属性整套换掉）。"""
@@ -97,7 +99,7 @@ class Server:
         item = entity(WORLD[0], eid)
         for attr, _ in rf.ATTRS:
             item.pop(attr, None)
-        item.update(self.lie or roll)
+        item.update(roll)
 
     def handle(self, route, body):
         if route in (rf.R_FABAO_FREE, rf.R_FEATHER_FREE, rf.R_FLAG):
@@ -131,11 +133,11 @@ def bodies(conn, name):
     return [{k: v for k, v in b.items() if k != "password"} for b in conn.bodies(name)]
 
 
-REFRESH = mock.patch.object(Session, "refresh", reread)  # 洗之前的重新读取：默认读回来和登录时一样；RefreshTest 另外换
+REFRESH = mock.patch.object(Session, "refresh", reread)  # 要重新读时：默认读回来和登录时一样；RefreshTest 另外换
 
 
 def setUpModule():
-    rf.GAP, rf.LIVE = 0, True  # 洗练逻辑按开着测；关着的样子见 DryTest
+    rf.LIVE = True  # 洗练逻辑按开着测；关着的样子见 DryTest
     REFRESH.start()
 
 
@@ -153,6 +155,58 @@ GROW = {"growth_on": True, "growth": "60"}
 
 def wish(num, *need):
     return {"wish_on": True, "wish_num": num, "wish": list(need)}
+
+
+class PaceTest(unittest.TestCase):
+    """两次洗练之间不等；只有被拒“太快”才等一会儿重发。"""
+
+    def go(self, rolls):
+        sv, waits = fabao(rolls), []
+        with mock.patch.object(TaskContext, "sleep", lambda ctx, s, background=True: waits.append(s) or True):
+            r = run(rf.ID, sv.conn, info(), on("fabao", **GROW))
+        return r, len(sv.conn.bodies("tryResetAttrFreeVIP")), [w for w in waits if w]
+
+    def test_success_never_waits(self):
+        r, sent, waits = self.go([g(41), g(42), g(61)])
+        self.assertEqual((r.status, sent, waits), (SUBMITTED, 3, []), r.detail)
+
+    def test_too_fast_waits_once_and_does_not_count(self):
+        r, sent, waits = self.go([g(41), "操作过快", g(61)])
+        self.assertEqual((r.status, sent, waits), (SUBMITTED, 3, [rf.GAP]), r.detail)
+        self.assertIn("法宝洗 2 次", r.detail)
+
+    def test_gives_up_after_the_limit(self):
+        r, sent, waits = self.go(["请勿频繁请求"] * 9)
+        self.assertEqual((r.status, sent, waits), (BLOCKED, BUSY_RETRIES + 1, [rf.GAP] * BUSY_RETRIES), r.detail)
+
+    def test_other_refusals_are_not_resent(self):
+        for text in ("道具不足", "属性已有变化，请先选择替换或者取消（请勿点击过快）"):  # 后一句 = 上一次的还没选，重发会盖掉
+            r, sent, waits = self.go([text, g(61)])
+            self.assertEqual((r.status, sent, waits), (BLOCKED, 1, []), r.detail)
+
+    def test_unfamiliar_refusal_right_after_a_wash_is_resent_once(self):
+        """嫌快时回什么文字没见过：紧跟着上一次洗的被拒，等一会儿再发一次（和原来先等再发一样）；还被拒才停。"""
+        r, sent, waits = self.go([g(41), "没见过的说法", g(61)])
+        self.assertEqual((r.status, sent, waits), (SUBMITTED, 3, [rf.GAP]), r.detail)
+        r, sent, waits = self.go([g(41), "道具不足", "道具不足", g(61)])
+        self.assertEqual((sent, waits), (3, [rf.GAP]), r.detail)
+
+    def test_unknown_outcome_is_sent_once(self):
+        conn, waits = Fake(mock.Mock(side_effect=TimeoutError("请求频繁超时"))), []
+        with mock.patch.object(TaskContext, "sleep", lambda ctx, s, background=True: waits.append(s) or True), self.assertRaises(UncertainOutcome):
+            run(rf.ID, conn, info(), on("fabao", **GROW))
+        self.assertEqual((len(conn.sent), sum(waits)), (1, 0))
+
+    def test_stop_between_washes_sends_nothing_more(self):
+        for roll in (g(41), "操作过快"):  # 刚洗完 / 等着重发时点停止
+            stop = threading.Event()
+            sv = fabao([roll, g(61)])
+            real = sv.conn.handler
+            sv.conn.handler = lambda route, body, real=real, stop=stop: stop.set() or real(route, body)
+            WORLD[0] = world = info()
+            r = support.run(rf.ID, sv.conn, world, on("fabao", **GROW), stop=stop)
+            self.assertEqual(len(sv.conn.sent), 1, r.detail)
+            self.assertIn("已被用户停止", r.detail)
 
 
 class FabaoTest(unittest.TestCase):
@@ -340,12 +394,13 @@ class FabaoTest(unittest.TestCase):
         self.assertEqual(len(sv.conn.sent), 1)
         self.assertIn("读不到", r.detail)
 
-    def test_reread_that_differs_stops(self):
-        sv = fabao([g(50), g(64)])
-        sv.lie = g(51)
-        r = run(rf.ID, sv.conn, info(), on("fabao", **GROW))
-        self.assertEqual(len(sv.conn.sent), 1)
-        self.assertIn("对不上", r.detail)
+    def test_result_is_used_without_relogin(self):
+        reads, sv = [], fabao([g(50), g(64, "1,2")])
+        with mock.patch.object(Session, "refresh", lambda s: reads.append(1) or reread(s)):
+            r = run(rf.ID, sv.conn, info(), on("fabao", **GROW))
+        self.assertEqual((len(reads), len(sv.conn.sent)), (0, 2))  # 用登录时读的，洗完按回复改本地
+        self.assertIn("成长64 祝福白虎、青龙 已达标", r.detail)
+        self.assertEqual([(f["growth"], f["wish"]) for f in r.profile["fabaos"]], [(64.0, [1, 2])])
 
     def test_refused_stops(self):
         sv = fabao(["次数不足"])
@@ -436,35 +491,17 @@ class FeatherTest(unittest.TestCase):
         self.assertIn(rf.ALL_LOCKED, r.detail)
         self.assertEqual(r.profile[rf.IDLE], "羽毛")  # 全锁着没法洗，免费次数还有：标红
 
-    def test_rereads_after_every_wash_and_uses_what_it_read(self):
-        reads = []
-        sv = Server("feather", [{"atk": 10, "hit": 5}, {"atk": 10, "hpMax": 1000}])
-        with mock.patch.object(Session, "refresh", lambda s: reads.append(1) or reread(s)):
-            r = run(rf.ID, sv.conn, info({}), on("feather", kinds=kind({"hpMax": "961", "atk": "1"})))
-        self.assertEqual(len(reads), 3)  # 开头 1 次 + 每洗完一次 1 次
-        self.assertIn("生命1000 攻击10 已达标", r.detail)
-
-    def test_reread_that_differs_from_the_result_stops(self):
-        sv = Server("feather", [{"atk": 10, "hit": 5}, {"atk": 10, "hpMax": 1000}])
-        sv.lie = {"dodge": 9, "hit": 5}
-        r = run(rf.ID, sv.conn, info({}), on("feather", kinds=kind({"hpMax": "961", "atk": "1"})))
-        self.assertEqual(len(sv.conn.bodies("featherVIPRest")), 1)
-        self.assertEqual(r.status, BLOCKED)  # 洗过一次但状态对不上：要人工核对，不算完成
-        self.assertIn("对不上", r.detail)
-
-    def test_reread_failure_stops(self):
-        calls = []
-
-        def refresh(s):
-            calls.append(1)
-            if len(calls) > 1:
-                raise p.AllianceError("刷新角色状态失败：断线")
-            return reread(s)
-        sv = Server("feather", [{"atk": 10, "hit": 5}, {"atk": 10, "hpMax": 1000}])
-        with mock.patch.object(Session, "refresh", refresh):
-            r = run(rf.ID, sv.conn, info({}), on("feather", kinds=kind({"hpMax": "961", "atk": "1"})))
-        self.assertEqual(len(sv.conn.bodies("featherVIPRest")), 1)
-        self.assertIn("重新读取失败", r.detail)
+    def test_results_are_used_without_relogin(self):
+        """照客户端按回复改本地这一件：留新的换上，留旧的不动；锁哪几条按改好的算；羽毛清单也是洗完的样子。"""
+        for choose in (True, False):  # 能选留新 / 留旧；洗出来直接覆盖
+            reads, sv = [], Server("feather", [{"atk": 10, "hit": 5}, {"atk": 10, "hit": 1}, {"atk": 10, "hpMax": 1000}], choose=choose)
+            with mock.patch.object(Session, "refresh", lambda s: reads.append(1) or reread(s)):
+                r = run(rf.ID, sv.conn, info({}), on("feather", kinds=kind({"hpMax": "961", "atk": "1"})))
+            self.assertEqual(reads, [])
+            self.assertEqual([b["lock"] for b in bodies(sv.conn, "featherVIPRest")], [[], ["atk"], ["atk"]])
+            self.assertEqual([b["replace"] for b in sv.conn.bodies("featherSureRest")], [True, False, True] if choose else [])
+            self.assertIn("生命1000 攻击10 已达标", r.detail)
+            self.assertEqual(r.profile["wings"][0]["feathers"][0]["attrs"], {"hpMax": 1000, "atk": 10})
 
     def test_manual_lock_for_another_kind_in_that_hole_is_ignored(self):
         self.assertEqual(rf.feather_locks({"locks": {"1": {"0": {"id": BLUE, "attrs": ["hit"]}}}}, 1, "0", FEATHER), [])
@@ -681,7 +718,7 @@ class FormationTest(unittest.TestCase):
                 self.assertEqual(bodies(sv.conn, "formationFlagRest"), [{"entityId": "g1", "lock": [], "index": 2}])
                 self.assertEqual([b["replace"] for b in sv.conn.bodies("formationFlagSureRest")], [keep])
                 self.assertEqual(r.status, SUBMITTED)
-                self.assertIn("阵法战力 +400" if keep else "阵法战力 +0", r.detail)
+                self.assertIn("战力 +400" if keep else "战力 +0", r.detail)
 
     def test_free_goes_to_the_item_with_most_to_gain(self):
         world = with_flags(info({}, free=1), g2=(FLAG, {"hpMax": 1375, "reHP": 8, "dodge": 270}))
@@ -765,19 +802,31 @@ class DryTest(unittest.TestCase):
 
 
 class RefreshTest(unittest.TestCase):
-    """每次洗之前重新读一次角色状态，按读回来的洗。"""
+    """属性和免费次数只有洗练会改：这次登录里洗过、或要耗魄心才重新读，按读回来的洗；没洗过用登录时读的。"""
+
+    def washed(self):
+        s = Session(p.ClientConfig(uid=1, username="u"))
+        s._sent.add(rf.R_FABAO_FREE)
+        return s
+
+    def test_reads_again_only_after_washing_or_for_heart(self):
+        for session, opt, want in ((None, {}, 0), (self.washed(), {}, 1), (None, {"heart": True, "heart_max": "5"}, 1)):
+            reads = []
+            with self.subTest(opt=opt, want=want), mock.patch.object(Session, "refresh", lambda s: reads.append(1) or s.info):
+                run(rf.ID, Fake(), info({}, flag=dict(FULL)), on("formation", **opt), session=session)
+                self.assertEqual(len(reads), want)
 
     def test_uses_fresh_info_not_login_snapshot(self):
         sv, fresh, reads = Server("newMagicWeapon", []), info({GROWTH_STONE: 9}, growth=62, flag=dict(FULL)), []
         with mock.patch.object(Session, "refresh", lambda s: reads.append(1) or setattr(s, "info", fresh) or fresh):
-            r = run(rf.ID, sv.conn, info({GROWTH_STONE: 9}, growth=40), on("fabao", **GROW) | on("formation"))
-        self.assertEqual((reads, sv.conn.sent), ([1], []))  # 登录时 40、现在已经 62：不洗；几块开着也只读一次
+            r = run(rf.ID, sv.conn, info({GROWTH_STONE: 9}, growth=40), on("fabao", **GROW) | on("formation"), session=self.washed())
+        self.assertEqual((reads, sv.conn.sent), ([1], []))  # 上次读时 40、现在已经 62：不洗；几块开着也只读一次
         self.assertIn("成长62 祝福白虎 已达标", r.detail)
 
     def test_profile_comes_from_fresh_info(self):
         fresh = info({TWIG: 0}, feather={"hpMax": 1500})
         with mock.patch.object(Session, "refresh", lambda s: setattr(s, "info", fresh) or fresh):
-            r = run(rf.ID, Fake(), info({TWIG: 0}), on("feather", kinds=kind({"hpMax": "961", "hit": "1"})))
+            r = run(rf.ID, Fake(), info({TWIG: 0}), on("feather", kinds=kind({"hpMax": "961", "hit": "1"})), session=self.washed())
         self.assertEqual(r.profile["wings"][0]["feathers"][0]["attrs"], {"hpMax": 1500})
 
     def test_refresh_failure_blocks_without_sending(self):
@@ -785,7 +834,7 @@ class RefreshTest(unittest.TestCase):
             raise p.AllianceError("刷新角色状态失败：断线")
         conn = Fake()
         with mock.patch.object(Session, "refresh", fail):
-            r = run(rf.ID, conn, info({GROWTH_STONE: 9}), on("fabao", **GROW))
+            r = run(rf.ID, conn, info({GROWTH_STONE: 9}), on("fabao", **GROW), session=self.washed())
         self.assertEqual((r.status, conn.sent), (BLOCKED, []))
         self.assertIn("刷新角色状态失败", r.detail)
 

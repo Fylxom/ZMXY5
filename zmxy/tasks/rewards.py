@@ -47,3 +47,15 @@ def dungeon_gate_open(info: Any, row: Mapping[str, Any] | None) -> bool:
     if required == -1:
         return True
     return required is not None and required > 0 and passed(dungeon_history(info), required)
+
+
+BUSY, BUSY_RETRIES = ("频繁", "过快", "冷却", "cd中"), 3
+
+
+def may_resend(exc: Exception, tries: int, rushed: bool) -> bool:
+    """请求之间不等、直接连着发；被服务器明确拒绝（= 没执行）时，能不能等一会儿再发一次。tries = 这一步已经重发过几次。
+    说明写着太快了：最多重发 BUSY_RETRIES 次。多数接口嫌快时回什么文字没有真机记录，所以 rushed（紧跟着上一条成功的请求发的）时
+    别的拒绝也重发一次：等过再发就和原来“先等再发”一样，还被拒才是真的不行。结果未知（UncertainOutcome）不归这里，绝不重发。"""
+    if any(word in str(exc).lower() for word in BUSY):
+        return tries < BUSY_RETRIES
+    return rushed and tries == 0

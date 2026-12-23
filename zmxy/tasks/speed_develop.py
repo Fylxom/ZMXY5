@@ -69,4 +69,4 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, f"养成福利领取失败：{exc}")
     gains = dungeon.Gains()
     gains.add(reply, ctx.session.drain_pushes())
-    return TaskResult(ID, SUBMITTED, f"已领取养成福利{dungeon.gain_note(gains)}")
+    return TaskResult(ID, SUBMITTED, f"领了养成福利{dungeon.gain_note(gains)}")

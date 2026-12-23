@@ -28,11 +28,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any, Mapping
 
+from . import servertime
+from .checks import whole
+from .servertime import WEEKDAYS
+
 DAILY = ("pvp_match", "pet_brawl")
-TONGTIAN = ("tongtian_hire", "tongtian_escort", "tongtian_consult")
+TONGTIAN = ("tongtian_hire", "tongtian_escort", "tongtian_consult")  # 通天河：报名雇佣、护送经书、请教
 WORLD = "world_boss"
 CUP = "pet_cup_guess"
 CUP_ROUNDS = 4  # 能竞猜的轮次（group 0～3）
@@ -47,7 +51,6 @@ MARGIN_DEFAULT = 5
 SPLIT_AT = {WORLD: 15 * 60}  # 一整段跨过这个时刻（世界Boss周末 9–21 点）就按它劈成中午 / 晚上两场
 RETRY_AFTER = (5, 15, 30)  # 网络失败后过几分钟再试（第 1、2、3 次）
 APPLY_ROWS = {"arena_apply": 1, "pet_arena_apply": 2}  # ChallengeApply 的行
-_CN = timezone(timedelta(hours=8))
 
 
 @dataclass(frozen=True)
@@ -124,6 +127,12 @@ def cup_days() -> dict[date, Window]:
     return out
 
 
+def cup_span() -> str:
+    """斗宠擂台竞猜这一届从哪天到哪天，如“12/21–12/24”；读不到 = “比赛日”。"""
+    days = sorted(cup_days())
+    return f"{days[0].month}/{days[0].day}–{days[-1].month}/{days[-1].day}" if days else "比赛日"
+
+
 def windows(tid: str, weekday: int, day: date | None = None) -> list[Window]:
     """这个任务某个星期几（周一 = 0）的开放时段；不开或读不到 = []。按日期开的（斗宠擂台竞猜）要给 day。"""
     from . import data
@@ -152,9 +161,6 @@ def sessions(tid: str, weekday: int, day: date | None = None) -> tuple[list[Wind
     return wins, False
 
 
-DAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
-
-
 def describe(tid: str) -> str:
     """界面上的开放时间说明：同样时段的星期合在一起，如“周六、周日 12:00–15:00、19:00–22:00”。"""
     if tid == CUP:
@@ -162,14 +168,13 @@ def describe(tid: str) -> str:
         if not days:
             return "读不到本届比赛日"
         ends = {_hm(w.end) for _d, w in days}
-        span = f"{days[0][0].month}/{days[0][0].day}–{days[-1][0].month}/{days[-1][0].day}"
-        return f"{span}，{_hm(CUP_AT[0])}–{ends.pop()}" if len(ends) == 1 else "；".join(f"{d.month}/{d.day} {w.text()}" for d, w in days)
+        return f"{cup_span()}，{_hm(CUP_AT[0])}–{ends.pop()}" if len(ends) == 1 else "；".join(f"{d.month}/{d.day} {w.text()}" for d, w in days)
     if tid in APPLY_TASKS:
         span = apply_span(tid)
         if span is None:
             return "读不到报名时间"
         (d1, m1), (d2, m2) = span
-        return f"{DAY_NAMES[d1]} {_hm(m1)} – {DAY_NAMES[d2]} {_hm(m2)}"
+        return f"{WEEKDAYS[d1]} {_hm(m1)} – {WEEKDAYS[d2]} {_hm(m2)}"
     groups: dict[str, list[int]] = {}
     for day in range(7):
         text = "、".join(w.text() for w in windows(tid, day))
@@ -179,13 +184,14 @@ def describe(tid: str) -> str:
         return "读不到开放时间"
     if len(groups) == 1 and len(next(iter(groups.values()))) == 7:
         return f"每天 {next(iter(groups))}"
-    return "；".join(f"{_days(days)} {text}" for text, days in groups.items())
+    return "；".join(f"{days_text(days)} {text}" for text, days in groups.items())
 
 
-def _days(days: list[int]) -> str:
+def days_text(days: list[int]) -> str:
+    """“周一至周五”“周六、周日”（周一 = 0）。"""
     if len(days) > 2 and days == list(range(days[0], days[-1] + 1)):
-        return f"{DAY_NAMES[days[0]]}至{DAY_NAMES[days[-1]]}"
-    return "、".join(DAY_NAMES[d] for d in days)
+        return f"{WEEKDAYS[days[0]]}至{WEEKDAYS[days[-1]]}"
+    return "、".join(WEEKDAYS[d] for d in days)
 
 
 def apply_span(tid: str) -> tuple[tuple[int, int], tuple[int, int]] | None:
@@ -211,7 +217,7 @@ def session_of(cfg: Mapping[str, Any]) -> str | None:
 
 def delay_of(cfg: Mapping[str, Any]) -> int:
     value = cfg.get("delay")
-    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_DELAY else DEFAULT_DELAY
+    return value if whole(value, 0, MAX_DELAY) else DEFAULT_DELAY
 
 
 def at_of(cfg: Mapping[str, Any]) -> int | None:
@@ -237,7 +243,7 @@ def weekdays_of(cfg: Mapping[str, Any]) -> tuple[int, ...]:
     raw = cfg.get("weekdays")
     if not isinstance(raw, (list, tuple)):
         return ()
-    return tuple(sorted({d for d in raw if isinstance(d, int) and not isinstance(d, bool) and 0 <= d < 7}))
+    return tuple(sorted({d for d in raw if whole(d, 0, 6)}))
 
 
 def valid(tid: str, cfg: Any) -> bool:
@@ -256,6 +262,14 @@ def _picked(session: str, count: int) -> list[int]:
         return []
     first, last = 0, count - 1
     return sorted({first, last}) if session == "both" else [first] if session == "noon" else [last]
+
+
+def starts(tid: str, cfg: Mapping[str, Any], weekday: int) -> list[str]:
+    """按这个设置，某个星期几（周一 = 0）几点开始做，如 ["12:05", "19:05"]；那天不开 = []。
+    劈成两场的一整段选了“都做”只写第一场：第一场做过了，第二场就不做（见 due）。"""
+    wins, split = sessions(tid, weekday)
+    picked = _picked(session_of(cfg) or DEFAULT_SESSION, len(wins))
+    return [_hm(begin_at(wins[i].start, wins[i].end - MARGIN.get(tid, MARGIN_DEFAULT), cfg)) for i in (picked[:1] if split else picked)]
 
 
 def _done(cfg: dict[str, Any], day: str) -> list[int]:
@@ -280,7 +294,7 @@ def _mark(cfg: dict[str, Any], day: str, window: int, skip: bool = False) -> Non
 
 
 def settle(tid: str, cfg: Any, now: datetime) -> None:
-    """设置刚改成“这一场会做”（打开、换场次、改开场后几分钟、勾上存档）：这一场已经过了开始时间就不补做，等下一场（调用方负责 save）。
+    """设置刚改成“这一场会做”（打开、换场次、改开场后几分钟、选上存档）：这一场已经过了开始时间就不补做，等下一场（调用方负责 save）。
     报名类不管：报名期好几天，中途打开也要去报。"""
     if tid not in SESSION_TASKS or not valid(tid, cfg):
         return
@@ -418,7 +432,7 @@ def closed(tid: str, now: int | float | None) -> str | None:
     """任务开始时看现在开不开（now = 服务器时间戳）：开 → None；不开或读不到 → 给用户看的说明（不登录游戏的界面也用它）。"""
     if now is None:
         return "读不到服务器时间，无法确认开放时间"
-    here = datetime.fromtimestamp(now, _CN).replace(tzinfo=None)
+    here = datetime.fromtimestamp(now, servertime.CN).replace(tzinfo=None)
     wins, minute = windows(tid, here.weekday(), here.date()), here.hour * 60 + here.minute
     if any(w.start <= minute < w.end for w in wins):
         return None
@@ -429,7 +443,7 @@ def open_until(tid: str, now: int | float | None) -> float | None:
     """现在所在开放时段的结束时刻（服务器时间戳，秒）；不在时段里或读不到 = None。"""
     if now is None:
         return None
-    here = datetime.fromtimestamp(now, _CN)
+    here = datetime.fromtimestamp(now, servertime.CN)
     minute = here.hour * 60 + here.minute
     for w in windows(tid, here.weekday(), here.date()):
         if w.start <= minute < w.end:

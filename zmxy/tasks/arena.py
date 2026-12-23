@@ -8,7 +8,7 @@
   都扫不了、或者扫到一半能量用完，就改手打 8 号位（斗宠没有 8 号位用 1 号位；竞技场没有 8 号位就停），冷却按手打的算；
   改手打的原因写进最终结果。这次改手打**不会改存设置**（旧版会改存）。
 * 指定（手打）：每次都打“选择”里填的那个人（对方 UID + 角色编号 → ``UID_r编号``，就是推荐列表里的 ``rid``、``targetId``）；
-  不要求在推荐的 8 人里。查不到对方资料（没报名等）或开打被拒 → 剩下的次数改打榜首，结果记“已阻止”（橙色，不显示绿色；2026-11-14 用户要求）；
+  不要求在推荐的 8 人里。查不到对方资料（没报名等）或开打被拒 → 剩下的次数改打榜首，结果记“没做完”（橙色，不显示绿色；2026-11-14 用户要求）；
   改打榜首也照常隔 10 秒（下一步再打），并按重读的服务器次数再核一遍总数（只减不加）。已开打、结算被拒 → 停下，不改打榜首（这一场可能已扣次数）。
 * 榜首 / 榜尾（都是手打）：榜首挑战前 8 位里战力最高的（``strongest``，战力读不到就 1 号位），
   榜尾挑战战力最低的（``weakest``，战力读不到就打最后一位）；设置里存的值榜首是 ``manual``（原“手打”，含义没变）、榜尾是 ``bottom``。
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Mapping
@@ -38,10 +39,14 @@ from typing import Mapping
 from .. import api, daycut, protocol as p, state
 from ..core import (BLOCKED, PAUSED, PROGRESS, SKIPPED, SUBMITTED, InterleavedKick, TaskContext, TaskResult, UncertainOutcome, is_kicked,
                     load_tasks, task)
+from ..logtext import folds
 from ..taskdef import KICK_RECHECK_HINT
 
 SWEEP_COST = 4
-SWEEP_GAP, CHALLENGE_GAP = 1.0, 10.0
+SWEEP_GAP = 1.0
+# 手打的 10 秒是服务器的冷却，不能去掉：2026-12-23 账号1 存档1 竞技场打完一场后每隔 1 秒试一次开打，第 10.00 秒还被拒
+# “请勿频繁请求”，第 11.00 秒放行（被拒的不扣次数）。从收到上一场的回复起等满 10 秒正好够，斗宠也按这个等，都放行了。
+CHALLENGE_GAP = 10.0
 MAX_RUNS = 50
 _ID_KEYS = ("rid", "targetId", "target_id", "id")
 _LIST_KEYS = ("recommend", "recommendList", "rivals", "targets", "list")
@@ -224,7 +229,7 @@ def refused_sweep(exc: Exception) -> bool:
     return any(w in text for w in _SWEEP_REFUSED) or (any(w in text for w in _SUBJECT) and any(w in text for w in _TARGET_GONE))
 
 
-def _flat(resp) -> dict:
+def flat_reply(resp) -> dict:
     out = dict(resp) if isinstance(resp, dict) else {}
     for key in ("userData", "data"):
         if isinstance(resp, dict) and isinstance(resp.get(key), dict):
@@ -238,12 +243,12 @@ def _has_opponent(row) -> bool:
 
 SWEEP, MANUAL, BOTTOM, TARGET = "sweep", "manual", "bottom", "target"  # MANUAL = 榜首（沿用原“手打”存的值）
 MODES = [(TARGET, "指定"), (MANUAL, "榜首"), (BOTTOM, "榜尾"), (SWEEP, "扫荡")]  # 指定排在手打（榜首/榜尾）前面（用户要求）
-MODE_NOTE = ("榜首 / 榜尾：前 8 名里打战力最高 / 最低的，直接按胜利结算；两次间隔 10 秒，等的时候穿插别的任务。\n"
-             "扫荡：从 8 号位往前找能扫的；扫不了或能量用完改打 8 号位（斗宠已报名时直接手打）。\n"
-             "指定：每次都打“选择”里填的那个人，不用在推荐的 8 人里；打不了就改打榜首，结果显示成已阻止（橙色）。")
-TARGET_NOTE = ("角色编号 = 对方账号里第几个创建的角色，从 0 数起，删掉的也算，和存档在第几格无关。\n"
-               "不知道编号：先空着点“预览”，会查对方现在用的角色，并把编号自动填上。\n"
-               "对方要报了名才打得了；打不了（没报名、服务器不让打）就改打榜首，结果显示成已阻止（橙色）。")
+MODE_NOTE = ("指定：只打你填的那个人；打不了就改打榜首\n"
+             "榜首：前 8 名里战力最高的\n"
+             "榜尾：前 8 名里战力最低的\n"
+             "扫荡：从第 8 名往前找能扫的；扫不了就打第 8 名")
+TARGET_NOTE = ("不知道角色编号就空着，点“预览”会填上对方现在用的角色。\n"
+               "对方要报过名才打得了；打不了就改打榜首。")
 
 
 def target_rid(opts: Mapping) -> str | None:
@@ -253,12 +258,11 @@ def target_rid(opts: Mapping) -> str | None:
 
 
 def target_summary(opts: Mapping) -> str:
-    """行上的灰字。"""
+    """行上的灰字：位置小，只写 UID；角色编号停上去看（choices.refresh_targets）。"""
     rid = target_rid(opts)
     if rid is None:
         return "没填对手"
-    uid, _, role = rid.partition("_r")
-    return f"UID {uid} · 编号 {role}"
+    return rid.partition("_r")[0]
 
 
 class Job:
@@ -277,6 +281,7 @@ class Job:
         self.manual_why = ""  # 扫荡模式下改手打的原因，写进最终结果
         self.result: TaskResult | None = None
         self.reported = False  # 最终结果已经作为任务结果交出去了
+        self.looked: set = set()  # 这次查到过资料的对手（rid）
         self.last: float | None = None  # 本活动上一次挑战/扫荡完成的时刻（monotonic）；两个活动各算各的冷却
         self.fresh = True  # self.recs 是不是上一次操作之后的最新推荐
         self.recount = False  # 指定对手改打榜首后，下一次重读推荐时按服务器的剩余次数再核一遍总数
@@ -349,10 +354,12 @@ class Job:
 
     def finish(self, stop: str = "") -> None:
         why = f"：{self.manual_why}" if self.manual_why and self.fought else ""
-        text = f"{self.a.title}已挑战 {self.done}/{self.total} 次（扫荡 {self.swept}，手打 {self.fought}{why}）"
-        if self.target:
-            text += f"；指定对手 {self.target_name}（{self.target}）" if self.target_name else f"；指定对手 {self.target}"
+        text = f"挑战 {self.done}/{self.total} 次"
+        if why or (self.swept and self.fought):  # 只用了一种打法就不写
+            text += f"（扫荡 {self.swept}，手打 {self.fought}{why}）"
         text += self.feat_text()
+        if self.target:
+            text += f"；指定对手 {self.target_name}（{self.target}）" if self.target_name else f"；指定对手（{self.target}）"
         if self.fallback:
             text += f"；{self.fallback}"
         if stop == "已被用户停止":
@@ -389,20 +396,38 @@ class Job:
             self.show()
 
     def _fight(self, target: dict) -> None:
+        """打一场。没开打（没读到对手、开打被拒）→ AllianceError；开打了、结算被拒 → Unsettled。
+
+        查资料、开打、结算能一起发就一起发：2026-12-23 账号1 存档1 竞技场三条一起打 2 场、斗宠两条 / 三条一起打 3 场，次数和奖励都对，
+        每场 0.36 秒 → 0.12 秒。第一次打的对手先单独查资料：没报过名的人查不到，不能先开打再知道（会白扣一次）。"""
         a, ctx = self.a, self.ctx
         tid, row = target_id(target), dict(target)
+        look = not (a.pet and _has_opponent(row))  # 斗宠推荐里通常已带对手信息，竞技场总要查一次
+        together = ctx.session.can_mix()
         try:
-            if not (a.pet and _has_opponent(row)):  # 斗宠推荐里通常已带对手信息，竞技场总要查一次
-                row.update(_flat(ctx.request(a.details, {"targetId": tid})))
-            if not _has_opponent(row):
-                raise p.AllianceError("服务器未返回对手 name/entityId，未创建挑战")
-            if self.target and str(tid) == self.target:  # 改打榜首后别把榜首的名字记成指定对手的
-                self.target_name = str(next((row[k] for k in _NAME_KEYS if row.get(k)), "") or "")
-            ctx.request(a.begin, {})
-            try:
-                ended = ctx.request(a.end, {"targetId": tid, "win": 1})
-            except p.AllianceError as exc:
-                raise Unsettled(str(exc)) from exc
+            if look and not (together and tid in self.looked):
+                row.update(flat_reply(ctx.request(a.details, {"targetId": tid})))
+                if not _has_opponent(row):
+                    raise p.AllianceError("没读到对手是谁（name、entityId），没有打")
+                self.looked.add(tid)
+                look = False
+                if self.target and str(tid) == self.target:  # 改打榜首后别把榜首的名字记成指定对手的
+                    self.target_name = str(next((row[k] for k in _NAME_KEYS if row.get(k)), "") or "")
+            fight = [(a.begin, {}), (a.end, {"targetId": tid, "win": 1})]
+            if together:
+                *seen, begun, ended = ctx.session.request_mixed([(a.details, {"targetId": tid})] * look + fight)
+                if seen and not isinstance(seen[0], Exception):  # 只用来记对手战力，读不到不影响这一场
+                    row.update(flat_reply(seen[0]))
+                if isinstance(begun, Exception):
+                    raise begun
+                if isinstance(ended, Exception):
+                    raise Unsettled(str(ended)) from ended
+            else:
+                ctx.request(*fight[0])
+                try:
+                    ended = ctx.request(*fight[1])
+                except p.AllianceError as exc:
+                    raise Unsettled(str(exc)) from exc
             self._feat(ended, row, "手打")
         finally:
             self.last = time.monotonic()
@@ -420,10 +445,11 @@ class Job:
         if not self.feats:
             return ""
         def n(x):
-            return "?" if x is None else str(int(x))
+            return "?" if x is None else f"{int(x):,}"
         got = [g for _, g, *_ in self.feats if g is not None]
-        rows = "，".join(f"{how}+{n(g)}（我{n(mine)}/对手{n(theirs)}/对手战功{n(score)}）" for how, g, mine, theirs, score in self.feats)
-        return f"；功勋共 +{n(sum(got)) if got else '?'}：{rows}"
+        rows = [f"{how}{f' {k} 场，每场' if k > 1 else '：'}功勋 +{n(g)}，战力 我 {n(mine)} / 对手 {n(theirs)}，对手战功 {n(score)}"
+                for (how, g, mine, theirs, score), k in Counter(self.feats).items()]
+        return f"；功勋 +{n(sum(got)) if got else '?'}；{folds(rows)}"
 
     def _sweep_once(self) -> None:
         a, ctx = self.a, self.ctx

@@ -40,7 +40,7 @@ SKIP_GOLD = "skip_gold"      # 一次性开关：只在本轮结算出传说阵�
 BETWEEN = (6.0, 12.0)        # 打完一场到进下一场隔几秒
 GOLD = 4                     # FormationFlag.quality：4 = 传说
 RESERVE_WEEK = 4  # 次数留给翅膀光环养成周（state.GROWTH_WEEKS 的序号）；定时开着“按养成周”时选项里带 plan="growth"
-MAX_FIGHTS = 9               # 行上“次数”的上限，也是没填过时的初始值（= 有几次打几次）
+MAX_FIGHTS = 5               # 行上“次数”的上限，也是没填过时的初始值（用户 2026-12-23 从 9 改成 5）
 W_LEFT, W_WANT = f"{WORLD_ID}{RECHECK}", "want"  # 断点见证：开始时的挑战次数、当时要打的场数
 
 
@@ -345,16 +345,16 @@ class WorldRun:
 
 
 @task(WORLD_ID, "世界Boss", reads={r.R_WORLD_LIST, r.R_LOOK}, writes={r.R_WORLD_JOIN, r.R_WORLD_HIT, r.R_WORLD_EXIT}, group="周常", modes=r.GEARS, mode_default=r.MID,
-      times_max=MAX_FIGHTS, times_default=MAX_FIGHTS,  # 行上的“次数”：这次最多打几场（不超过剩下的挑战次数）
+      times_max=MAX_FIGHTS, times_default=MAX_FIGHTS, times_blank=0,  # 行上的“次数”：这次最多打几场（不超过剩下的挑战次数）；清空变成 0，没填过的照旧打（用户 2026-12-23）
       auto=auto_chances, reserve=RESERVE_WEEK,  # 次数留给翅膀光环养成周：SpeedDevelop 的该周加成包含世界Boss传说精魄概率提升
       force_warning="会马上退出房间，这一场的伤害作废。",
       account_wide=True,  # 挑战次数全存档通用（用户 2026-10-11 说明）：一个登录账号只在选定的那个存档打，祖巫、档位、开关按登录账号存
       choices=Choices(world_bosses, "祖巫", available=available, toggles=((SKIP_GOLD, "本轮出传说阵眼后不再挑战该祖巫"),),
                       one_shot_toggles=(SKIP_GOLD,),
                       mode_inside=True, extra=("估伤", "boss_guess"), actions=(("选存档", "choose_world_boss_save"),),
-                      note="多个祖巫：从三才往金轮着打，争不到前三换下一个，次数用完为止。\n"
-                           "档位：低 = 正常输出；中 = 高低档自动切换保前三；高 = 按无限复活输出。\n"
-                           "直接上报伤害，不耗道具；伤害值按 100–350 万战力、五行–三才祖巫实测，超出这个范围会有偏差。"))
+                      note="低档正常打；中档自动调整，保住前三；高档按无限复活打。都不耗道具。\n"
+                           "选了几个祖巫：从三才往金打，争不到前三就换下一个。\n"
+                           "伤害按 100–350 万战力实测，战力差太多会不准。"))  # 实测的是五行–三才祖巫
 def world_boss(ctx: TaskContext) -> TaskResult:
     gear = ctx.options.get("mode") if ctx.options.get("mode") in dict(r.GEARS) else r.MID
     names = dict(world_bosses())
@@ -389,7 +389,7 @@ def world_boss(ctx: TaskContext) -> TaskResult:
         if keep:
             ctx.log(f"现有 {chances} 次，留 {keep} 次给翅膀光环养成周，打 {wanted} 场")
     else:
-        wanted = state.num(ctx.options.get("times", MAX_FIGHTS)) or 0
+        wanted = min(state.num(ctx.options.get("times", MAX_FIGHTS)) or 0, MAX_FIGHTS)  # 上限还是 9 时存的 6–9：和框里显示的一样按 5 打
     prior = dungeon.resume_done(ctx)
     start, want0 = prior.get(W_LEFT), prior.get(W_WANT)
     if start is not None and want0 is not None and ctx.options.get("plan") != "growth":  # 按养成周的场数本来就按现有次数现算
@@ -400,7 +400,7 @@ def world_boss(ctx: TaskContext) -> TaskResult:
         if wanted <= 0:
             return TaskResult(WORLD_ID, SUBMITTED, f"暂停前已打完设置的 {want0} 场", profile)
     if wanted <= 0:
-        return TaskResult(WORLD_ID, SKIPPED, "次数填的 0，不打")
+        return TaskResult(WORLD_ID, SKIPPED, "次数是 0，不打")
     if isinstance(getattr(ctx, "progress", None), dict):  # 见证：被顶号打断时留在断点里，继续时按服务器次数扣掉打过的场数
         ctx.progress[W_LEFT] = start if start is not None and want0 is not None else chances
         ctx.progress[W_WANT] = want0 if start is not None and want0 is not None else wanted

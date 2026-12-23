@@ -30,6 +30,15 @@ def _is_hidden_room(row: Mapping[str, Any]) -> bool:
 
 
 @data.cached
+def _finished_by() -> dict[int | None, list[str]]:
+    """各关由哪些房间结算：{finishBId: [房间编号]}，按表里的顺序。八十多个主线关各翻一遍整张表要 10 毫秒，先整理好。"""
+    rooms: dict[int | None, list[str]] = {}
+    for key, row in data.table("Dungeon").items():
+        rooms.setdefault(state.num(row.get("finishBId")), []).append(key)
+    return rooms
+
+
+@data.cached
 def _boss_route(mid: int) -> tuple[int, ...]:
     """主线传送门路线：沿 ``fromId`` 找到最终 ``finishBId`` 回到本关的房间。
 
@@ -37,9 +46,7 @@ def _boss_route(mid: int) -> tuple[int, ...]:
     直接挂在主线记录下。隐藏关和饰品房不属于主线路线。
     """
     table = data.table("Dungeon")
-    for key, candidate in table.items():
-        if state.num(candidate.get("finishBId")) != mid:
-            continue
+    for key in _finished_by().get(mid, ()):
         route: list[int] = []
         current = state.num(key)
         seen: set[int] = set()
@@ -59,7 +66,7 @@ def _boss_route(mid: int) -> tuple[int, ...]:
 
 
 @data.cached
-def _boss_room(mid: int) -> int | None:
+def portal_boss_room(mid: int) -> int | None:
     """直接挂在本关下的传送门 Boss 房（特殊副本如天树王仍使用此入口）。"""
     for key, row in data.table("Dungeon").items():
         if state.num(row.get("fromId")) == mid and state.num(row.get("finishBId")) == mid and not _is_hidden_room(row):
@@ -217,13 +224,13 @@ def tower_route(start: int) -> tuple[int, ...] | None:
     links = {room: _links(table[str(room)]) for room in sorted([*middle, boss])}  # 每间房的来路只解析一次（走路线时会反复问）
     routes: list[tuple[int, ...]] = []
 
-    def walk(here: int, path: tuple[int, ...]) -> None:
+    def walk(here: int, path: tuple[int, ...]) -> bool:
+        """记下能走到 Boss 房的路线。每间房都走过了就返回 True、不再找：不会有更长的，又是从小号房间走起，同样长的里它就是要的那条
+        （五层有七个中间房间，全部走法找完要 20 毫秒）。"""
         if here == boss:
             routes.append(path)
-            return
-        for room, come in links.items():
-            if here in come and room not in path:
-                walk(room, (*path, room))
+            return len(path) == len(links) + 1
+        return any(walk(room, (*path, room)) for room, come in links.items() if here in come and room not in path)
 
     walk(start, (start,))
     return min(routes, key=lambda r: (-len(r), r)) if routes else None

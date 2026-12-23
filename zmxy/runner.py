@@ -1,4 +1,4 @@
-"""运行器：一个账号的 前置步骤 → 任务本体 → 收尾，和多账号并行的批量执行。
+"""运行器：一个执行项（一个存档）的 前置步骤 → 任务本体 → 收尾，执行中插进来的任务也由它做。登录见 door，几个执行项一起做见 batch。
 
 结果未知会停止该登录账号的宿主、插入任务、后续存档和断点续跑，其他登录账号独立执行。
 """
@@ -7,26 +7,25 @@ from __future__ import annotations
 
 import threading
 import time
-from contextlib import contextmanager
+from collections import Counter
 from dataclasses import replace
-from datetime import datetime
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Mapping
 
-from . import activity, daycut, login, protocol as p, servertime, session as sessions, state
+from . import activity, daycut, login, protocol as p, session as sessions, taskdef
 from .activity import stopping
-from .session import Account, TaskContext, login_lock, wanted
+from .context import Account, TaskContext
+from .door import Door, signed_in
+from .session import wanted
 from .taskdef import (BAG_FULL_HINT, BLOCKED, ERROR, FORCE_STOP_HINT, KICK_INTERLEAVED_HINT, KICK_RECHECK_HINT, KICK_UNSURE_HINT, PAUSED,
-                      PROGRESS, SKIPPED, SUBMITTED, UNCERTAIN, ForceStop, InterleavedKick, TaskResult, TaskSpec, UncertainOutcome, has_recheck, is_bag_full, is_kicked, kicked_unsure,
-                      load_tasks,
-                      run_order)
+                      PROGRESS, SKIPPED, SUBMITTED, UNCERTAIN, ForceStop, InterleavedKick, TaskResult, TaskSpec, UncertainOutcome,
+                      has_recheck, is_bag_full, is_kicked, run_order)
+from .timings import timed
 
-_SKIP_HALTED = "前序任务结果未知或已暂停，未继续执行"
-_SKIP_STOPPED = "已被用户停止"
+SKIP_HALTED = "前序任务结果未知或已暂停，未继续执行"
+SKIP_STOPPED = "已被用户停止"
 LATER_MAX = 3  # 同一个任务“过一会儿再来”最多等几轮（逃跑禁赛等完还被拒，说明不是等能解决的）
-_SKIP_REPEAT = "同一账号的另一个存档已执行，本存档不重复"
-_SKIP_WOUND = "已按要求打完这一场后停止"
-_SKIP_UNFINISHED = "未执行完（任务被停止或前面的任务中断）"
-_SKIP_WAIT_STOPPED = "等待期间用户停止，本任务未执行"
+SKIP_WOUND = "已按要求打完这一场后停止"
+SKIP_UNFINISHED = "未执行完（任务被停止或前面的任务中断）"
 
 # 界面登记：执行任务时每次进角成功，在工作线程里收到服务器时间（秒）。活动页靠它在数据表更新后的第一次执行顺带识别结束活动。
 on_clock: Callable[[int], None] | None = None
@@ -58,58 +57,11 @@ def _tell_union(account: Account, info: Any) -> None:
         pass  # 只是顺带记下，不能影响任务
 
 
-@contextmanager
-def _signed_in(account: Account):
-    """拿着这个登录账号的锁登录进角。"""
-    with login_lock(account.config.username), sessions.Session(account.config, on_cookie=account.on_cookie) as session:
-        yield session
-
-
-def read_info(account: Account) -> Mapping[str, Any]:
-    """登录并返回角色信息（只读，不执行任何任务）。供界面的“读取”按钮使用。"""
-    with _signed_in(account) as session:
-        return session.info
-
-
-def read_auto(account: Account, specs: Iterable[TaskSpec], reserve: bool = False) -> dict[str, int | None | str | tuple]:
-    """登录一次，对每个带 ``auto`` 的任务只读地算出这个存档现在的最大次数。
-    reserve：按养成周留次数（该留的任务填“拥有的次数 - 今天要留的次数”）。返回 {任务 id: 次数}；某个任务读不到 = None，它的错误说明 = str。结果夹在 0–times_max 之间。"""
-    out: dict[str, int | None | str] = {}
-    with _signed_in(account) as session:
-        session.peers, session.owns_login = account.peers, True  # 师徒试炼·徒弟的次数在徒弟那个账号上，要另外登录去读
-        keep = None  # (养成周序号, 今天要留几次)
-        if reserve:
-            from . import online
-            keep = state.growth_reserve(session.now, live=online.growth_week(session.now))  # 线上还没更新到那一周就一直留着
-        for spec in specs:
-            if spec.auto is None:
-                continue
-            session.bind(spec)
-            try:
-                n = spec.auto(TaskContext(session, account.options.get(spec.id, {})))
-            except p.AllianceError as exc:
-                out[spec.id] = str(exc)
-                continue
-            if isinstance(n, tuple):  # 不是次数的状态说明（如上届奖励的领取情况）：原样交给界面
-                out[spec.id] = n
-                continue
-            if n is not None and reserve and spec.reserve and keep and keep[0] == spec.reserve:
-                n = 0 if keep[1] >= state.RESERVE_CAP else int(n) - keep[1] * spec.reserve_gain  # 留次数：拥有的次数里留下 keep[1] 天的量攒到养成周；等更新的那天全留
-            out[spec.id] = None if n is None else max(0, min(int(n), spec.times_max))
-    return out
-
-
-def read_clock(account: Account) -> tuple[Mapping[str, Any], int | None]:
-    """登录并返回（角色信息，服务器时间秒）。只读；供活动页的“识别”按钮使用。"""
-    with _signed_in(account) as session:
-        return session.info, session.now
-
-
 def _join(*notes: str) -> str:
     return "；".join(note for note in notes if note)
 
 
-def _combine(prev: TaskResult, new: TaskResult) -> TaskResult:
+def combine(prev: TaskResult, new: TaskResult) -> TaskResult:
     """同一任务后来的结果（收尾、在线阶段）并入先前那一行。"""
     bad = new.status in (BLOCKED, ERROR, UNCERTAIN, PAUSED)
     if prev.pending:  # 临时结果只是占位：最终结果整个替换它
@@ -142,6 +94,8 @@ class _AccountRun:
         self.chosen: tuple[str, ...] = ()
         self.inbox: list[Account] = []  # 执行中插进来的任务（inject），由本线程在穿插点做掉
         self.accepting = self.nested = False
+        self.had_extra = False  # 做过插进来的任务
+        self.moved: Counter = Counter()  # 这个任务做到一半归库移走的道具（make_room），任务做完时记一行
         self.halted = False  # 持续保留中止状态，收尾/关闭阶段也不能执行排队任务
         self.waiting = False  # 宿主任务正空等着（护送等船）：这时没有任务在做，界面可以再点“执行”插任务
         self.alias: Account | None = None  # 正在做插进来的任务时：它自己的执行项（结果、日志记在它名下，可能是另一个存档）
@@ -223,12 +177,15 @@ class _AccountRun:
                 report=lambda result, who=self.who, keep=not self.nested: self.show(
                     who, _with_profile(result, owner.account_profile), keep),
                 extra=None if self.nested else self.interleave,
+                tidy=self.make_room if owner.tidy_full else None,
                 rest=None if self.nested else lambda on: setattr(self, "waiting", on),
             )
             if self.watch is not None:  # 调用方要知道哪一项开始做了、盯着它的已完成次数（手机执行器的断点）
                 self.watch(ctx, spec, owner)
             session.bag_full = False
-            result = self._pause_if_bag_full(spec, ctx, step(ctx))
+            with timed(self.who, spec.id, session):
+                result = step(ctx)
+            result = self._pause_if_bag_full(spec, ctx, result)
             if result is None:
                 return None, False
             result = _with_profile(result, ctx.account_profile)
@@ -258,6 +215,7 @@ class _AccountRun:
         finally:
             activity.release(ident, self.stop)
             session.bind(None)
+            self.tell_moved()
 
     def interleave(self) -> bool:
         """穿插点：别的账号正等着登录本账号（师徒试炼）就先把登录让给它；再把执行中插进来的任务（inject）做掉。
@@ -290,8 +248,9 @@ class _AccountRun:
 
     def _run_extra(self, extra: Account) -> None:
         """做一项插进来的任务。另一个存档的：同账号只能在线一个存档，先下线换过去做，做完再登录回来。"""
+        self.had_extra = True
         session = self.session
-        specs = sorted((load_tasks()[t] for t in extra.tasks), key=run_order)
+        specs = sorted((taskdef.load_tasks()[t] for t in extra.tasks), key=run_order)
         if extra.config.record_index == self.account.config.record_index:
             for spec in specs:
                 self._extra(spec, extra)
@@ -345,7 +304,7 @@ class _AccountRun:
 
     @property
     def _skip_why(self) -> str:
-        return _SKIP_HALTED if self.halted else _SKIP_STOPPED
+        return SKIP_HALTED if self.halted else SKIP_STOPPED
 
     def close(self) -> None:
         """本存档的任务都做完了：把还没做的插入任务做掉，之后不再接收。"""
@@ -389,7 +348,7 @@ class _AccountRun:
         if prev is None:
             self.record(new)
             return
-        results[results.index(prev)] = merged = _combine(prev, new)
+        results[results.index(prev)] = merged = combine(prev, new)
         self.emit_result(self.who, merged)
 
     def past_midnight(self, spec: TaskSpec) -> TaskResult | None:
@@ -468,7 +427,7 @@ class _AccountRun:
             if spec.id in self.aborted or spec.id in self.stage_only:
                 continue
             if stopping(self.stop):
-                why = _SKIP_STOPPED if self.stopped else _SKIP_WOUND
+                why = SKIP_STOPPED if self.stopped else SKIP_WOUND
                 self.record(self.finals.get(spec.id) or TaskResult(spec.id, SKIPPED, why))
                 continue
             if spec.prelude is None and (late := self.past_midnight(spec)):  # 有前置步骤的已经开始了，由任务自己在开始新一次前判断
@@ -552,6 +511,31 @@ class _AccountRun:
         if result is not None:
             self.record(result)
 
+    def make_room(self) -> bool:
+        """任务做到一半背包放不下了（ctx.tidy）：马上归一次库，再接着做原来的任务。返回有没有东西移进仓库。
+        直接用会话发，不经过穿插点：这时常常开着副本房间，竞技场、斗宠不能插进来打。"""
+        from .tasks import warehouse_sync
+
+        session, host = self.session, self.session._spec
+        session.bind(warehouse_sync.SPEC)
+        try:
+            moved = warehouse_sync.sync(session)
+        except p.AllianceError as exc:
+            self.emit(self.who, TaskResult(warehouse_sync.ID, PROGRESS, f"背包放不下了，归库没成：{exc}"))
+            return False
+        finally:
+            session.bind(host)
+        self.moved.update(moved)
+        return bool(moved)
+
+    def tell_moved(self) -> None:
+        """任务做完：把它中途归库移走的东西记成一行。"""
+        if self.moved:
+            from .tasks import warehouse_sync
+
+            moved, self.moved = self.moved, Counter()
+            self.record(TaskResult(warehouse_sync.ID, SUBMITTED, f"打副本时背包放不下了，{warehouse_sync.told(moved)}"))
+
     def settle(self) -> None:
         """没等到收尾的临时结果（被停止、前面出错中断）：任务自己报过最终结果（穿插着已经做完）就用那份，否则定成最终的“跳过”。
         报过最终结果、但本体还没轮到就中断了的，也补记上（界面上已经显示过）。"""
@@ -562,7 +546,7 @@ class _AccountRun:
             elif r.pending:
                 final = self.finals.get(r.task)
                 if final is None:
-                    final = replace(r, status=SKIPPED, detail=_join(r.detail, _SKIP_UNFINISHED))
+                    final = replace(r, status=SKIPPED, detail=_join(r.detail, SKIP_UNFINISHED))
                 self.results[i] = final
                 self.emit_result(self.account, final)
         have = {r.task for r in self.results}
@@ -585,7 +569,7 @@ def hosting(username: str) -> int | None:
 def inject(account: Account) -> str | None:
     """把 account.tasks 插进同一登录账号正在跑的执行里（用 account 的选项），由那边的线程在穿插点做掉。
     返回 None = 已接收；否则是不能插的原因。别的存档的任务也能插：做的时候先下线换到那个存档，做完再登录回来。"""
-    registry = load_tasks()
+    registry = taskdef.load_tasks()
     with _RUNS_LOCK:
         run = _RUNS.get(account.config.username)
         if run is None or not run.accepting or run.halted:
@@ -608,12 +592,13 @@ def run_account(
     emit: Callable[[Account, TaskResult], None] = lambda who, r: None,
     day: list | None = None,
     watch: Watch | None = None,
+    door: Door | None = None,
 ) -> list[TaskResult]:
-    """顺序执行一个账号的所有任务。单个任务失败不影响后续；结果未知则停止该账号。
+    """顺序执行一个账号的所有任务。单个任务失败不影响后续；结果未知则停止该账号。door：同账号接连几项共用的登录，见 Door。
     day：同一次执行共用的 [开始日期]：空的就填上这次登录的服务器日期，之后的存档沿用（过 0 点保护，见 daycut）。watch：见 Watch。"""
     from .tasks import warehouse_sync
 
-    registry = {**load_tasks(), warehouse_sync.ID: warehouse_sync.SPEC}  # 同物归库不在任务列表里，但可以单独执行
+    registry = {**taskdef.load_tasks(), warehouse_sync.ID: warehouse_sync.SPEC}  # 同物归库不在任务列表里，但可以单独执行
     run = _AccountRun(account, stop, emit, watch)
     chosen = [registry[t] for t in account.tasks if t in registry]
     chosen.sort(key=run_order)  # 稳定排序
@@ -622,8 +607,10 @@ def run_account(
             run.record(TaskResult(t, BLOCKED, "未知任务 id"))
     if not chosen:
         return run.results
+    # 在线阶段（stage="only"）本来就能和本体在一次登录里做，不算“再做一遍”
+    again = () if account.stage == "only" else tuple(spec.id for spec in chosen)
     try:
-        with _signed_in(account) as session:
+        with (door.signed_in(account, again) if door else signed_in(account)) as session:
             session.peers, session.owns_login = account.peers, True
             run.session, run.chosen = session, tuple(spec.id for spec in chosen)
             if account.stage == "only":
@@ -642,260 +629,9 @@ def run_account(
                 run.bodies(chosen)
             finally:
                 run.close()
+        if door is not None and run.had_extra:
+            door.close()  # 插进来的任务没记进“这次登录做过的”：不留给后面用
     except p.AllianceError as exc:
         run.record(TaskResult("login", ERROR, f"登录/进入角色失败：{login.explain(exc)}"))
     run.settle()
     return run.results
-
-
-# 排在后面的任务轮到时，同账号已经中断了的说明：{中断原因: (状态, 说明)}
-_DEFERRED_HELD = {
-    "paused": (PAUSED, "已顺延；同账号其他任务暂停，请点击“继续”后重试"),
-    "uncertain": (SKIPPED, "同账号其他任务结果未知，本任务未执行；核对后再手动运行"),
-    "stopped": (SKIPPED, "用户停止，本任务未执行"),
-}
-_LAST_HELD = {
-    "paused": (PAUSED, "同账号其他存档任务暂停，在线任务未执行"),
-    "uncertain": (SKIPPED, "同账号其他任务结果未知，在线任务未执行；核对后再手动运行"),
-    "stopped": (SKIPPED, "用户停止，在线任务未执行"),
-}
-# 任务其实没执行（被停止、前面中断、同账号结果未知……）的跳过说明：手机执行的断点（run.py）看到它们不划掉那一项。
-# 说明可能接在任务自己的说明后面（见 settle），所以按“包含”判断。
-NOT_RUN = (_SKIP_HALTED, _SKIP_STOPPED, _SKIP_WOUND, _SKIP_UNFINISHED, _SKIP_WAIT_STOPPED,
-           *(detail for _, detail in _DEFERRED_HELD.values()), *(detail for _, detail in _LAST_HELD.values()))
-
-
-def _defer_deadline(spec: TaskSpec, now: datetime) -> datetime | None:
-    """还没到点就返回该任务要等到的时刻（now、返回值都是服务器的北京时间，见 servertime.clock）。"""
-    if spec.defer_until is None:
-        return None
-    hour, minute = spec.defer_until
-    deadline = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    return deadline if now < deadline else None
-
-
-class _LoginBatch:
-    """run_batch 里同一个登录账号的全部执行项，在一个线程里按顺序做完。
-
-    无论调用方怎样组装列表，都先完成账号级任务，再做各存档的任务；没到点的 defer_until 任务其他任务做完再等，
-    after_saves 任务放到最后。"""
-
-    def __init__(self, registry: Mapping[str, TaskSpec], stop: threading.Event | None,
-                 emit: Callable[[Account, TaskResult], None], collect: Callable[..., list[TaskResult]], watch: Watch | None = None) -> None:
-        self.registry, self.stop, self.emit, self.collect, self.watch = registry, stop, emit, collect, watch
-        self.halt: str | None = None  # 同账号后面的任务为什么不做了：paused / uncertain / stopped
-        self.day: list = [None]  # 这次执行开始那天（第一个存档登录时的服务器日期），各存档共用
-
-    def run(self, group: list[Account]) -> None:
-        last: list[tuple[Account, str]] = []
-        if len(group) > 1:
-            group, last = self._take_out(group, lambda spec: spec.after_saves and "等同一账号其他存档的任务完成后再等待在线时长")
-            staged = [(acc, t) for acc in group for t in acc.tasks if getattr(self.registry.get(t), "stage", None)]
-            later = {acc.key for acc, _ in staged}
-            group = [replace(acc, stage="later") if acc.key in later else acc for acc in group]
-            last = staged + last  # 同一存档的在线阶段和 after_saves 任务一次登录做完
-        now = servertime.clock()
-
-        def deferred_note(spec: TaskSpec) -> str | None:
-            if _defer_deadline(spec, now) is None:
-                return None
-            hour, minute = spec.defer_until
-            return f"任务已顺延至 {hour:02d}:{minute:02d}；其他任务继续执行"
-
-        group, deferred = self._take_out(group, deferred_note)
-        done = self._run_saves(group)
-        for acc, tid in deferred:
-            self._run_deferred(acc, tid, done)
-        rounds: dict[tuple, tuple[Account, list[str]]] = {}
-        for acc, tid in last:
-            rounds.setdefault(acc.key, (acc, []))[1].append(tid)
-        for acc, tids in rounds.values():
-            tids = [t for t in tids if not self._held(acc, t, _LAST_HELD)]
-            if tids:
-                self._finish(acc, self._attempt(replace(acc, tasks=tuple(tids), stage="only")), merge=True)
-
-    def _take_out(self, group: list[Account], note: Callable[[TaskSpec], Any]) -> tuple[list[Account], list[tuple[Account, str]]]:
-        """把 note 给出说明的任务从各执行项里拿出来（并显示说明）。返回 (剩下的执行项, 拿出来的任务)。"""
-        kept: list[Account] = []
-        taken: list[tuple[Account, str]] = []
-        for acc in group:
-            keep: list[str] = []
-            for tid in acc.tasks:
-                spec = self.registry.get(tid)
-                why = note(spec) if spec is not None else None
-                if why:
-                    taken.append((acc, tid))
-                    self.emit(acc, TaskResult(tid, PROGRESS, why))
-                else:
-                    keep.append(tid)
-            if keep:
-                kept.append(replace(acc, tasks=tuple(keep)))
-        return kept, taken
-
-    def _wide(self, acc: Account) -> list[str]:
-        return [t for t in acc.tasks if t in self.registry and self.registry[t].account_wide]
-
-    def _run_saves(self, group: list[Account]) -> set[str]:
-        """按顺序做各执行项；返回已经做过的账号级任务（同一个登录账号只做一次）。"""
-        group = sorted(group, key=lambda acc: not (acc.tasks and len(self._wide(acc)) == len(acc.tasks)))
-        done: set[str] = set()
-        for acc in group:
-            if stopping(self.stop):
-                self.halt = "stopped"
-                break
-            wide = self._wide(acc)
-            repeated = [t for t in wide if t in done]
-            done.update(wide)
-            skipped = [TaskResult(t, SKIPPED, _SKIP_REPEAT) for t in repeated]
-            for r in skipped:
-                self.emit(acc, r)
-            rest = replace(acc, tasks=tuple(t for t in acc.tasks if t not in repeated))
-            self._finish(acc, skipped + self._attempt(rest))
-            if self.halt:  # 暂停或结果未知：停止该登录账号后面的存档，其他账号不受影响
-                break
-        return done
-
-    def _run_deferred(self, acc: Account, tid: str, done: set[str]) -> None:
-        spec = self.registry[tid]
-        if spec.account_wide:
-            if tid in done:
-                self._give(acc, tid, SKIPPED, _SKIP_REPEAT)
-                return
-            done.add(tid)
-        if self._held(acc, tid, _DEFERRED_HELD):
-            return
-        if self._wait_for(spec):
-            self._run_alone(acc, tid)
-        else:
-            self._give(acc, tid, SKIPPED, _SKIP_WAIT_STOPPED)
-
-    def _wait_for(self, spec: TaskSpec) -> bool:
-        """等到 defer_until 的时刻。返回 False = 等待中被停止。"""
-        deadline = _defer_deadline(spec, servertime.clock())
-        while deadline is not None:
-            remaining = (deadline - servertime.clock()).total_seconds()
-            if remaining <= 0:
-                break
-            if self.stop is None:
-                time.sleep(min(remaining, 1.0))
-            elif self.stop.wait(min(remaining, 1.0)):
-                return False
-        return not stopping(self.stop)
-
-    def _held(self, acc: Account, tid: str, notes: Mapping[str, tuple[str, str]]) -> bool:
-        """同账号已经中断（或用户刚停止）：这个任务不做，记下原因。"""
-        halt = self.halt or ("stopped" if stopping(self.stop) else None)
-        if halt is None:
-            return False
-        self._give(acc, tid, *notes[halt])
-        return True
-
-    def _give(self, acc: Account, tid: str, status: str, detail: str) -> None:
-        result = TaskResult(tid, status, detail)
-        self.emit(acc, result)
-        self.collect(acc.key, [result])
-
-    def _run_alone(self, acc: Account, tid: str) -> None:
-        self._finish(acc, self._attempt(replace(acc, tasks=(tid,))))
-
-    def _attempt(self, acc: Account) -> list[TaskResult]:
-        """执行一项；一个账号线程崩溃不能影响其他账号。"""
-        try:
-            return run_account(acc, stop=self.stop, emit=self.emit, day=self.day, watch=self.watch)
-        except ForceStop:  # 异步抛出时恰好不在某个任务里（登录中、任务之间）
-            result = TaskResult("login", UNCERTAIN, FORCE_STOP_HINT)
-        except Exception as exc:
-            result = TaskResult("login", ERROR, f"{type(exc).__name__}: {exc}")
-        self.emit(acc, result)
-        return [result]
-
-    def _finish(self, acc: Account, results: list[TaskResult], merge: bool = False) -> None:
-        """merge：在线阶段那次登录的结果并入这个存档先前同一任务那一行（界面也更新成合并后的）。"""
-        for r in self.collect(acc.key, results, merge):
-            self.emit(acc, r)
-        statuses = {r.status for r in results}
-        if any(r.status == UNCERTAIN and not kicked_unsure(r) for r in results):
-            self.halt = "uncertain"
-        elif any(kicked_unsure(r) for r in results):
-            self.halt = "paused"
-        elif PAUSED in statuses:
-            self.halt = "paused"
-
-
-def run_batch(
-    accounts: Iterable[Account],
-    *,
-    stop: threading.Event | None = None,
-    emit: Callable[[Account, TaskResult], None] = lambda who, r: None,
-    watch: Watch | None = None,
-) -> dict[tuple, list[TaskResult]]:
-    """不同登录账号并行执行（每个登录账号一个线程）；同一登录账号的多个存档仍按顺序（同账号同时只能在线一个）。
-    emit(执行项, 结果)、watch（见 Watch）会在多个线程里被调用，回调必须线程安全；结果按执行项区分（认 Account.key，不认显示名）。
-    返回 Account.key → 这一项的结果。"""
-    registry = load_tasks()
-    groups: dict[str, list[Account]] = {}
-    for acc in accounts:
-        groups.setdefault(acc.config.username, []).append(acc)
-    out: dict[tuple, list[TaskResult]] = {}
-    lock = threading.Lock()
-
-    def collect(key: tuple, results: list[TaskResult], merge: bool = False) -> list[TaskResult]:
-        """记下结果；merge 时同一任务已有一行就并进去，返回并好的那些行。"""
-        merged: list[TaskResult] = []
-        with lock:
-            rows = list(out.get(key, ()))
-            for r in results:
-                at = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].task == r.task), None) if merge else None
-                if at is None:
-                    rows.append(r)
-                else:
-                    rows[at] = _combine(rows[at], r)
-                    merged.append(rows[at])
-            out[key] = rows
-        return merged
-
-    def run_group(group: list[Account]) -> None:
-        _LoginBatch(registry, stop, emit, collect, watch).run(group)
-
-    if len(groups) <= 1:
-        for group in groups.values():
-            run_group(group)
-    else:
-        threads = [threading.Thread(target=run_group, args=(g,), name=f"acct-{u}", daemon=True) for u, g in groups.items()]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-    order = {acc.key: i for i, acc in enumerate(a for g in groups.values() for a in g)}
-    return dict(sorted(out.items(), key=lambda kv: order.get(kv[0], 0)))
-
-
-def task_order(account: Account) -> list[str]:
-    """该存档任务的实际执行顺序（和 run_account 一致：first 最前、账号级优先、terminal 最后）。"""
-    registry = load_tasks()
-    return [spec.id for spec in sorted((registry[t] for t in account.tasks if t in registry), key=run_order)]
-
-
-def pending(accounts: Iterable[Account], results: Mapping[tuple, list[TaskResult]]) -> dict[tuple, list[str]]:
-    """暂停后各存档还没做完的任务（含暂停的那个），按 Account.key 给出（results 也按它，见 run_batch）。没跑到的存档 = 它的全部任务；跑完的不返回。
-    跑过但不是暂停收场的存档（做完了，或因“结果未知”/登录失败中断）不进断点：后者要用户先核对，不能点“继续”就接着跑。
-    例外：被顶号时写请求结果未知（kicked_unsure）照暂停处理、留在断点里（带已确认的进度），由界面标成“结果未知”，继续前要用户核对。"""
-    accounts = list(accounts)
-    uncertain_users = {acc.config.username for acc in accounts
-                       if any(r.status == UNCERTAIN and not kicked_unsure(r) for r in results.get(acc.key, ()))}
-    out: dict[tuple, list[str]] = {}
-    for acc in accounts:
-        if acc.config.username in uncertain_users:
-            continue  # 同账号尚未开始的存档也须先人工核对，不能由“继续”绕过结果未知
-        got = results.get(acc.key)
-        order = task_order(acc)
-        if got is None:
-            left = order
-        elif not any(r.status == PAUSED or kicked_unsure(r) for r in got):
-            continue
-        else:  # 按实际完成状态判断；有收尾步骤不代表该任务仍未完成
-            done = {r.task for r in got if r.status != PAUSED and not kicked_unsure(r) and not r.pending}
-            left = [t for t in order if t not in done]
-        if left:
-            out[acc.key] = left
-    return out

@@ -98,7 +98,7 @@ class ItemDueTest(unittest.TestCase):
         globalcfg.entry(st, TID, "u")["slots"] = [1, 2]
         notes = []
         item = st.to_account(acc, None, 1)
-        w = SimpleNamespace(store=st, timed_items={item.key: (acc, 1, TID)}, _title=lambda t: t,
+        w = SimpleNamespace(store=st, timed_items={item.key: [(acc, 1, TID)]}, _title=lambda t: t,
                             _timed_note=lambda *a: notes.append(a))
         with mock.patch.object(servertime, "clock", return_value=at(12, 30)):
             TimersMixin._timed_full(w, item, core.TaskResult(TID, core.SUBMITTED, "", day_done=True))

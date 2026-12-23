@@ -1,3 +1,5 @@
+"""暂停后“继续”：哪些存档、哪些任务接着做，次序怎么排。全部离线。"""
+
 import unittest
 import tempfile
 from pathlib import Path
@@ -53,7 +55,7 @@ class PendingTests(unittest.TestCase):
         fake.__enter__.return_value = fake
         a = Account("a · 存档 1", p.ClientConfig(username="a"), ("a",))
         a2 = Account("a · 存档 2", p.ClientConfig(username="a", record_index=1), ("a",))
-        with mock.patch("zmxy.runner.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
+        with mock.patch("zmxy.taskdef.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
             out = core.run_batch([a, a2])
             left = core.pending([a, a2], out)
         self.assertEqual(len(calls), 1)  # 存档 2 没登录
@@ -141,3 +143,23 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(set(order[-2:]), {"growth_road", "limited_quest"})
         self.assertEqual(order, sorted(order[:-2], key=core.display_rank) + order[-2:])
         self.assertIsNone(core.load_tasks()["daily_quest"].finale)  # 打完勾选的关当场领，不等别的任务
+
+
+class SettleKeepsPauseTests(unittest.TestCase):
+    def test_placeholder_result_that_paused_stays_paused(self):
+        """任务回“稍后再来”的占位结果、同一步又碰上背包满：结果是暂停，收尾不能把它定成跳过。"""
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+
+        def later(ctx):
+            ctx.session.bag_full = True
+            return TaskResult("a", core.SUBMITTED, "禁赛中，稍后再来", pending=True, retry_in=60)
+
+        specs = {"a": core.TaskSpec("a", "a", later), "b": core.TaskSpec("b", "b", lambda c: TaskResult("b", core.SUBMITTED))}
+        with mock.patch("zmxy.taskdef.load_tasks", return_value=specs), mock.patch("zmxy.session.Session", return_value=fake):
+            res = core.run_account(Account("n", p.ClientConfig(uid=1, username="u"), tasks=("a", "b")))
+        self.assertEqual([(r.task, r.status, r.pending) for r in res], [("a", core.PAUSED, False)])
+
+
+if __name__ == "__main__":
+    unittest.main()

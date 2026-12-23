@@ -21,7 +21,8 @@ def _offline(self, address):
 socket.socket.connect = _offline
 
 # 测试只读自己的数据表快照 tests/tables/（tools/test_tables.py 生成，不进 git），不读 basic/：
-# 用例里写着某一版表的内容（当周开放的 Boss、表对应的养成周……），而 basic/ 里的表每周跟着游戏更新换。
+# basic/ 里的表每周跟着游戏更新换，测试结果不能跟着变。活动档期、开放日、任务目标这类每周都换的内容，
+# 用例自己带上（support.with_rows），不要写死快照里碰巧有的日期——不然换一次快照就要改一批测试。
 # 新表还合不合用由 tests/test_new_tables.py 单独查。
 import os  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -50,3 +51,8 @@ bosslog.folder = lambda: BOSS_LOG
 from zmxy import servertime  # noqa: E402
 
 servertime.path_override = BOSS_LOG.parent / "server_clock.json"
+
+# 刚登录过就沿用 token：测试共用同一个假账号，会从一个用例串到下一个，默认关掉；要测它的用例自己打开。
+from zmxy import login  # noqa: E402
+
+login.RECENT_SECONDS = 0.0

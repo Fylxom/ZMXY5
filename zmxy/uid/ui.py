@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import html
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
@@ -33,7 +35,7 @@ def _wrap(text: str, width: int, size: int = 9, color: str = SUB, bold: bool = F
 
 
 def item_card(item: sh.Item) -> Card:
-    card = Card(padx=PADX, pady=8, radius=10)
+    card = Card(padx=PADX, pady=8)
     card.setFixedWidth(CARD_W)
     col = card.box()
     col.setSpacing(3)
@@ -57,7 +59,7 @@ class ItemRow(QWidget):
         super().__init__()
         box = hbox(self, spacing=6, margins=(8, 3, 8, 3))
         name = elide_label(item.name, 9, item.color or TEXT)
-        name.setToolTip("\n".join([item.name, *item.lines]))
+        name.setToolTip("<br>".join(html.escape(s) for s in (item.name, *item.lines)))  # 悬停说明会认 HTML，先转义
         box.addWidget(name, 1)
         if item.tag:
             box.addWidget(label(item.tag, 9, SUB))
@@ -101,11 +103,6 @@ class UidProfileDialog(Dialog):
         right.addWidget(self.area)
         main.addLayout(right)
         self.body.addLayout(main)
-        self.body.addSpacing(10)
-        bottom = hbox()
-        bottom.addStretch(1)
-        bottom.addWidget(RButton("关闭", self.accept, "primary", width=76))
-        self.body.addLayout(bottom)
         self.refresh()
 
     def select(self, index: int) -> None:

@@ -118,6 +118,35 @@ class GroupSigninTests(unittest.TestCase):
         self.assertEqual(result.status, core.SKIPPED)
         self.assertEqual(request.call_count, 2)
 
+    def test_signs_in_the_background_while_other_tasks_run(self):
+        """前置步骤只是开始签；别的任务做着的时候它在后台签完，本体拿到同一个结果，不再签一次。"""
+        session = core.Session(p.ClientConfig(uid=1, username='offline', cookie='Pauth=offline'))
+        shown, go = [], threading.Event()
+        answers = iter([(gs.GROUP_URL, READY), (gs.SIGN_URL, '{"code":100,"result":{"continueDay":4}}')])
+
+        def respond(url, **kwargs):
+            go.wait(5)
+            return next(answers)
+
+        ctx = core.TaskContext(session, {}, report=shown.append)
+        with mock.patch.object(gs, '_request', side_effect=respond) as request:
+            self.assertIsNone(gs.begin(ctx))  # 网页还没回：前置步骤已经返回，别的任务可以开始做
+            self.assertEqual(shown, [])
+            go.set()
+            result = gs.run(ctx)
+        self.assertEqual((result.status, result.detail), (core.SUBMITTED, '群组签到成功，连续签到 4 天'))
+        self.assertEqual(shown, [result])
+        self.assertEqual(request.call_count, 2)
+        self.assertNotIn(gs.ID, session.carry)
+
+    def test_background_crash_is_reported_by_the_task(self):
+        session = core.Session(p.ClientConfig(uid=1, username='offline', cookie='Pauth=offline'))
+        ctx = core.TaskContext(session, {})
+        with mock.patch.object(gs, '_request', side_effect=KeyError('坏了')):
+            gs.begin(ctx)
+            with self.assertRaises(KeyError):
+                gs.run(ctx)
+
     def test_invalid_cookie_never_requests(self):
         for cookie in ('not-a-cookie', 'Pauth=offline\r\nInjected: invalid'):
             with self.subTest(cookie_kind='invalid'):
@@ -177,7 +206,7 @@ class GroupSigninTests(unittest.TestCase):
             jar = gs._password_login(core.TaskContext(session, {}), 15)
         self.assertTrue(any(c.name == 'Pauth' for c in jar))
         self.assertEqual([r.get_method() for r in sent], ['GET', 'POST'])
-        self.assertEqual(sent[1].full_url, gs.LOGIN_URL)
+        self.assertEqual(sent[1].full_url, gs.DEFAULT_LOGIN_URL)
         form = urllib.parse.parse_qs(sent[1].data.decode(), keep_blank_values=True)
         self.assertEqual(form['appId'], ['my'])
         self.assertRegex(form['mainDivId'][0], r'^\w+$')
@@ -228,6 +257,27 @@ class GroupSigninTests(unittest.TestCase):
             request = urllib.request.Request(url)
             jar.add_cookie_header(request)
             self.assertIsNone(request.get_header('Cookie'))
+
+    def test_cookies_stay_off_plain_http(self):
+        """社区登录后服务器发的 Cookie 没标 Secure：跳到 http 时不能明文带上。"""
+        jar = gs._community_cookies('Uauth=offline')
+        for cookie in jar:
+            cookie.secure = False
+        calls = []
+
+        def answer(request, timeout=None):
+            calls.append((request.full_url, request.get_header('Cookie')))
+            headers = Message()
+            if len(calls) == 1:
+                headers['Location'] = 'http://my.4399.com/plain'
+            response = urllib.response.addinfourl(io.BytesIO(b''), headers, request.full_url, 302 if len(calls) == 1 else 200)
+            response.msg = 'OK'
+            return response
+
+        with mock.patch.object(urllib.request.HTTPSHandler, 'https_open', lambda self, request: answer(request)), \
+                mock.patch.object(urllib.request.HTTPHandler, 'http_open', lambda self, request: answer(request)):
+            gs._request(gs.GROUP_URL, timeout=1, cookie_jar=jar)
+        self.assertEqual(calls, [(gs.GROUP_URL, 'Uauth=offline'), ('http://my.4399.com/plain', None)])
 
     def test_http_set_cookie_survives_redirect_and_replaces_stale_cookie(self):
         calls = []

@@ -48,11 +48,7 @@ def helper() -> Mapping[str, Any]:
 
 
 def is_open(now: int | None) -> bool:
-    aid = state.num(helper().get("activityId"))
-    try:
-        return aid is not None and state.activity_open(aid, now)
-    except data.DataError:
-        return False
+    return state.config_open(helper(), now)
 
 
 def _list(text: Any, sep: str) -> list[str]:
@@ -145,8 +141,8 @@ class _Run:
         self.claimed: list[str] = []
         self.sold: list[str] = []
         self.refused: list[str] = []
-        self.stop = ""  # 做不下去的原因（→ 已阻止）
-        self.no_quests = ""  # 读不到任务列表：不影响炼制，结果记已阻止
+        self.stop = ""  # 做不下去的原因（→ 没做完）
+        self.no_quests = ""  # 读不到任务列表：不影响炼制，结果记没做完
         self.end = ""  # 正常停下的原因（材料不够、丹炉升级中、全部炼成）
 
     def read_stove(self) -> dict[str, Any]:
@@ -157,6 +153,11 @@ class _Run:
         if isinstance(self.ctx.info, dict):
             self.ctx.info["stove"] = dict(reply["stove"])
         return stove
+
+    def nothing_to_brew(self) -> bool:
+        """丹炉在升级，或能炼的都炼成了、也不能升级。"""
+        stove = self.read_stove()
+        return upgrading(stove, self.ctx.now) or not (todo(self.rows, stove) or can_upgrade(self.rows, stove, self.cfg))
 
     def short(self, need: list[int]) -> dict[int, int] | None:
         """还差哪些材料、各差几个；背包读不出 = None。"""
@@ -292,8 +293,8 @@ class _Run:
             f"炼成 {'、'.join(self.made)}" if self.made else "",
             f"打开灵药材料包 ×{self.bags}" if self.bags else "",
             self.upgraded,
-            f"已领取丹方奖励：{'、'.join(self.claimed)}" if self.claimed else "",
-            f"已出售 {'、'.join(self.sold)}" if self.sold else "",
+            f"领了丹方奖励 {'、'.join(self.claimed)}" if self.claimed else "",
+            f"卖了 {'、'.join(self.sold)}" if self.sold else "",
         ) if x) + dungeon.gain_note(self.gains)
 
     def result(self) -> TaskResult:
@@ -311,20 +312,23 @@ class _Run:
       window=is_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，没有执行")
     cfg = helper()
     aid = state.num(cfg.get("activityId"))
     props = [state.num(x) for x in _list(cfg.get("propId"), ",")]
     if aid is None or len(props) != 4 or None in props:
-        return TaskResult(ID, BLOCKED, "StoveHelper 配置缺失（活动 id 或四种材料），未发送请求")
+        return TaskResult(ID, BLOCKED, "StoveHelper 配置缺失（活动 id 或四种材料），没有执行")
     try:
         if not state.activity_open(aid, ctx.now):
             return TaskResult(ID, SKIPPED, "上古丹方未开放")
     except data.DataError:
-        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，没有执行")
     job = _Run(ctx, cfg, aid, props)  # type: ignore[arg-type]
     try:
-        ctx.refresh()  # 背包和任务用最新的：材料是前面副本刚掉的
+        if job.nothing_to_brew():  # 不用看材料；丹只有本任务会炼会卖，任务状态靠推送更新：登录时读的就够
+            ctx.reread_if_sent(R_MAKE, R_SELL)
+        else:
+            ctx.refresh()  # 背包用最新的：材料是前面副本刚掉的
         job.claim()  # 上次炼成、还没领的奖励
         job.brew()
         if job.made and job.stop != "用户停止":

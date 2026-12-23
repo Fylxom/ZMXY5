@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from .. import dungeon, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..logtext import folds
 
 ID = "black_market"
 ROUTE_GET = "scene.shopHandler.getBlackMarket"
@@ -119,4 +120,6 @@ def run(ctx: TaskContext) -> TaskResult:
         offer, stock_count = first
         go = buy(offer, stock_count, f"第{refreshed}次刷新：")
     status = BLOCKED if has_issue else SUBMITTED if bought or refreshed else (BLOCKED if "不足" in "".join(notes) else SKIPPED)
-    return TaskResult(ID, status, f"购买 {bought} 件，免费刷新 {refreshed} 次；" + "；".join(notes) + dungeon.gain_note(gains))
+    text = (f"买了 {bought} 件" if bought else "没有要买的") + (f"，免费刷新 {refreshed} 次" if refreshed else "")
+    told = "；".join(notes) if has_issue else folds(notes)  # 出了问题：原因放在外面
+    return TaskResult(ID, status, f"{text}；{told}" + dungeon.gain_note(gains))

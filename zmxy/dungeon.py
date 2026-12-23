@@ -17,18 +17,20 @@ from __future__ import annotations
 
 import json
 import random
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
-from . import data, api, daycut, pickup, protocol as p, quota, state
+from . import bagroom, data, api, daycut, pickup, protocol as p, quota, state
 from .core import BAG_FULL_HINT, BLOCKED, SKIPPED, SUBMITTED, TaskResult, UncertainOutcome, is_bag_full
 from .taskdef import RECHECK
 from .dungeon_cards import R_GET_CARD, R_TURN_CARD, turn_cards
-from .dungeon_gains import Gains, _find, gain_note, item_name  # noqa: F401  （别的任务经 dungeon 取用）
+from .dungeon_gains import Gains, find_num, gain_note, item_name  # noqa: F401  （别的任务经 dungeon 取用）
 from .dungeon_levels import (  # noqa: F401  （别的任务经 dungeon 取用）
-    ANCIENT, ELITE, HIDDEN, MAIN, NIGHTMARE, QUICK, SPECIAL, WANXIANG, Level, _boss_room, ancient_level, catalog,
+    ANCIENT, ELITE, HIDDEN, MAIN, NIGHTMARE, QUICK, SPECIAL, WANXIANG, Level, portal_boss_room, ancient_level, catalog,
     first_card_is_free, level, plain_level, quick_level, tower_route, wanxiang_level,
 )
+from .logtext import fought, left_behind
 
 R_CREATE = "scene.copyHandler.createSinglePlayerCopy"
 R_FINISH = "scene.copyHandler.finishSingleCopy"
@@ -37,7 +39,11 @@ R_PICKUP = "scene.copyHandler.syncDropInfo"
 R_TREASURE_DROP = "scene.copyHandler.getDungeonTreasureDrop"
 R_TREASURE_CLAIM = "scene.copyHandler.getDungeonTreasureReward"
 R_SELECT_MONSTER = "scene.copyHandler.getSelectMonster"  # 神兽森林：本次随机出怪（读）
-PICKUP_BATCH = 24 # 拾取请求每批条数（旧版在真机整关验证过的最大值）
+CLAIM_BATCH = 13  # 宝箱一次最多一起领几件（2026-12-22 真机验证过的件数，后面还跟着结算）
+PICKUP_BATCH = 218  # 拾取一次最多一起发几条（2026-12-23 账号1 存档1 天墉城、天雷门 14 场验证过的最大值，全部成功、背包对上）；
+# 一场常有两百来件，原来 24 件一批要来回 9 趟，每场多花约 0.8 秒
+CONTROL_BATCH = 24  # 每批捡完要看宠物升没升级的（刷益灵花，pickup_control）：批太大会多领用不上的经验
+_RND = ("rnd", "random", "serverRnd", "server_rnd")  # 创建响应里服务器随机数的字段名
 BATTLE_STAT_FIELDS = ("maxCombo", "killMonsterCnt", "useMagicWeaponCnt")
 
 _BASE = {R_CREATE, R_FINISH, R_PICKUP}
@@ -57,6 +63,18 @@ DEFAULT_TIMES = 1
 
 Request = Callable[..., Mapping[str, Any]]
 Keep = Callable[[Mapping[str, Any]], bool]
+Opened = tuple[int, Any]  # 已经发过创建的房间：(客户端随机数, 创建回复；被拒是 AllianceError 对象)
+
+
+@dataclass
+class Follow:
+    """跟着结算一起发出去的：先发 ``sends`` 几条（灵宠试炼的过关、下一关开打），再开 ``room``（下一场的第一间；None = 没有下一场）。
+    发出去后 ``replies`` 是 sends 各条的回复，``opened`` 是开好的房间；这一场没能一起发就都留空，调用方自己接着发。"""
+
+    room: int | None = None
+    sends: tuple[tuple[str, Mapping[str, Any]], ...] = ()
+    replies: list[Any] = field(default_factory=list)
+    opened: Opened | None = None
 
 
 class Stop(Exception):
@@ -80,7 +98,7 @@ _INDEX_KEYS = ("index", "dropIndex", "drop_index", "DropIndex")
 _WRAPPERS = ("body", "data", "result", "response", "message")
 
 
-def _ground_drops(response: Any, depth: int = 3) -> list[tuple[int, Mapping[str, Any]]]:
+def ground_drops(response: Any, depth: int = 3) -> list[tuple[int, Mapping[str, Any]]]:
     """创建响应里的地面掉落，带原始数组位置（拾取校验用位置，不是 index）。"""
     if not isinstance(response, Mapping) or depth < 0:
         return []
@@ -93,11 +111,11 @@ def _ground_drops(response: Any, depth: int = 3) -> list[tuple[int, Mapping[str,
         if isinstance(raw, Mapping):
             raw = list(raw.values())
             if any(isinstance(d, Mapping) and "dropIndex" not in d for d in raw):
-                raise Stop("掉落集合不是数组且缺少 dropIndex，未猜测拾取顺序")
+                raise Stop("掉落列表读不懂（缺少 dropIndex），没有捡")
         if isinstance(raw, list) and (found := [(i, d) for i, d in enumerate(raw) if is_drop(d)]):
             return found
     for key in _WRAPPERS:
-        if found := _ground_drops(response.get(key), depth - 1):
+        if found := ground_drops(response.get(key), depth - 1):
             return found
     return []
 
@@ -121,7 +139,7 @@ def _forest_groups(mid: int) -> list[Mapping[str, Any]]:
                     or any(state.num(v) is None or state.num(v) <= 0 for v in ids + nums)):
                 raise ValueError
     except (ValueError, KeyError, TypeError) as exc:
-        raise Stop("无法读取神兽森林出怪配置，未发送拾取请求") from exc
+        raise Stop("无法读取神兽森林出怪配置，没有捡") from exc
     return groups
 
 
@@ -133,7 +151,7 @@ def _forest_selection(response: Any, created: Mapping[str, Any], mid: int) -> Ma
     if isinstance(selection, Mapping):
         selection = selection.get(str(mid), selection.get(mid))
     if not isinstance(selection, Mapping):
-        raise Stop("神兽森林未返回本关 selectMonster，无法确认本次怪物，未发送拾取请求")
+        raise Stop("神兽森林没说这一关刷哪些怪（selectMonster），没法确认，没有捡")
     return selection
 
 
@@ -142,14 +160,14 @@ def _chosen_monster(group: Mapping[str, Any], candidates: Mapping[int, int], sel
     chosen = []
     for raw, birth in selection.items():
         if not isinstance(birth, list) or not birth:
-            raise Stop("神兽森林 selectMonster 出生点格式不符，未发送拾取请求")
+            raise Stop("神兽森林的刷怪位置读不懂（selectMonster），没有捡")
         if state.num(birth[0]) != state.num(group["birthId"]):
             continue
         if state.num(raw) not in candidates:
-            raise Stop("神兽森林选定怪物与配置不符，未发送拾取请求")
+            raise Stop("神兽森林选定怪物与配置不符，没有捡")
         chosen.append(state.num(raw))
     if len(chosen) != 1:
-        raise Stop(f"神兽森林出生点 {group['birthId']} 未返回唯一选定怪物，未发送拾取请求")
+        raise Stop(f"神兽森林出生点 {group['birthId']} 未返回唯一选定怪物，没有捡")
     return chosen[0]
 
 
@@ -159,7 +177,7 @@ def _forest_positions(req: Request, created: Mapping[str, Any], mid: int) -> set
     出怪信息 ``selectMonster = {关卡: {怪物: [出生点…]}}`` 来自 ``getSelectMonster``；每个出生点（preloadMonsterRes
     里 mRandom=1 的组）必须恰好选中一个候选怪物，其 mNums 是该怪物的掉落条数；掉落的 ``index`` 是同种怪物的第几次死亡。
     """
-    entries = _ground_drops(created)
+    entries = ground_drops(created)
     if not entries:
         return None
     groups = _forest_groups(mid)
@@ -175,11 +193,11 @@ def _forest_positions(req: Request, created: Mapping[str, Any], mid: int) -> set
     for position, drop in entries:
         monster, occurrence = state.num(drop.get("monsterId")), state.num(drop.get("index", 0))
         if monster not in possible or occurrence is None or occurrence < 0:
-            raise Stop(f"神兽森林掉落位置 {position} 无法对应本关怪物，未发送拾取请求")
+            raise Stop(f"神兽森林掉落位置 {position} 无法对应本关怪物，没有捡")
         if occurrence < counts.get(monster, 0):
             allowed.add(position)
     if not allowed:
-        raise Stop("神兽森林掉落表没有本次选定怪物的掉落，未发送拾取请求")
+        raise Stop("神兽森林掉落表没有本次选定怪物的掉落，没有捡")
     return allowed
 
 
@@ -188,7 +206,7 @@ def _drop_ident(position: int, drop: Mapping[str, Any]) -> int:
         return position
     ident = state.num(drop["dropIndex"])
     if ident is None or not 0 <= ident <= 0x7FFFFFFF:
-        raise Stop(f"掉落位置 {position} 的 dropIndex 无效，未猜测拾取序号")
+        raise Stop(f"掉落位置 {position} 的序号无效（dropIndex），没有捡")
     return ident
 
 
@@ -196,13 +214,13 @@ def _pickup_bodies(created: Mapping[str, Any], client: int, server: int, keep: K
                    allowed: set[int] | None = None, prepare: Callable[[list], Any] | None = None) -> list[dict[str, int]]:
     """prepare：有状态的筛选器先看一眼这次要拾取的整组掉落。"""
     seed = as3(server) ^ as3(client)
-    entries = [(position, drop) for position, drop in _ground_drops(created) if allowed is None or position in allowed]
+    entries = [(position, drop) for position, drop in ground_drops(created) if allowed is None or position in allowed]
     if prepare is not None:
         prepare(entries)
     # 跳过的掉落不影响其余掉落的序号
     identities = [_drop_ident(position, drop) for position, drop in entries if _pickable(drop) and keep(drop)]
     if len(set(identities)) != len(identities):
-        raise Stop("掉落列表含重复序号，未发送拾取请求")
+        raise Stop("掉落列表含重复序号，没有捡")
     bodies = []
     for ident in identities:
         noise = random.randint(1, 10000)
@@ -226,7 +244,7 @@ def _finish_stats(stats: Mapping[str, Any] | None) -> dict[str, int]:
     return out
 
 
-def _finish_body(client: int, server: int, score: int = 0, win: bool = True,
+def finish_body(client: int, server: int, score: int = 0, win: bool = True,
                  battle_stats: Mapping[str, Any] | None = None, star_info: int = 7) -> dict[str, Any]:
     return {
         "win": int(win),
@@ -238,10 +256,10 @@ def _finish_body(client: int, server: int, score: int = 0, win: bool = True,
     }
 
 
-def _settle(req: Request, client: int, server: int, score: int = 0, win: bool = True,
+def settle_fight(req: Request, client: int, server: int, score: int = 0, win: bool = True,
             battle_stats: Mapping[str, Any] | None = None, star_info: int = 7) -> None:
     try:
-        req(R_FINISH, _finish_body(client, server, score, win, battle_stats, star_info))
+        req(R_FINISH, finish_body(client, server, score, win, battle_stats, star_info))
     except p.AllianceError as exc:
         raise Stop(f"结算未确认：{exc}；请先在游戏内核对副本状态") from exc
 
@@ -256,18 +274,24 @@ def _star_info(room: int) -> int:
 # ---------------------------------------------------------------- 宝箱领取
 
 def _claim_each(req: Request, drops: list, keep: Keep, field: str) -> None:
-    """按客户端顺序逐个用 getDungeonTreasureReward {i} 领取，不批量。field 是响应里的字段名，写进错误信息。"""
+    """按客户端顺序逐个用 getDungeonTreasureReward {i} 领取。field 是响应里的字段名，写进错误信息。"""
+    for body in _claim_bodies(drops, keep, field):
+        req(R_TREASURE_CLAIM, body)
+
+
+def _claim_bodies(drops: list, keep: Keep, field: str) -> Iterator[dict[str, int]]:
+    """要领的宝箱掉落，按客户端顺序，一件一条请求内容。"""
     for position, drop in enumerate(drops):
         if drop is None:
             continue
         if not isinstance(drop, Mapping):
-            raise p.AllianceError(f"{field}[{position}] 不是掉落对象，未发送领取请求")
+            raise p.AllianceError(f"{field}[{position}] 不是掉落对象，没有领")
         if not _pickable(drop) or not keep(drop):
             continue
         index = state.num(drop["dropIndex"]) if "dropIndex" in drop else position
         if index is None or index < 0:
-            raise p.AllianceError(f"{field}[{position}] 的 dropIndex 无效")
-        req(R_TREASURE_CLAIM, {"i": index})
+            raise p.AllianceError(f"第 {position} 个掉落的序号无效（{field}.dropIndex）")
+        yield {"i": index}
 
 
 def _claim_ground(req: Request, created: Mapping[str, Any], keep: Keep) -> None:
@@ -276,20 +300,26 @@ def _claim_ground(req: Request, created: Mapping[str, Any], keep: Keep) -> None:
     if drops is None:
         return
     if not isinstance(drops, list):
-        raise p.AllianceError("drops 字段不是掉落数组，未发送领取请求")
+        raise p.AllianceError("drops 字段不是掉落数组，没有领")
     _claim_each(req, drops, keep, "drops")
 
 
-def _claim_treasure(req: Request, keep: Keep, required: bool = False) -> bool:
-    """噩梦：结算前先把共享宝箱掉落逐个领取。返回是否有宝箱（决定要不要翻牌）。required=True 时响应必须带 drop 数组。"""
-    drops = req(R_TREASURE_DROP, {}).get("drop")
+def _claim_treasure(req: Request, keep: Keep, chest: Mapping[str, Any] | None = None, required: bool = False,
+                    claim: Callable[[list], None] | None = None) -> bool:
+    """噩梦：结算前先把共享宝箱掉落领掉（给了 claim 就交给它领，否则逐个领）。返回是否有宝箱（决定要不要翻牌）。
+    chest：已经和开房一起问到的宝箱；没有就现在问。
+    required=True 时响应必须带 drop 数组。"""
+    drops = (req(R_TREASURE_DROP, {}) if chest is None else chest).get("drop")
     if drops is None:
         if required:
             raise p.AllianceError("首领宝箱响应缺少 drop 数组，未猜测奖励或结算")
         return False
     if not isinstance(drops, list):
-        raise p.AllianceError("drop 字段不是掉落数组，未发送领取请求")
-    _claim_each(req, drops, keep, "drop")
+        raise p.AllianceError("drop 字段不是掉落数组，没有领")
+    if claim is not None:
+        claim(drops)
+    else:
+        _claim_each(req, drops, keep, "drop")
     return bool(drops)
 
 
@@ -309,11 +339,11 @@ def _rooms(ctx, lv: Level) -> tuple[int, ...]:
 
 def _passes(info: Mapping[str, Any], room: int) -> int | str:
     """服务器记的这个房间的通关次数 passNum；读不到 → 原因。"""
-    rec = quota._record(info, room)
-    if rec is quota._UNREADABLE:
+    rec = quota.record_of(info, room)
+    if rec is quota.UNREADABLE:
         return "服务器未返回关卡记录（dungeon）"
     n = state.num(rec.get("passNum", 0)) if isinstance(rec, Mapping) else 0 if rec is None else None
-    return n if n is not None and n >= 0 else f"房间 {room} 的通关次数 passNum 无效"
+    return n if n is not None and n >= 0 else f"房间 {room} 的通关次数读不懂（passNum）"
 
 
 def _pass_key(lv: Level, room: int) -> str:
@@ -346,6 +376,28 @@ def _pass_witness(ctx, lv: Level, win: bool | None) -> tuple[str, int] | None:
     return _pass_key(lv, room), before + ctx.session.spent[_PASS, room] + 1
 
 
+def _pipelines(ctx, lv: Level) -> bool:
+    """这一关能不能把“最后一批拾取 + 开下一间 / 结算”一起发。
+
+    地面掉落用 syncDropInfo 拾取、之后直接开下一间或结算的（主线、隐藏、精英、快速养成、特殊副本、灵宠试炼）：每间省一次来回。
+    2026-11-08 存档6、7 用主线实测 800 次：服务器按发出顺序处理，拾取全部成功、背包增量和回复全部对上；其余几类发的是同样三条请求。
+    神兽森林要先问本次出了什么怪，噩梦、万象古树、上古蛮荒结算前要先领宝箱，不走这条。"""
+    session = ctx.session
+    return (callable(getattr(session, "can_mix", None)) and session.can_mix() and lv.kind not in (NIGHTMARE, WANXIANG, ANCIENT)
+            and not any(room in FOREST for room in _rooms(ctx, lv)))
+
+
+def leave(ctx, opened: Opened | None, gains: Gains) -> None:
+    """下一场已经开了但不打了：按失败结算退出来，同“不要通关”，通关次数不变。"""
+    server = None if opened is None or isinstance(opened[1], Exception) else find_num(opened[1], _RND)
+    if server is None:
+        return
+    try:
+        gains.add(ctx.request(R_FINISH, finish_body(opened[0], server, win=False)), ctx.session.drain_pushes())
+    except p.AllianceError as exc:
+        ctx.log(f"下一场已经开了房间，退出没确认：{exc}")
+
+
 class _Attempt:
     """一次挑战各步骤共用的状态：创建房间 → 拾取 → （领宝箱）→ 结算 → （翻牌）。"""
 
@@ -358,11 +410,25 @@ class _Attempt:
         self.rooms = _rooms(ctx, lv)
         self.star_info = _star_info(self.rooms[-1])
         self.client = self.server = 0
+        self.wanted: set[int] = set()  # 正要捡（领）的有哪些道具，见 make_room
         self.settled = False
-        # 主线：每个房间最后一批拾取和“开下一个房间 / 结算”一起发，每间省一次来回。2026-11-08 存档6、7 实测 800 次：
-        # 服务器按发出顺序处理，拾取全部成功、背包增量和回复全部对上。要在进下一间前看拾取结果的（刷益灵花）不走这条。
-        self.pipelined = (lv.kind == MAIN and pickup_control is None and not any(room in FOREST for room in self.rooms)
-                          and callable(getattr(self.session, "can_mix", None)) and self.session.can_mix())
+        self.ready: Opened | None = None   # 上一场结算时已经开好的第一间
+        self.follow = Follow()             # 跟着结算一起发的
+        self.chest: Any = None             # 和开房一起问到的首领宝箱（回复或被拒的异常）
+        self.cards: list[Any] | None = None  # 和结算一起发的两条翻牌请求的回复
+        self.pipelined = pickup_control is None and _pipelines(ctx, lv)  # 刷益灵花（pickup_control）要在进下一间前看拾取结果
+        mixes = pickup_control is None and callable(getattr(self.session, "can_mix", None)) and self.session.can_mix()
+        # 噩梦、万象古树、上古蛮荒：宝箱里的东西和结算一起发。2026-12-22 账号1 存档1 打两次七星殿噩梦对照：
+        # 逐个发 2.1 秒，一起发 0.5 秒；13 件全部领到，回复里的物品和背包增量全部对上，次数各扣 1。
+        # 精英、噩梦：初始化四张牌、翻第一张（免费）也跟着结算一起发。2026-12-23 账号1 存档1 七星殿精英验证过：
+        # 60 件拾取 + 结算 + 两条翻牌一次发出，全部成功，背包全部对上（噩梦当天没有次数了，没有单独测）。
+        # 噩梦、上古蛮荒：开房和看宝箱一起发。同日用万象古树验证过（发的是同样两条）：宝箱 9 件照常领到、对上，次数扣 1。
+        # 万象古树自己不这样：它的地面掉落也按宝箱的序号领，要赶在看宝箱之前。
+        # 万象古树同日各打 1 次对照：1.5 秒 → 0.3 秒，也全部对上（两次创建都没有地面掉落，地面掉落仍逐个领）。
+        # 上古蛮荒 2026-12-23 邽山各打 1 次对照（宝箱 3 件、2 件）：也全部对上。
+        self.chest_with_settle = mixes and lv.kind in (NIGHTMARE, WANXIANG, ANCIENT)
+        self.chest_with_open = mixes and lv.kind in (NIGHTMARE, ANCIENT)
+        self.cards_together = mixes and lv.kind in (NIGHTMARE, ELITE)
 
     def req(self, route: str, body: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
         response = self.ctx.request(route, body)
@@ -379,12 +445,19 @@ class _Attempt:
         if not self.collect or not selected or (self.stones_only and not pickup.is_stone(drop)) or ignored:
             self.gains.left += 1
             return False
+        if item := bagroom.item_of(drop):
+            self.wanted.add(item)
         return True
+
+    def make_room(self, last: bool) -> None:
+        """要捡的已经挑好、还没发出去：同物归库开着、背包放不下就先归一次库。结算后还要翻牌的，材料背包多留一格。"""
+        wanted, self.wanted = self.wanted, set()
+        bagroom.make_room(self.ctx, wanted, spare=int(last and self.lv.kind in (NIGHTMARE, ELITE)))
 
     def settle(self) -> None:
         if self.settled:  # 已和最后一批拾取一起结算
             return
-        _settle(self.req, self.client, self.server, self.lv.score, self.win, self.battle_stats, self.star_info)
+        settle_fight(self.req, self.client, self.server, self.lv.score, self.win, self.battle_stats, self.star_info)
         self.passed()
 
     def passed(self) -> None:
@@ -403,8 +476,12 @@ class _Attempt:
 
     def open_room(self, number: int, room: int) -> Mapping[str, Any]:
         client = random.randint(0, 9999)
+        create = R_CREATE, self.create_body(room, client)
+        if self.chest_with_open and number + 1 == len(self.rooms):
+            created, self.chest = self.mixed([create, (R_TREASURE_DROP, {})])
+            return self.entered(number, room, client, created)
         try:
-            created = self.req(R_CREATE, self.create_body(room, client))
+            created = self.req(*create)
         except p.AllianceError as exc:
             created = exc
         return self.entered(number, room, client, created)
@@ -416,7 +493,7 @@ class _Attempt:
             if number == 0:
                 raise Stop(f"创建失败：{created}", rejected=True) from created
             raise Stop(f"进入房间 {room} 失败：{created}；未回退结算前一个房间") from created
-        self.server = _find(created, ("rnd", "random", "serverRnd", "server_rnd"))
+        self.server = find_num(created, _RND)
         if self.server is None:
             raise Stop(f"房间 {room} 创建响应缺少 rnd，未结算")
         return created
@@ -431,10 +508,11 @@ class _Attempt:
 
     def pick_up(self, bodies: list[dict[str, int]]) -> None:
         control = self.pickup_control
-        for i in range(0, len(bodies), PICKUP_BATCH):
+        size = PICKUP_BATCH if control is None else CONTROL_BATCH
+        for i in range(0, len(bodies), size):
             if control is not None and not control.before_batch():
                 break
-            results = self.session.request_many(R_PICKUP, bodies[i:i + PICKUP_BATCH])
+            results = self.session.request_many(R_PICKUP, bodies[i:i + size])
             pushes = self.session.drain_pushes()
             self.gains.add([r for r in results if not isinstance(r, Exception)], pushes)
             if failed := next((r for r in results if isinstance(r, Exception)), None):
@@ -442,16 +520,17 @@ class _Attempt:
             if control is not None:
                 control.after_batch(results, pushes)
 
-    def pick_up_then(self, bodies: list[dict[str, int]], then: tuple[str, Mapping[str, Any]]) -> tuple[Any, Exception | None]:
-        """拾取，最后一批和 then（开下一个房间或结算）一起发。返回 (then 的结果, 第一条被拒的拾取或 None)。"""
+    def pick_up_then(self, bodies: list[dict[str, int]], then: list[tuple[str, Mapping[str, Any]]]) -> tuple[list[Any], Exception | None]:
+        """拾取，最后一批和 then（开下一个房间，或结算）一起发。返回 (then 各条的结果, 第一条被拒的拾取或 None)。"""
         cut = len(bodies) - (len(bodies) % PICKUP_BATCH or min(len(bodies), PICKUP_BATCH))
         self.pick_up(bodies[:cut])
-        *picks, result = self.session.request_mixed([(R_PICKUP, body) for body in bodies[cut:]] + [then])
-        self.gains.add([r for r in (*picks, result) if not isinstance(r, Exception)], self.session.drain_pushes())
-        return result, next((r for r in picks if isinstance(r, Exception)), None)
+        results = self.session.request_mixed([(R_PICKUP, body) for body in bodies[cut:]] + then)
+        self.gains.add([r for r in results if not isinstance(r, Exception)], self.session.drain_pushes())
+        picks = results[:-len(then)]
+        return results[-len(then):], next((r for r in picks if isinstance(r, Exception)), None)
 
     def walk_pipelined(self, items: tuple[int, ...]) -> None:
-        created = self.open_room(0, self.rooms[0])
+        created = self.open_room(0, self.rooms[0]) if self.ready is None else self.entered(0, self.rooms[0], *self.ready)
         for number, room in enumerate(self.rooms):
             try:
                 self.use_items(items)
@@ -460,16 +539,23 @@ class _Attempt:
                 raise
             items = ()
             last = number + 1 == len(self.rooms)
-            if not last:
-                nxt, client = self.rooms[number + 1], random.randint(0, 9999)
+            follow, client = self.follow if last else Follow(self.rooms[number + 1]), random.randint(0, 9999)
+            then = list(follow.sends)
+            if follow.room is not None:
+                then.append((R_CREATE, self.create_body(follow.room, client)))
             try:
                 bodies = _pickup_bodies(created, self.client, self.server, self.keep, None, getattr(self.keep_drop, "prepare", None))
-                then = (R_FINISH, _finish_body(self.client, self.server, self.lv.score, self.win, self.battle_stats, self.star_info))                     if last else (R_CREATE, self.create_body(nxt, client))
-                result, failed = self.pick_up_then(bodies, then)
+                self.make_room(last)
+                ending = self.ending(cards=True) if last else []
+                sent, failed = self.pick_up_then(bodies, ending + then)
+                result, more = sent[0], self.ended(sent, ending)
             except (Stop, p.AllianceError) as exc:  # 一起发之前就出错：下一条没发出去，同原来
                 self.stop_if_bag_full(exc)
                 raise Stop(f"房间 {room} 拾取未完成：{exc}；未结算，请先在游戏内核对副本状态") from exc
             if last:
+                if follow.room is not None:
+                    follow.opened = client, more.pop()
+                follow.replies = more
                 if isinstance(result, p.AllianceError):
                     raise Stop(f"结算未确认：{result}；请先在游戏内核对副本状态") from result
                 self.settled = True
@@ -478,7 +564,7 @@ class _Attempt:
                     raise Stop(BAG_FULL_HINT if is_bag_full(failed) else f"房间 {room} 拾取未完成：{failed}；本次已结算",
                                settled=True) from failed
                 return
-            created = self.entered(number + 1, nxt, client, result)
+            created = self.entered(number + 1, follow.room, client, result)
             if failed is not None:  # 下一间已经开了：背包满就按它结算，同原来“拾取失败后结算”
                 self.stop_if_bag_full(failed)
                 raise Stop(f"房间 {room} 拾取未完成：{failed}；未结算，请先在游戏内核对副本状态") from failed
@@ -491,7 +577,9 @@ class _Attempt:
             return
         allowed = _forest_positions(self.req, created, room) if room in FOREST else None
         prepare = getattr(self.keep_drop, "prepare", None)
-        self.pick_up(_pickup_bodies(created, self.client, self.server, self.keep, allowed, prepare))
+        bodies = _pickup_bodies(created, self.client, self.server, self.keep, allowed, prepare)
+        self.make_room(room == self.rooms[-1])
+        self.pick_up(bodies)
 
     def walk_rooms(self, items: tuple[int, ...]) -> None:
         if self.pipelined:
@@ -514,13 +602,60 @@ class _Attempt:
                 self.stop_if_bag_full(exc)
                 raise Stop(f"房间 {room} 拾取未完成：{exc}；未结算，请先在游戏内核对副本状态") from exc
 
+    def ending(self, cards: bool) -> list[tuple[str, Mapping[str, Any]]]:
+        """结算，要翻牌的（cards）跟着翻免费的第一张。"""
+        finish = R_FINISH, finish_body(self.client, self.server, self.lv.score, self.win, self.battle_stats, self.star_info)
+        return [finish, *([(R_GET_CARD, {}), (R_TURN_CARD, {})] if cards and self.cards_together else [])]
+
+    def ended(self, replies: list[Any], ending: list) -> list[Any]:
+        """留下 ending 里翻牌的回复，返回排在它后面的那些。"""
+        if len(ending) > 1:
+            self.cards = replies[1:len(ending)]
+        return replies[len(ending):]
+
+    def mixed(self, items: list[tuple[str, Mapping[str, Any]]]) -> list[Any]:
+        """几条请求一起发，成功的回复记进奖励。结果同 request_mixed：被拒的是 AllianceError 对象。"""
+        results = self.session.request_mixed(items)
+        self.gains.add([r for r in results if not isinstance(r, Exception)], self.session.drain_pushes())
+        return results
+
+    def claim_and_settle(self, drops: list) -> None:
+        """领宝箱掉落，最后一批和结算（有宝箱的噩梦还有翻牌）一起发。"""
+        bodies = [(R_TREASURE_CLAIM, body) for body in _claim_bodies(drops, self.keep, "drop")]  # 先全部看懂再发
+        self.make_room(last=True)
+        while len(bodies) > CLAIM_BATCH:
+            if failed := next((r for r in self.mixed(bodies[:CLAIM_BATCH]) if isinstance(r, Exception)), None):
+                raise failed
+            bodies = bodies[CLAIM_BATCH:]
+        ending = self.ending(cards=bool(drops))
+        replies = self.mixed(bodies + ending)
+        claims, settled = replies[:len(bodies)], replies[len(bodies)]
+        self.ended(replies[len(bodies):], ending)
+        if isinstance(settled, p.AllianceError):
+            raise Stop(f"结算未确认：{settled}；请先在游戏内核对副本状态") from settled
+        self.settled = True
+        self.passed()
+        if failed := next((r for r in claims if isinstance(r, Exception)), None):
+            raise Stop(BAG_FULL_HINT if is_bag_full(failed) else f"领取共享宝箱失败：{failed}；本次已结算", settled=True) from failed
+
+    def first_card(self) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+        """初始化四张牌并翻第一张（免费，已在开始前校验）；多半已经和结算一起发过了。"""
+        if self.cards is None:
+            return self.req(R_GET_CARD), self.req(R_TURN_CARD)
+        if failed := next((r for r in self.cards if isinstance(r, Exception)), None):
+            raise failed
+        return self.cards[0], self.cards[1]
+
     def claim_chest(self) -> bool:
         """结算前领共享宝箱；返回结算后要不要翻牌。"""
         kind = self.lv.kind
         if kind not in (NIGHTMARE, WANXIANG, ANCIENT):
             return kind == ELITE
         try:
-            has_chest = _claim_treasure(self.req, self.keep, required=kind == ANCIENT)
+            if isinstance(self.chest, Exception):
+                raise self.chest
+            has_chest = _claim_treasure(self.req, self.keep, self.chest, required=kind == ANCIENT,
+                                        claim=self.claim_and_settle if self.chest_with_settle else None)
         except p.AllianceError as exc:
             self.stop_if_bag_full(exc)
             raise Stop(f"领取共享宝箱失败：{exc}；未结算，请先在游戏内核对副本状态") from exc
@@ -532,24 +667,26 @@ class _Attempt:
         self.settle()
         if has_chest:
             try:
-                turn_cards(self.ctx, self.req, self.lv)
+                turn_cards(self.ctx, self.req, self.lv, *self.first_card())
             except p.AllianceError as exc:
                 raise Stop(f"本次已结算；翻牌失败：{exc}", settled=True) from exc
 
 
-def _attempt(ctx, lv: Level, gains: Gains, battle_stats: Mapping[str, Any] | None = None,
-             collect: bool = True, battle_items: Iterable[int] | None = None,
-             win: bool | None = None, keep_drop: Keep | None = None, pickup_control=None) -> None:
-    """做完一次挑战。失败抛 Stop；成功返回即表示已结算。"""
-    _Attempt(ctx, lv, gains, battle_stats, collect, win, keep_drop, pickup_control).run(tuple(battle_items or ()))
+def play(ctx, lv: Level, gains: Gains, battle_stats: Mapping[str, Any] | None = None,
+         collect: bool = True, battle_items: Iterable[int] | None = None,
+         win: bool | None = None, keep_drop: Keep | None = None, pickup_control=None,
+         ready: Opened | None = None, follow: Follow | None = None) -> None:
+    """做完一次挑战：创建 → 拾取 → 结算（别的任务也用它）。失败抛 Stop；成功返回即表示已结算。
 
-
-play = _attempt  # 供别的任务复用"创建 → 拾取 → 结算"（灵宠试炼等）；失败抛 Stop
+    ``follow``：跟着结算一起发的（见 Follow）；一起开好的下一场，打下一场时当 ``ready`` 传回来。"""
+    attempt = _Attempt(ctx, lv, gains, battle_stats, collect, win, keep_drop, pickup_control)
+    attempt.ready, attempt.follow = ready, follow or attempt.follow
+    attempt.run(tuple(battle_items or ()))
 
 
 # ---------------------------------------------------------------- 一个关卡 / 一类任务
 
-def _lock_reason(ctx, lv: Level) -> str | None:
+def lock_reason(ctx, lv: Level) -> str | None:
     why = quota.locked(ctx.info, lv.mid)
     if why:
         # 手里的通关记录是登录（或上次刷新）时的：前置关可能就是刚才打通的（新号从第一关一路打上去）。重新进入角色再判一次
@@ -558,6 +695,43 @@ def _lock_reason(ctx, lv: Level) -> str | None:
         except p.AllianceError:
             pass
     return why
+
+
+def can_follow(ctx, lv: Level) -> bool:
+    """现在能不能让下一场的开房跟着这一场的结算一起发（只看连接和有没有要停，次数、券够不够由调用方看）。
+    竞技场、斗宠要在两场之间穿插着打时（后台步骤）不一起发：那些请求只能插在没开着房间的时候。"""
+    return not ctx.stopped and _pipelines(ctx, lv) and getattr(ctx.session, "background", None) is None
+
+
+def _can_chain(ctx, lv: Level, q) -> bool:
+    """这一场的结算能不能和下一场开房一起发（这一场的次数已经占用）。
+    * 主线 / 隐藏：不限次数、不扣东西，多开的房间没有代价。2026-12-23 账号1 存档1 用天墉城（1 间）、天雷门（2 间）各接着打 7 次：
+      全部成功，两间房的通关次数各 +7，奖励和背包全部对上。
+    * 特殊副本、快速养成：开房就扣次数，所以要还有剩余次数、没过 0 点。同日天树王接着打 2 场、蝎之炼狱 3 场：全部成功，
+      服务器剩余次数都正好到 0，奖励和背包全部对上（快速养成发的是同样的请求，没有单独测）。
+    * 噩梦不行：同日七星殿第二场跟着第一场开好、宝箱还没领，次数就已经扣了（见 daycut），中途停下会白扣一次。
+    最多只能先开一场，不能一次开好几间再回头捡：服务器只认最后开的那间。同日天墉城一次开 2 间，第一间 206 件全部被拒“无效的领取奖励”，
+    第二间 207 件全部到手；捡东西要用开房回复里的随机数，所以每间至少等一次回复。"""
+    free = lv.kind in (MAIN, HIDDEN) and q.key is None
+    counted = (lv.kind in (SPECIAL, QUICK) and q.key is not None and q.left - ctx.session.spent[q.key] > 0
+               and daycut.reason(ctx.session) is None)
+    return (free or counted) and can_follow(ctx, lv)
+
+
+def close_opened(ctx, lv: Level, gains: Gains, opened: Opened | None, counted: bool) -> int:
+    """背包满要停了，下一场却已经跟着一起开了。返回又打完了几场。
+    不限次数的按失败结算退出来；有次数的已经扣了一次，不捡东西照常打完，免得连结算奖励和通关都没有。"""
+    if opened is None or isinstance(opened[1], Exception):
+        return 0
+    if not counted:
+        leave(ctx, opened, gains)
+        return 0
+    try:
+        play(ctx, lv, gains, collect=False, ready=opened)
+    except Stop as stop:
+        ctx.log(f"{lv.name} 下一场已经开了，没打完：{stop}")
+        return int(stop.settled)
+    return 1
 
 
 def run_level(ctx, lv: Level, times: int, gains: Gains,
@@ -570,11 +744,12 @@ def run_level(ctx, lv: Level, times: int, gains: Gains,
     ``battle_stats`` / ``battle_items`` 只注入本次调用的第一次实际副本；多次挑战由
     上层循环时，调用方再决定是否把它们传给下一关。``win=False`` 可保留副本结算但不增加主线通关记录；
     ``keep_drop`` 可额外指定要拾取的掉落。``on_done(本关已结算次数)``：每结算一次就调用（记断点进度）。
+    同物归库开着时（ctx.tidy）：要捡的放不下就先归库再捡（_Attempt.make_room）；还是被服务器说满了，归库腾出了地方就接着打，不停下来。
     ``recheck``：每开一场前在 ctx.progress 记下“见证”（{关卡}?left = 服务器还剩几次），这一场有了结果就删掉。
     被顶号打断时见证留在断点里，接着做时 settle_rechecks 按重新登录读到的次数判断那一场算没算（不管哪一步扣次数）。
     主线/隐藏不限次数，见证改记结算房间的通关次数（见 _pass_witness）。
     """
-    if why := _lock_reason(ctx, lv):
+    if why := lock_reason(ctx, lv):
         return 0, f"关卡未解锁（{why}），未创建"
     q = quota.of(ctx.info, lv.mid)
     if q.left is None:
@@ -583,19 +758,23 @@ def run_level(ctx, lv: Level, times: int, gains: Gains,
         return 0, "首张翻牌不是免费的，未创建（避免消耗点券/物品）"
     spent = ctx.session.spent
     done = 0
+    ready: Opened | None = None
     stats, items = battle_stats, tuple(battle_items or ())
     ctx.log(f"{lv.name} 0/{times}")
+    counted = q.key is not None
     while done < times:
-        if ctx.stopped:
-            return done, "已被用户停止"
-        if q.key is not None:
-            if q.left - spent[q.key] <= 0:
-                break
-            margin = daycut.CHEST_MARGIN if lv.kind in (NIGHTMARE, WANXIANG, ANCIENT) else 0  # 领宝箱才扣次数：0 点前留一点余量
-            if why := daycut.reason(ctx.session, margin):
-                return done, why
-            witness = q.left - spent[q.key]
-            spent[q.key] += 1  # 先占用：创建后任何失败都可能已消耗服务器次数，不自动退回
+        if ready is None:  # 跟着上一场开好的，次数已经占用：停止、过 0 点都打完再说
+            if ctx.stopped:
+                return done, "已被用户停止"
+            if counted:
+                if q.left - spent[q.key] <= 0:
+                    break
+                margin = daycut.CHEST_MARGIN if lv.kind in (NIGHTMARE, WANXIANG, ANCIENT) else 0  # 领宝箱才扣次数：0 点前留一点余量
+                if why := daycut.reason(ctx.session, margin):
+                    return done, why
+                spent[q.key] += 1  # 先占用：创建后任何失败都可能已消耗服务器次数，不自动退回
+        if counted:
+            witness = q.left - spent[q.key] + 1  # 开这一场之前还剩几次
             # 带盛典关卡道具（stats / items）的这一场照样留见证（用户 2026-12-08 定的：道具价值很低，按这一场算没算继续；
             # 判成“没算、重打”时道具可能再用一次，可以接受）
             if (recheck and isinstance(getattr(ctx, "progress", None), dict)
@@ -604,16 +783,31 @@ def run_level(ctx, lv: Level, times: int, gains: Gains,
         elif recheck and isinstance(getattr(ctx, "progress", None), dict):
             if mark := _pass_witness(ctx, lv, win):
                 ctx.progress[mark[0]] = mark[1]
+        follow = Follow(lv.rooms[0] if done + 1 < times and _can_chain(ctx, lv, q) else None)
+        if counted and follow.room is not None:
+            spent[q.key] += 1  # 下一场也先占用
         try:
-            _attempt(ctx, lv, gains, stats, collect, items, win, keep_drop)
+            play(ctx, lv, gains, stats, collect, items, win, keep_drop, ready=ready, follow=follow)
         except Stop as stop:
             _drop_witness(ctx, lv)
-            if q.key is not None and stop.rejected:
-                spent[q.key] -= 1
-            if stop.settled and on_done:
-                on_done(done + stop.settled)
-            return done + stop.settled, str(stop)
+            if counted:
+                spent[q.key] -= stop.rejected + (follow.room is not None and follow.opened is None)  # 被拒的、没发出去的下一场：没扣次数
+            if stop.settled:
+                done += 1
+                if on_done:
+                    on_done(done)
+                if is_bag_full(str(stop)) and bagroom.make_room(ctx, full=True):
+                    gains.short += 1
+                    ready, stats, items = follow.opened, None, ()
+                    ctx.log(f"{lv.name} {done}/{times}：背包满了，归库后接着打")
+                    continue
+                if more := close_opened(ctx, lv, gains, follow.opened, counted):
+                    done += more
+                    if on_done:
+                        on_done(done)
+            return done, str(stop)
         _drop_witness(ctx, lv)
+        ready = follow.opened
         stats, items = None, ()
         done += 1
         if on_done:
@@ -675,7 +869,7 @@ def read_times(ctx, task_id: str, limit: int, default: Any = 1) -> int | TaskRes
     raw = ctx.options.get("times", default)
     times = 0 if raw in (None, "") else state.num(raw)
     if times is None or not 0 <= times <= limit:
-        return TaskResult(task_id, BLOCKED, f"次数必须在 1–{limit} 之间（留空不执行）")
+        return TaskResult(task_id, BLOCKED, f"次数必须在 1–{limit} 之间（0 = 不执行）")
     return times
 
 
@@ -708,7 +902,7 @@ def run_kind(ctx, task_id: str, kind: str,
     if not raw_levels:
         return TaskResult(task_id, SKIPPED, "没有选择关卡")
     if times == 0:
-        return TaskResult(task_id, SKIPPED, "每关次数留空，不执行")
+        return TaskResult(task_id, SKIPPED, "每关次数是 0，不执行")
     levels = _picked_levels(task_id, kind, raw_levels)
     if isinstance(levels, TaskResult):
         return levels
@@ -735,12 +929,8 @@ def run_counted(ctx, task_id: str, levels: list[Level], times: int,
 
 
 def _level_summary(parts: list[str], gains: Gains) -> str:
-    summary = "已结算 " + "、".join(parts) if parts else ""
-    if gains.items:
-        summary += f"；获得 {gains.text()}"
-    if gains.left and summary:
-        summary += f"；按设置未拾取 {gains.left} 项"
-    return summary
+    summary = (fought("、".join(parts)) if parts else "") + gain_note(gains)
+    return f"{summary}；{left_behind(gains.left)}" if gains.left and summary else summary
 
 
 def run_levels(ctx, task_id: str, levels: list[Level], times_of: Callable[[Level], int],
@@ -773,10 +963,10 @@ def run_levels(ctx, task_id: str, levels: list[Level], times_of: Callable[[Level
                 stop = f"{lv.name}：{stop}"
                 break
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"{'，'.join(parts) or '尚无完成的关卡'}；{exc}") from exc
+        raise UncertainOutcome((fought("、".join(parts)) + "；" if parts else "") + str(exc)) from exc
     summary = _level_summary(parts, gains)
     if stop:
-        return TaskResult(task_id, BLOCKED, f"{summary + '；' if summary else ''}停止于 {stop}", progress=progress)
+        return TaskResult(task_id, BLOCKED, f"{summary + '；' if summary else ''}停在 {stop}", progress=progress)
     if not parts:
         return TaskResult(task_id, SKIPPED, "没有可用的免费次数")
     return TaskResult(task_id, SUBMITTED, summary, progress=progress)

@@ -13,12 +13,13 @@ from dataclasses import replace
 from datetime import datetime
 import time
 
-from .. import protocol as p, state
+from .. import protocol as p, servertime, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
 
 ID = "alliance"
 R_APPLY = "scene.leagueHandler.applyBossCopy"
 READY_SECOND = 15 * 60 + 30  # 服务器 00:15 后再留 30 秒结算缓冲
+SPARE = 10  # 灵魂有贡献一次的这么多倍才用登录时读的余额（前面的任务可能花过）
 SETTLEMENT_WAIT = 30
 SETTLEMENT_LIMIT = 5 * 60
 
@@ -28,7 +29,7 @@ def _settling(exc: p.AllianceError) -> bool:
 
 
 def _clock(now: int) -> tuple[datetime, str]:
-    server, local = datetime.fromtimestamp(now, state._CN), datetime.now(state._CN)
+    server, local = datetime.fromtimestamp(now, servertime.CN), datetime.now(servertime.CN)
     return server, f"服务器 {server:%H:%M:%S}，本地 {local:%H:%M:%S}，服务器－本地 {now - int(local.timestamp()):+d} 秒"
 
 
@@ -66,13 +67,25 @@ def _league_and_count(ctx: TaskContext):
     return league, None
 
 
+def _login_state_is_fresh(ctx: TaskContext) -> bool:
+    """登录时读的还能不能用：今天结算完以后才登录的、灵魂宽裕。贡献次数和应战只有本任务会改，另由 reread_if_sent 看。"""
+    now, spirit = ctx.now, state.spirit(ctx.info)
+    return (now is not None and now - ctx.session.online_seconds >= _ready_at(now)
+            and spirit is not None and spirit >= ctx.config.spirit_cost * SPARE)
+
+
+def _ready_at(now: int) -> float:
+    """now 那天的联盟结算什么时候算完（服务器时间，秒）。"""
+    return _clock(now)[0].replace(hour=0, minute=0, second=0, microsecond=0).timestamp() + READY_SECOND
+
+
 def _contribute(ctx: TaskContext, refreshed_day: datetime) -> TaskResult | None:
     cfg = ctx.config
     league, count = _league_and_count(ctx)
     now = ctx.now
     if now is None:
         return TaskResult(ID, BLOCKED, "服务器未返回时间，未提交")
-    if datetime.fromtimestamp(now, state._CN).date() != refreshed_day.date():
+    if datetime.fromtimestamp(now, servertime.CN).date() != refreshed_day.date():
         return None  # 查询期间跨了服务器午夜：重新取当天快照并等待结算
     if league is None:
         return TaskResult(ID, SKIPPED, "当前角色没有联盟")
@@ -94,10 +107,10 @@ def _contribute(ctx: TaskContext, refreshed_day: datetime) -> TaskResult | None:
         updated = updated["league"]
     new_count = state.league_daily_count(updated, cfg.devote_id) if isinstance(updated, dict) else None
     if new_count is None:
-        return TaskResult(ID, SUBMITTED, "服务器返回成功，联盟贡献已提交")
+        return TaskResult(ID, SUBMITTED, "已贡献")
     if new_count <= count:
         return TaskResult(ID, BLOCKED, "服务器返回成功但次数未增加，请核对")
-    return TaskResult(ID, SUBMITTED, f"贡献成功，今日 {new_count}/{cfg.daily_limit}")
+    return TaskResult(ID, SUBMITTED, f"已贡献，今日 {new_count}/{cfg.daily_limit}")
 
 
 def _boss_apply(ctx: TaskContext) -> tuple[str, bool]:
@@ -112,7 +125,7 @@ def _boss_apply(ctx: TaskContext) -> tuple[str, bool]:
     if status != -1 or applied > 0:
         return "", False  # 没发起挑战、已开打，或本周已应战
     now = ctx.now
-    if now is None or datetime.fromtimestamp(now, state._CN).weekday() == 6:
+    if now is None or datetime.fromtimestamp(now, servertime.CN).weekday() == 6:
         return "", False
     try:
         reply = ctx.request(R_APPLY, {})
@@ -134,21 +147,26 @@ def _boss_apply(ctx: TaskContext) -> tuple[str, bool]:
       defer_until=(0, 15), recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.config.devote_id != 1:
-        return TaskResult(ID, BLOCKED, "仅允许灵魂联盟贡献 devoteId=1")
+        return TaskResult(ID, BLOCKED, "只做花灵魂的联盟贡献（devoteId=1）")
     deadline = None
     clock = ""
+    first = True
     while True:
         if ctx.stopped or ctx.winding:
             return TaskResult(ID, SKIPPED, "用户停止，未提交")
         if deadline is not None and time.monotonic() >= deadline:
             return TaskResult(ID, BLOCKED, f"联盟数据持续处理中，已等待 5 分钟，本次未完成；{clock}")
         try:
-            ctx.refresh()  # 等待及明确拒绝后重新读取今日次数、余额，不能沿用旧快照
+            if first and _login_state_is_fresh(ctx):
+                ctx.reread_if_sent(p.ROUTE_DEVOTE, R_APPLY)
+            else:
+                ctx.refresh()  # 等待及明确拒绝后重新读取今日次数、余额，不能沿用旧快照
+            first = False
             now = ctx.now
             if now is None:
                 return TaskResult(ID, BLOCKED, "服务器未返回时间，无法确认联盟结算已结束，未提交")
             server, clock = _clock(now)
-            ready = server.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() + READY_SECOND
+            ready = _ready_at(now)
             if now < ready:
                 interrupted = _wait(ctx, ready - now, f"{clock}；等待服务器 00:15:30 后再贡献")
                 if interrupted is not None:

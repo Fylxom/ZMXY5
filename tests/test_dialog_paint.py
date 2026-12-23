@@ -1,21 +1,27 @@
-# 独立窗口显示后的整窗补画（系统会把背后的画面写进刚显示的窗口，见 widgets._Repainter），以及几个弹窗的重建回归。
+"""弹窗画得全不全：打开后补画几遍、被别的窗口盖掉能回来、重建内容时不闪；世界Boss、洗练两个对话框的选择。离屏运行，全部离线。"""
+
+# 独立窗口显示后的整窗补画（系统会把背后的画面写进刚显示的窗口，见 windows._Repainter），以及几个弹窗的重建回归。
 
 import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.support import press
+
 try:
     from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt
     from PySide6.QtGui import QColor, QPalette, QRegion
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QWidget
+    from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
     from shiboken6 import isValid
-    from zmxy import core, widgets
-    from zmxy.dialogs import ChoiceDialog, RefineDialog
-    from zmxy.refine_dialog import fabao_key
 except ImportError:
     QApplication = None
+else:
+    from zmxy import core, widgets
+    from zmxy.dialogs import ChoiceDialog, FestivalDialog, RefineDialog, SaveDialog, TargetDialog
+    from zmxy.refine_dialog.fabao import fabao_key
+    from zmxy.widgets import windows
 
 
 if QApplication is not None:
@@ -30,6 +36,19 @@ if QApplication is not None:
         def eventFilter(self, obj, e):
             if e.type() == QEvent.Paint and e.region() == QRegion(obj.rect()):
                 self.count += 1
+            return False
+
+    class Strays(QObject):
+        """记下不是弹窗、却自己成了独立窗口显示出来的控件（还没放进窗口就 setVisible(True) / show()）。"""
+
+        def __init__(self, app):
+            super().__init__(app)
+            self.seen = []
+            app.installEventFilter(self)
+
+        def eventFilter(self, obj, e):
+            if e.type() == QEvent.Show and isinstance(obj, QWidget) and obj.isWindow() and not isinstance(obj, QDialog):
+                self.seen.append((type(obj).__name__, [w.text() for w in obj.findChildren(QLabel)][:3]))
             return False
 
 
@@ -53,8 +72,8 @@ class DialogPaintTests(unittest.TestCase):
         self.dlg.body.addWidget(self.chip)
         self.addCleanup(self.dlg.deleteLater)
         self.addCleanup(self.dlg.close)
-        self.real_at = widgets._Repainter.AT
-        quick = mock.patch.object(widgets._Repainter, "AT", (10, 25, 45, 70))  # 正式的要画 3 秒，测试里缩短
+        self.real_at = windows._Repainter.AT
+        quick = mock.patch.object(windows._Repainter, "AT", (10, 25, 45, 70))  # 正式的要画 3 秒，测试里缩短
         quick.start()
         self.addCleanup(quick.stop)
 
@@ -64,7 +83,7 @@ class DialogPaintTests(unittest.TestCase):
 
     def settle(self):
         """等补画全部做完（只等到它停，不按固定时间算，电脑忙时也稳）。"""
-        repainter = self.dlg.findChild(widgets._Repainter)
+        repainter = self.dlg.findChild(windows._Repainter)
         for _ in range(500):
             if not repainter.timer.isActive():
                 break
@@ -127,7 +146,7 @@ class DialogPaintTests(unittest.TestCase):
         user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
         gdi32.CreateSolidBrush.argtypes, gdi32.CreateSolidBrush.restype = [wintypes.DWORD], wintypes.HBRUSH
         gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-        with mock.patch.object(widgets._Repainter, "AT", (400, 500)):
+        with mock.patch.object(windows._Repainter, "AT", (400, 500)):
             self.dlg.show()
             QTest.qWait(250)  # 等系统的打开动画过去，不然读到的是动画半路的画面
             screen, hwnd = widgets.hold(self.dlg.screen()), int(self.dlg.winId())
@@ -148,13 +167,13 @@ class DialogPaintTests(unittest.TestCase):
         self.assertEqual(paints.count, 0)
         self.dlg.setUpdatesEnabled(True)
         self.drain()
-        self.assertEqual(paints.count, 1)
+        self.assertIn(paints.count, (1, 2))  # 里面套了几层时 Qt 自己会画两遍，内容一样，看不出来
 
     def test_closed_or_deleted_window_stops_repainting(self):
         self.dlg.show()
         self.dlg.close()
         paints = FullPaints(self.dlg)
-        self.assertFalse(self.dlg.findChild(widgets._Repainter).timer.isActive())
+        self.assertFalse(self.dlg.findChild(windows._Repainter).timer.isActive())
         QTest.qWait(100)
         self.assertEqual(paints.count, 0)
         gone = widgets.Dialog(None, "马上删掉")
@@ -180,7 +199,8 @@ class DialogPaintTests(unittest.TestCase):
             dlg.show()
             self.drain()
             save_button = next(b for b in dlg.findChildren(widgets.RButton) if b.text == "选存档")
-            self.assertGreater(save_button.y(), dlg.mode.geometry().bottom())
+            self.assertEqual(save_button.geometry().center().y(), dlg.mode.geometry().center().y())  # 和档位同一行，不重叠
+            self.assertGreater(save_button.x(), dlg.mode.geometry().right())
             self.assertTrue(dlg.items)
             value, name = dlg.items[0]
             dlg.toggle(value)
@@ -194,6 +214,28 @@ class DialogPaintTests(unittest.TestCase):
             dlg.deleteLater()
             # 每次重开都取消刚才的选择，让下轮仍覆盖点选和保存。
             cfg["options"][spec.id][spec.choices.option] = []
+
+    def test_opening_dialogs_flashes_no_other_window(self):
+        """打开弹窗、拨里面的开关时，屏幕左上角不能闪过别的小窗口（用户 2026-12-23：搜索栏还没放进窗口就先显示了）。"""
+        specs = core.load_tasks()
+        opens = {tid: lambda s=s: (FestivalDialog if s.id == "festival" else ChoiceDialog)(self.parent, s, {}, 1, {}) for tid, s in specs.items() if s.choices}
+        opens["选存档"] = lambda: SaveDialog(self.parent, "世界Boss", "u", {"multi": True}, claim=True, weekly=True)
+        opens["指定对手"] = lambda: TargetDialog(self.parent, "竞技场", 1, {}, "说明")
+        opens["洗练"] = lambda: RefineDialog(self.parent, {}, 1, {"options": {"refine": {k: {"on": True} for k in ("fabao", "feather", "formation")}}})
+        strays = Strays(self.app)
+        self.addCleanup(self.app.removeEventFilter, strays)
+        for name, make in opens.items():
+            with self.subTest(name):
+                strays.seen.clear()
+                dlg = make()
+                dlg.show()
+                for _ in range(2):  # 每个开关拨过去再拨回来
+                    for sw in dlg.findChildren(widgets.Switch):
+                        press(sw, sw.width() / 2, sw.height() / 2, 0)
+                    self.app.processEvents()
+                self.assertEqual(strays.seen, [])
+                dlg.close()
+                dlg.deleteLater()
 
     def test_refine_rebuild_failure_restores_updates(self):
         dlg = RefineDialog(self.parent, {}, 1, {})

@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import json
-import os
-import time
 import uuid
 from pathlib import Path
 
-from .store import settings_path
+from .store import settings_path, swap_in
 from .tablesync import frozen
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -26,16 +24,6 @@ def archive_root(kind):
     return None if frozen() else PROJECT / FOLDERS[kind][1] / '实战记录'
 
 
-def _replace(temp, destination):
-    """目标可能被杀毒或索引短暂占用，稍等几次。"""
-    for delay in (.02, .05, .1, .2, .4):
-        try:
-            return os.replace(temp, destination)
-        except PermissionError:
-            time.sleep(delay)
-    os.replace(temp, destination)
-
-
 def archive_file(kind, root, file, blob=None):
     """项目副本与 blob（默认读源文件）逐字节一致才返回 True；不改源文件。"""
     target_root = archive_root(kind)
@@ -51,7 +39,7 @@ def archive_file(kind, root, file, blob=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp = destination.with_name(f'.{destination.name}.{uuid.uuid4().hex}.tmp')
     temp.write_bytes(blob)
-    _replace(temp, destination)
+    swap_in(temp, destination)
     if destination.read_bytes() != blob:
         raise OSError('归档副本校验失败，缓存未清理')
     return True

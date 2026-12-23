@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from . import core, pinyin
 from .read_dialog import ReadDialog
-from .widgets import (SUB, WARN, Chip, Field, RButton, Segmented, Select, Switch, clear_layout, font, hbox, label, measure, notice,
+from .widgets import (SUB, WARN, Chip, Field, NoteLabel, RButton, Segmented, Select, Switch, clear_layout, font, hbox, label, measure, notice,
                       vbox)
 
 
@@ -52,6 +52,8 @@ class ChoiceDialog(ReadDialog):
     """多选对话框：搜索 + 可滚动方块网格。选择结果存进 acc["options"][spec.id]。"""
 
     CELL_W = 112 + 8  # 方块 + 间距
+    LONG = 20  # 这么多项才显示搜索栏
+    MOST_H = 412  # 方块网格最高这么高，再多就滚动
 
     def __init__(self, master: QWidget, spec: core.TaskSpec, login: dict[str, Any], slot: int, cfg: dict[str, Any] | None = None) -> None:
         ch = spec.choices
@@ -86,6 +88,8 @@ class ChoiceDialog(ReadDialog):
         self._build_footer(saved)
         if self.grid_on:
             self.layout_chips()
+            self._show_first_pick()
+            pinyin.preload()  # 趁还没敲字先在后台加载，放在最后不和建控件抢
 
     def _visible_items(self) -> list[tuple[Any, str]]:
         gate = self.ch.available
@@ -125,27 +129,22 @@ class ChoiceDialog(ReadDialog):
 
     # ---- 界面
     def _build_search_bar(self) -> None:
-        """搜索框、全部/已选、正序/倒序、清空/全选；没有方块网格的对话框不显示这一行。"""
+        """搜索框、全部/已选、正序/倒序：项目多（LONG 以上）才显示，少的一眼看得完；没有方块网格的对话框不建。"""
         if not self.grid_on:
             return
-        self.query = Field(width=150, on_change=self.layout_chips)
+        self.query = Field(width=200, height=28, on_change=self.layout_chips)
+        self.query.setPlaceholderText("搜索")
         self.view = Segmented([("全部", "all"), ("已选", "picked")], "all", self.layout_chips, seg_width=48, height=28, size=9)
         self.order = Segmented([("正序", "asc"), ("倒序", "desc")], "asc", self.layout_chips, seg_width=48, height=28, size=9)
-        bar = hbox()
-        bar.addWidget(label("搜索", 9, SUB))
-        bar.addSpacing(8)
+        self.search = QWidget()
+        bar = hbox(self.search, margins=(0, 0, 0, 12))
         bar.addWidget(self.query)
-        bar.addSpacing(10)
-        bar.addWidget(self.view)
-        bar.addSpacing(6)
-        bar.addWidget(self.order)
         bar.addStretch(1)
-        for text, cmd in (("全选", self.select_all), ("清空", self.clear)):
-            if self.ch.limit and text == "全选":
-                continue  # 单选时没有全选
-            bar.addWidget(RButton(text, cmd, "ghost", height=28, size=9))
-            bar.addSpacing(4)
-        self.body.addLayout(bar)
+        bar.addWidget(self.view)
+        bar.addSpacing(8)
+        bar.addWidget(self.order)
+        self.body.addWidget(self.search)
+        self.search.setVisible(len(self.items) >= self.LONG)  # 先放进窗口再显示：反过来它会先成为独立小窗口，在屏幕左上角闪一下
 
     def _build_grid(self) -> None:
         """可滚动的方块网格（每个可选项一个 Chip）。"""
@@ -157,18 +156,31 @@ class ChoiceDialog(ReadDialog):
         self.area = QScrollArea()
         self.area.setFrameShape(QFrame.NoFrame)
         self.area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)  # 内容没超出时不显示滚动条（宽度已经留好）
-        rows = max(1, -(-len(self.items) // ch.cols))
-        self.area.setFixedSize(ch.cols * self.CELL_W + 6 + 8, min(380, rows * self.cell_h))  # 内容少时收缩，内容多时最多保留滚动区高度
+        self.area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)  # 内容没超出时不显示滚动条
         self.inner = QWidget()
         self.area.setWidget(self.inner)
+        self._fit_area()
         if ch.caption:
-            self.body.addSpacing(12)
             self.body.addWidget(label(ch.caption, 9, SUB))
-        self.body.addSpacing(5 if ch.caption else 12)
+            self.body.addSpacing(6)
         self.body.addWidget(self.area)
         for value, name in self.items:
             self.chips[value] = self._chip(value, name)
+
+    @property
+    def cols(self) -> int:
+        """一行几个：项目不够一行时收窄，窗口不留一大片空白（至少 3 个宽，下面的按钮放得下）。"""
+        return min(self.ch.cols, max(3, len(self.items)))
+
+    @property
+    def grid_w(self) -> int:
+        return self.cols * self.CELL_W - 8
+
+    def _fit_area(self) -> None:
+        """滚动区的大小：内容少时收缩；多了最多这么高，右边留出滚动条的位置。"""
+        rows = max(1, -(-len(self.items) // self.cols))
+        tall = rows * self.cell_h - 8
+        self.area.setFixedSize(self.grid_w + (16 if tall > self.MOST_H else 0), min(self.MOST_H, tall))
 
     def _chip(self, value: Any, name: str) -> Chip:
         chip = Chip(name, value in self.picked, lambda v=value: self.toggle(v), height=self.chip_h)
@@ -186,12 +198,10 @@ class ChoiceDialog(ReadDialog):
         self.warn = label("", 9, WARN)  # 选项超限时的提示
         self.warn.hide()
         self.body.addWidget(self.warn)
-        if ch.note:
+        self.toggle_notes, rest = self._split_note()
+        if rest:
             self.body.addSpacing(12)
-            note = label(ch.note, 9, SUB)
-            note.setWordWrap(True)
-            note.setFixedWidth(480 if self.grid_on else 330)
-            self.body.addWidget(note)
+            self.body.addWidget(NoteLabel(rest, width=self.wide, terms=False))
         self.status = label("", 9, SUB)
         self._fill_picks()
         if ch.load:
@@ -206,14 +216,38 @@ class ChoiceDialog(ReadDialog):
             self.status.hide()
             self.body.addWidget(self.status)
 
+    @property
+    def wide(self) -> int:
+        """说明、开关行至少这么宽：有网格的和网格（连滚动条）一样宽，开关和下面的“完成”右边对齐。"""
+        return self.area.width() if self.grid_on else 340
+
+    def _split_note(self) -> tuple[dict[str, str], str]:
+        """说明里“开关的文字：……”那几行写到各自的开关下面：({开关键: 说明}, 剩下的说明)。"""
+        keys = {text: key for key, text in self.ch.toggles}
+        mine: dict[str, str] = {}
+        rest = []
+        for line in self.ch.note.split("\n"):
+            head, _, tail = line.partition("：")
+            if head in keys:
+                mine[keys[head]] = tail
+            else:
+                rest.append(line)
+        return mine, "\n".join(rest)
+
     def _build_footer(self, saved: dict[str, Any]) -> None:
-        """档位、附加按钮、次数框、开关，和最下面的已选数量 / 完成 / 取消。"""
+        """档位、附加按钮、次数框、开关，和最下面的已选数量 / 全选 / 清空 / 完成 / 取消。"""
         self._build_mode_row(saved)
-        self._build_action_row()
         self._build_times_row(saved)
-        self.count = label("", 10, SUB)
-        done = self.buttons("完成", self.save, top=16)
+        self._build_toggles()
+        self.count = label("", 9, SUB)
+        done = self.buttons("完成", self.save, top=20)
         done.insertWidget(0, self.count)
+        if not self.grid_on or self.ch.limit == 1:  # 单选：再点一下就是取消，不用这两个
+            return
+        done.insertSpacing(1, 6)
+        done.insertWidget(2, RButton("清空", self.clear, "ghost", height=26, size=9, width=44))
+        if not self.ch.limit:
+            done.insertWidget(2, RButton("全选", self.select_all, "ghost", height=26, size=9, width=44))
 
     def _action_button(self, text: str, method: str) -> RButton:
         return RButton(text, lambda: getattr(self.app, method)(self), "side", height=26, size=9, width=60)
@@ -221,7 +255,7 @@ class ChoiceDialog(ReadDialog):
     def _build_mode_row(self, saved: dict[str, Any]) -> None:
         ch, modes = self.ch, self.spec.modes
         self.mode: Segmented | None = None
-        if not (ch.mode_inside and modes) and not ch.extra:
+        if not (ch.mode_inside and modes) and not ch.extra and not ch.actions:
             return
         self.body.addSpacing(14)
         row = hbox()
@@ -233,19 +267,9 @@ class ChoiceDialog(ReadDialog):
             row.addSpacing(10)
             row.addWidget(self.mode)
         row.addStretch(1)
-        if ch.extra:
-            row.addWidget(self._action_button(*ch.extra))
-        self.body.addLayout(row)
-
-    def _build_action_row(self) -> None:
-        if not self.ch.actions:
-            return
-        self.body.addSpacing(10)
-        row = hbox()
-        for text, method in self.ch.actions:
+        for text, method in (*ch.actions, *((ch.extra,) if ch.extra else ())):
+            row.addSpacing(8)
             row.addWidget(self._action_button(text, method))
-            row.addSpacing(6)
-        row.addStretch(1)
         self.body.addLayout(row)
 
     def _times_label(self) -> str:
@@ -254,38 +278,38 @@ class ChoiceDialog(ReadDialog):
     def _build_times_row(self, saved: dict[str, Any]) -> None:
         ch = self.ch
         times = saved.get("times", ch.times_default)
-        self.times = Field(str(times) if times else "", width=64, on_change=self._check_no_clear)
+        self.times = Field(str(times or 0), width=52, height=28, on_change=self._check_no_clear, most=ch.times_max, blank=str(ch.times_default), zero_off=True)
         defaults = dict(ch.toggle_defaults)
         self.toggles = {key: Switch(bool(saved.get(key, defaults.get(key, False))), self._toggled) for key, _ in ch.toggles}
         self.no_clear_warn = label("", 9, WARN)  # 每关次数多、没开“不要通关”：红字提醒
-        if not ch.times and not ch.toggles:
+        if not ch.times:
             return
         self.body.addSpacing(14)
         row = hbox()
-        if ch.times:
-            row.addWidget(label(self._times_label(), 9, SUB))
+        row.addWidget(label(self._times_label()))
+        row.addSpacing(10)
+        row.addWidget(self.times)
+        if "no_clear" in self.toggles:
             row.addSpacing(10)
-            row.addWidget(self.times)
-            if "no_clear" in self.toggles:
-                row.addSpacing(8)
-                row.addWidget(self.no_clear_warn)
-        if not ch.toggles_left:
-            row.addStretch(1)
-        for key, text in ch.toggles:
-            if ch.toggles_left:
-                row.addWidget(self.toggles[key])
-                row.addSpacing(10)
-                row.addWidget(label(text))
-                row.addSpacing(16)
-            else:
-                row.addSpacing(16)
-                row.addWidget(label(text))
-                row.addSpacing(10)
-                row.addWidget(self.toggles[key])
-        if ch.toggles_left:
-            row.addStretch(1)
+            row.addWidget(self.no_clear_warn)
+        row.addStretch(1)
         self.body.addLayout(row)
         self._check_no_clear()
+
+    def _build_toggles(self) -> None:
+        """开关一个一行：左边文字，下面是它自己的说明，右边开关。"""
+        for key, text in self.ch.toggles:
+            self.body.addSpacing(14)
+            line = QWidget()
+            line.setMinimumWidth(self.wide)
+            row = hbox(line, spacing=16)
+            words = vbox(spacing=3)
+            words.addWidget(label(text))
+            if key in self.toggle_notes:
+                words.addWidget(NoteLabel(self.toggle_notes[key], width=self.wide - self.toggles[key].width() - 16, terms=False), 0, Qt.AlignLeft)
+            row.addLayout(words, 1)
+            row.addWidget(self.toggles[key], 0, Qt.AlignTop)
+            self.body.addWidget(line)
 
     def _toggled(self) -> None:
         self._check_no_clear()
@@ -303,8 +327,7 @@ class ChoiceDialog(ReadDialog):
             chip.setParent(None)
             chip.deleteLater()
         self.chips = {v: self._chip(v, name) for v, name in self.items}
-        rows = max(1, -(-len(self.items) // self.ch.cols))
-        self.area.setFixedHeight(min(380, rows * self.cell_h))
+        self._fit_area()
         self.layout_chips()
 
     def _check_no_clear(self) -> None:
@@ -312,8 +335,7 @@ class ChoiceDialog(ReadDialog):
         if not hasattr(self, "no_clear_warn"):  # 构造途中（开关还没建好）先不管，建好后补一次
             return
         sw = self.toggles.get("no_clear")
-        text = self.times.get().strip()
-        many = text.isascii() and text.isdigit() and int(text) >= NO_CLEAR_WARN
+        many = int(self.times.get() or 0) >= NO_CLEAR_WARN
         self.no_clear_warn.setText("大量刷图时建议打开“不要通关”" if sw is not None and many and not sw.get() else "")
 
     # ---- 提示
@@ -355,13 +377,22 @@ class ChoiceDialog(ReadDialog):
         self.shown = [v for v, name in ordered if pinyin.matches(q, name, v) and (not only or v in self.picked)]
         for chip in self.chips.values():
             chip.hide()
-        cols = self.ch.cols
+        cols = self.cols
         for i, v in enumerate(self.shown):
             self.chips[v].move((i % cols) * self.CELL_W, (i // cols) * self.cell_h)
             self.chips[v].show()
-        self.inner.setFixedSize(cols * self.CELL_W, max(1, -(-len(self.shown) // cols) * self.cell_h))
+        self.inner.setFixedSize(self.grid_w, max(1, -(-len(self.shown) // cols) * self.cell_h - 8))
         self.area.verticalScrollBar().setValue(0)
         self._count()
+
+    def _show_first_pick(self) -> None:
+        """打开时直接看得到已经选了的，不用自己往下翻。"""
+        first = next((v for v in self.shown if v in self.picked), None)
+        if first is not None:
+            y = self.shown.index(first) // self.cols * self.cell_h
+            bar = self.area.verticalScrollBar()
+            bar.setRange(0, max(0, self.inner.height() - self.area.height()))  # 还没显示过，滚动条自己还不知道范围
+            bar.setValue(max(0, y - self.cell_h) if y + self.cell_h > self.area.height() else 0)
 
     def _count(self) -> None:
         self.count.setText(f"已选 {len(self.picked)} / {self.ch.limit or len(self.items)}" if self.grid_on and self.ch.limit != 1 else "")  # 单选时不显示"已选 n / 总数"
@@ -412,6 +443,9 @@ class ChoiceDialog(ReadDialog):
         for pk in self.ch.picks:
             if not pk.in_grid:
                 self._build_pick(self.top_box if pk.top else self.pick_box, pk, current or {})
+        if self.ch.load and not any(pk.items(self.acc) for pk in self.ch.picks):
+            self.pick_box.addSpacing(10)
+            self.pick_box.addWidget(label("还没有列表，先点“读取”", 9, SUB))
 
     def _build_pick(self, box: QVBoxLayout, pk: core.Pick, current: dict[str, Any]) -> None:
         """网格下面的一行附加选择：文字框、数字框、单选 = 下拉框，多选 = 方块。"""
@@ -427,7 +461,7 @@ class ChoiceDialog(ReadDialog):
 
     @staticmethod
     def _field_row(box: QVBoxLayout, pk: core.Pick, field: Field, hint: str = "") -> None:
-        box.addSpacing(10)
+        box.addSpacing(10 if box.count() else 0)
         row = hbox()
         row.addWidget(label(pk.label))
         row.addSpacing(10)
@@ -444,7 +478,7 @@ class ChoiceDialog(ReadDialog):
         self._field_row(box, pk, field)
 
     def _number_pick(self, box: QVBoxLayout, pk: core.Pick, saved: Any) -> None:
-        field = Field(_number_text(saved, pk.integer), width=80)
+        field = Field(_number_text(saved, pk.integer), width=64, height=28, most=pk.number[1], point=not pk.integer)
         self.num_vars[pk.key] = (field, pk)
         self.pick_vars[pk.key] = lambda: _parse_number(field.get(), pk.integer)
         self._field_row(box, pk, field, f"{pk.number[0]:g}–{pk.number[1]:g}")
@@ -453,7 +487,7 @@ class ChoiceDialog(ReadDialog):
         items = pk.items(self.acc)
         names = (["无"] if pk.blank else []) + [name for _, name in items]
         values = ([None] if pk.blank else []) + [v for v, _ in items]
-        box.addSpacing(10)
+        box.addSpacing(10 if box.count() else 0)
         row = hbox()
         short = [k for k in self.ch.picks if k.single and measure(font(10), k.label) <= 110]
         if pk in short:  # 短标签：标签在左、控件在右，各行的控件左边对齐
@@ -467,9 +501,6 @@ class ChoiceDialog(ReadDialog):
         row.addWidget(self._single_widget(pk, names, values, saved))
         row.addStretch(1)
         box.addLayout(row)
-        if not items:
-            box.addSpacing(6)
-            box.addWidget(label("还没有读取到列表：点下方“读取”", 9, SUB))
 
     def _single_widget(self, pk: core.Pick, names: list[str], values: list[Any], saved: Any) -> Select | Segmented:
         if not names:  # 还没读到列表、又不允许“无”：放一个空的下拉占位
@@ -507,23 +538,25 @@ class ChoiceDialog(ReadDialog):
 
     def _multi_pick(self, box: QVBoxLayout, pk: core.Pick, saved: Any) -> None:
         items = pk.items(self.acc)
-        box.addSpacing(14)
+        box.addSpacing(0 if pk.top else 14)
         box.addWidget(label(pk.label, 9, SUB))
-        box.addSpacing(5)
+        box.addSpacing(6)
         known = {x for x, _ in items}
         picked = {v for v in (saved or ()) if v in known}
         chips: dict[Any, Chip] = {}
         line = hbox(spacing=8 if pk.top else 6)  # 上方一行与网格同间距，方块才能上下对齐
+        wide = min(84, (self.grid_w - 6 * (len(items) - 1)) // max(1, len(items))) if self.grid_on else 84  # 一行放得下，不把窗口撑宽
 
         def flip(v: Any) -> None:
             picked.symmetric_difference_update({v})
             chips[v].set(v in picked)
 
         for v, name in items:
-            chips[v] = Chip(name, v in picked, lambda v=v: flip(v), **({} if pk.top else {"width": 84, "height": 30}))
+            chips[v] = Chip(name, v in picked, lambda v=v: flip(v), **({} if pk.top else {"width": wide, "height": 30}))
             line.addWidget(chips[v])
         line.addStretch(1)
         box.addLayout(line)
+        box.addSpacing(14 if pk.top else 0)
         self.pick_vars[pk.key] = lambda: [v for v, _ in items if v in picked]
 
     # ---- 保存
@@ -534,17 +567,27 @@ class ChoiceDialog(ReadDialog):
                 entry[pk.key] = [value for token, (key, value) in self._grid_pick_tokens.items() if key == pk.key and token in self.picked]
         return entry
 
-    def save(self) -> None:
-        times = self.times.get().strip()
+    def edits(self) -> dict[str, Any]:
+        """框里现在选的、填的，还没查对不对。"""
         saved_opts = self.acc.get("options", {}).get(self.spec.id, {})
         entry = self._grid_entry() if self.grid_on else {}
         if self.ch.times:
-            entry["times"] = (int(times) if times.isascii() and times.isdigit() else times) if times else 0  # 0 = 留空 = 不执行
+            entry["times"] = int(self.times.get() or 0)  # 0 = 不执行
         elif "times" in saved_opts:  # 次数在任务行上的输入框里（周常页），别丢
             entry["times"] = saved_opts["times"]
         entry.update({key: sw.get() for key, sw in self.toggles.items()})
         entry.update({key: get() for key, get in self.pick_vars.items()})
         entry.update({key: _typed(field.get().strip(), pk.integer) for key, (field, pk) in self.num_vars.items()})
+        for key in ("mode", "filters"):  # 行上点按选的模式、宠物捕捉的筛选不在对话框里，别丢
+            if key in saved_opts:
+                entry[key] = saved_opts[key]
+        if self.mode is not None:
+            entry["mode"] = self.mode.get()
+        return entry
+
+    def save(self) -> None:
+        self.times.fill_blank()
+        entry = self.edits()
         error = self.ch.validate(entry, self.acc)  # 规则和命令行 set / run 是同一份（taskdef.Choices.validate）
         if error:
             if self.ch.over_total(entry):
@@ -552,11 +595,6 @@ class ChoiceDialog(ReadDialog):
             else:
                 notice(self, "提示", error)
             return
-        for key in ("mode", "filters"):  # 行上点按选的模式、宠物捕捉的筛选不在对话框里，别丢
-            if key in saved_opts:
-                entry[key] = saved_opts[key]
-        if self.mode is not None:
-            entry["mode"] = self.mode.get()
         self.acc.setdefault("options", {})[self.spec.id] = entry
         self.saved = True
         self.accept()

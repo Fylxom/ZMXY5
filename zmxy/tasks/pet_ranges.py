@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import combinations
+from heapq import nlargest
 
 from .. import data, state
 
@@ -67,9 +67,23 @@ FIRST_PERKS = 2  # 刚捕到最多带几个潜能（PetSkillStudy.firstPetPerksP
 
 @data.cached
 def _power_tables() -> tuple[dict, dict[str, object]]:
-    """战力公式要的两样：PowerAttribute 第 2 行的权重、Common 表里的各项资质成长系数。算一种宠物要调几千次 power，只整理一次。"""
+    """战力公式要的两样：PowerAttribute 第 2 行的权重、Common 表里的各项资质成长系数。"""
     index = {k: v for r in state.table_rows("Common") for k, v in r.items() if k.endswith("QualificationIndex")}
     return data.row("PowerAttribute", 2), index
+
+
+def _perk(pk, bone: int) -> tuple[str, int]:
+    """一个潜能（PetPerks 表的行）加在哪一项、加多少；元素抗性不算属性，直接是战力，项名给 ""。"""
+    if pk["attributeT1"] in POWER_KEYS:
+        return pk["attributeT1"], int(pk["attributeV1"] + pk["boneValue"] * bone)
+    weights, lv = _power_tables()[0], int(pk.get("level") or 1)
+    base, each = (int(str(weights[col]).split(";")[lv - 1]) for col in ("resistLevPower", "resistLevPowerIndex"))
+    return "", base + each * bone
+
+
+def _worth(stat: str, amount: int, character) -> float:
+    """某一项属性折成多少战力：先乘性格（只有 BY_CHARACTER 那四项），再乘权重。"""
+    return amount * (1 + (character.get(stat, 0) if stat in BY_CHARACTER else 0)) * _power_tables()[0][stat]
 
 
 def power(row, quals, character, bone: int, perks=(), level: int = 1) -> int:
@@ -79,26 +93,27 @@ def power(row, quals, character, bone: int, perks=(), level: int = 1) -> int:
     潜能 = PetPerks 的 attributeV1 + boneValue × 根骨。战力 = Σ 属性 × PowerAttribute 第 2 行的权重（攻击/防御/暴击/闪避先乘性格），
     四舍五入后再加元素抗性潜能的 resistLevPower + resistLevPowerIndex × 根骨。技能、体质、潜力不算。
     row：Pet 表的行；quals：{hpMax/atk/phyDef/reHP: 资质}；character：PetCharacter 表的行；perks：PetPerks 表的行。"""
-    weights, index = _power_tables()
+    index = _power_tables()[1]
     stats = dict.fromkeys(POWER_KEYS, 0)
     for stat, col in QUALITIES:
         top = int(str(row[col]).split(";")[1])
         stats[stat] = int(row[stat] * quals[stat] // top) + int(quals[stat] * float(index[f"{col[:-13]}QualificationIndex"]) * (level - 1))
     resist = 0
     for pk in perks:
-        kind, lv = pk["attributeT1"], int(pk.get("level") or 1)
-        if kind in stats:
-            stats[kind] += int(pk["attributeV1"] + pk["boneValue"] * bone)
+        stat, amount = _perk(pk, bone)
+        if stat:
+            stats[stat] += amount
         else:
-            resist += int(str(weights["resistLevPower"]).split(";")[lv - 1]) + int(str(weights["resistLevPowerIndex"]).split(";")[lv - 1]) * bone
-    total = sum(stats[k] * (1 + (character.get(k, 0) if k in BY_CHARACTER else 0)) * weights[k] for k in POWER_KEYS)
+            resist += amount
+    total = sum(_worth(k, stats[k], character) for k in POWER_KEYS)
     return int(total + 0.5) + resist
 
 
 @data.cached
 def power_range(mid: int) -> dict[int, tuple[int, int]]:
     """这种宠物刚捕到时战力的 {星级: (最低, 最高)}：最低 = 资质全是最小值、最差的性格、没有潜能；
-    最高 = 资质全是最大值、根骨最高、最好的性格配上最好的 FIRST_PERKS 个不同潜能（穷举）。"""
+    最高 = 资质全是最大值、根骨最高、最好的性格配上最好的 FIRST_PERKS 个不同潜能。
+    各潜能加的战力互不影响，所以每种性格直接取加得最多的几个，不用把各种搭配都算一遍（两种星级要算四千次，三十多毫秒）。"""
     chars = {r["id"]: r for r in state.table_rows("PetCharacter")}
     perks = [r for r in state.table_rows("PetPerks") if r.get("level") == 1]
     out: dict[int, tuple[int, int]] = {}
@@ -109,6 +124,11 @@ def power_range(mid: int) -> dict[int, tuple[int, int]]:
         bone = int(str(row["bone"]).split(";")[1])
         low = min(power(row, {s: v[0] for s, v in span.items()}, c, 1) for c in mine)
         top = {s: v[1] for s, v in span.items()}
-        high = max(power(row, top, c, bone, pair) for c in mine for pair in combinations(perks, FIRST_PERKS))
+
+        def gain(pk, c) -> float:
+            stat, amount = _perk(pk, bone)
+            return _worth(stat, amount, c) if stat else amount
+
+        high = max(power(row, top, c, bone, nlargest(FIRST_PERKS, perks, key=lambda pk: gain(pk, c))) for c in mine)
         out[star] = (low, high)
     return out

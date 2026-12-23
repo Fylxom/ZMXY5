@@ -32,8 +32,10 @@ YUANBAO_MAX = 200  # FreeMazeCommon.yuanbaoDayMax：每日元宝上限（推荐�
 COIN_MAX = 50  # FreeMazeCommon.freeMazeMoneyMax：每日迷宫币上限
 HEAT_MIN = 500  # 迷宫说明：挑战的迷宫热度（挑战总数 inCnt）要达到 500
 PASS_MAX = 0.10  # 通关率要小于 10%
+COIN_EACH = 10  # 掉迷宫币时一个给这么多：只用来估一次打几个
 MAX_PAGES = 4  # 每个榜最多翻几页
 MAX_CHALLENGES = 30  # 一次执行最多打几个（掉落是概率的，不能无限打）
+AHEAD = 6  # 地图一次读后面几个（每天一般打五六个就满了）
 MAX_DRY = 6  # 连续这么多个都没掉奖励就停（多半是推荐榜已经打过、同一迷宫不再给奖励，或今日已满）
 
 
@@ -111,17 +113,25 @@ def route_ok(raw: Any) -> str | None:
     return None if reached & exits else "起点房间无法到达出口"
 
 
-def _board(ctx: TaskContext, rank: int, pages: int) -> list[Mapping[str, Any]]:
-    """一个榜的行（读不到就当空榜，不算错误）。"""
-    out: list[Mapping[str, Any]] = []
-    for page in range(1, pages + 1):
-        try:
-            rows = _rows(ctx.request(R_RANK, {"page": page, "type": rank}))
-        except p.AllianceError:
-            break
-        if not rows:
-            break
-        out += rows
+def _label(maze: tuple[int, int, str]) -> str:
+    uid, pos, name = maze
+    return f"{name}({uid}_{pos})"
+
+
+def _boards(ctx: TaskContext, *wants: tuple[int, int]) -> list[list[Mapping[str, Any]]]:
+    """几个榜的行，顺序同 wants（(榜, 页数)）。所有页一起发（getRank 只是查榜，多读几页没有影响），
+    每个榜照样从第 1 页往后收，遇到空页或被拒的页就到此为止（读不到就当空榜，不算错误）。
+    连接断了、被顶号会抛 AllianceError：一起发时分不清断在哪一页，不能说成“榜里没有”。"""
+    replies = iter(ctx.read_many([(R_RANK, {"page": page, "type": rank}) for rank, pages in wants for page in range(1, pages + 1)]))
+    out: list[list[Mapping[str, Any]]] = []
+    for _, pages in wants:
+        board: list[Mapping[str, Any]] = []
+        for reply in [next(replies) for _ in range(pages)]:
+            rows = [] if isinstance(reply, p.AllianceError) else _rows(reply)
+            if not rows:
+                break
+            board += rows
+        out.append(board)
     return out
 
 
@@ -160,39 +170,36 @@ def _candidates(ctx: TaskContext, me: int, left: Gave) -> list[tuple[int, int, s
                 seen.add((t[0], t[1]))
                 ordered.append(t)
 
-    recommended = _board(ctx, RECOMMEND_RANK, MAX_PAGES)
+    coin_boards = ((STANDARD_RANK, MAX_PAGES), (RANDOM_RANK, 1)) if left.coin else ()
+    recommended, *others = _boards(ctx, (RECOMMEND_RANK, MAX_PAGES), *coin_boards)
     if left.yuanbao:
         add(recommended, lambda row: True)
     if left.coin:
         add(recommended, pays_coin)
-        add(_board(ctx, STANDARD_RANK, MAX_PAGES), pays_coin)
-        add(_board(ctx, RANDOM_RANK, 1), pays_coin)
+        for board in others:
+            add(board, pays_coin)
     return ordered
 
 
-def challenge(ctx: TaskContext, uid: int, pos: int, name: str) -> tuple[tuple[dungeon.Gains, Any] | None, str]:
-    """打一个。返回 ((奖励, 结算响应), 说明)：没开始打（地图读不到/不能通关）→ (None, 原因)；开始后结算失败抛 AllianceError。"""
-    label = f"{name}({uid}_{pos})"
-    try:
-        shown = ctx.request(R_DATA, {"uid": uid, "pos": pos})
-    except p.AllianceError as exc:
-        return None, f"{label} 读取地图失败：{exc}"
+def _closed(shown: Any) -> str | None:
+    """读地图的回复（被拒的是 AllianceError 对象）能不能打：能打返回 None，否则是原因。"""
+    if isinstance(shown, Exception):
+        return f"读取地图失败：{shown}"
     maze = shown.get("data")
     if not isinstance(maze, Mapping):
-        return None, f"{label} 服务器没有返回地图数据"
-    if why := route_ok(maze.get("data")):
-        return None, f"{label} {why}，未挑战"
-    try:
-        ctx.request(R_BEGIN, {"uid": uid, "pos": pos})
-    except p.AllianceError as exc:
-        return None, f"{label} 开始失败：{exc}，未结算"
-    gains = dungeon.Gains()
-    try:
-        response = ctx.request(R_END, END_BODY)
-        gains.add(response, ctx.session.drain_pushes())
-    except p.AllianceError as exc:
-        raise p.AllianceError(f"已开始挑战 {label}，结算失败：{exc}；不重发结算") from exc
-    return (gains, response), label
+        return "服务器没有返回地图数据"
+    why = route_ok(maze.get("data"))
+    return why and f"{why}，未挑战"
+
+
+def challenge(ctx: TaskContext, mazes: list[tuple[int, int, str]]) -> list[tuple[Any, Any]]:
+    """这几个迷宫的开打、结算一起发，返回每个的 (开打, 结算) 应答，被拒的是 AllianceError 对象。
+
+    2026-12-23 账号1 存档1 实测：4 个一起发 0.12 秒（逐个打每个 0.2 秒），每次结算回的都是自己那个迷宫。
+    当时当天的迷宫币已经领满，没看到一起发时怎么给币；够没够只看服务器报的今日已得数，少给了会接着打。
+    """
+    replies = ctx.session.request_mixed([item for uid, pos, _ in mazes for item in ((R_BEGIN, {"uid": uid, "pos": pos}), (R_END, END_BODY))])
+    return list(zip(replies[::2], replies[1::2]))
 
 
 @task(ID, "造梦迷宫", reads={R_RANK, R_DATA}, writes={R_BEGIN, R_END}, recheck=True)
@@ -209,25 +216,41 @@ def run(ctx: TaskContext) -> TaskResult:
     if not targets:
         return TaskResult(ID, SKIPPED, "榜里没有能拿奖励的他人迷宫，不强求")
     total, notes, skipped = dungeon.Gains(), [], 0
-    done = dry = 0
-    for uid, pos, name in targets:
-        if ctx.stopped or done >= MAX_CHALLENGES or dry >= MAX_DRY or not left.coin:  # 迷宫币拿满 50 就停，不再为元宝继续打
+    done = dry = at = 0
+    maps: list[Any] = []  # 和 targets 对齐：已经读回来的地图
+    while left.coin and not notes and not ctx.stopped:  # 迷宫币拿满 50 就停，不再为元宝继续打
+        want = min(-(-left.coin // COIN_EACH), MAX_CHALLENGES - done, MAX_DRY - dry)
+        mazes: list[tuple[int, int, str]] = []
+        while len(mazes) < want and at < len(targets):
+            if at == len(maps):
+                try:
+                    maps += ctx.read_many([(R_DATA, {"uid": uid, "pos": pos}) for uid, pos, _ in targets[at:at + AHEAD]])
+                except p.AllianceError as exc:
+                    notes.append(str(exc))
+                    break
+            if why := _closed(maps[at]):
+                skipped += 1
+                ctx.log(f"造梦迷宫 跳过：{_label(targets[at])} {why}")
+            else:
+                mazes.append(targets[at])
+            at += 1
+        if not mazes or notes:
             break
-        try:
-            outcome, label = challenge(ctx, uid, pos, name)
-        except p.AllianceError as exc:
-            notes.append(str(exc))
-            break
-        if outcome is None:
-            skipped += 1
-            ctx.log(f"造梦迷宫 跳过：{label}")
-            continue
-        gains, response = outcome
-        done += 1
-        dry = 0 if gains.items else dry + 1
-        total.items.update(gains.items)
-        left.take(gains, response)
-        ctx.log(f"造梦迷宫 {done}：{label}" + (dungeon.gain_note(gains) or "（没掉奖励）"))
+        for maze, (begun, ended) in zip(mazes, challenge(ctx, mazes)):
+            if isinstance(begun, Exception):
+                skipped += 1
+                ctx.log(f"造梦迷宫 跳过：{_label(maze)} 开始失败：{begun}")
+                continue
+            if isinstance(ended, Exception):
+                notes.append(f"已开始挑战 {_label(maze)}，结算失败：{ended}；不重发结算")
+                continue
+            gains = dungeon.Gains()
+            gains.add(ended, [])
+            done += 1
+            dry = 0 if gains.items else dry + 1
+            total.items.update(gains.items)
+            left.take(gains, ended)
+            ctx.log(f"造梦迷宫 {done}：{_label(maze)}" + (dungeon.gain_note(gains) or "（没掉奖励）"))
     if not done:
         return TaskResult(ID, BLOCKED, notes[0] if notes else f"没有挑战成功（跳过 {skipped} 个）")
     head = f"挑战 {done} 个" + (f"，跳过 {skipped} 个" if skipped else "")

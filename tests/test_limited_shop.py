@@ -93,7 +93,7 @@ class LimitedShopTests(unittest.TestCase):
         self.assertEqual(result.status, "submitted", result.detail)
         self.assertEqual(conn.bodies("buyGlobalLimitShop"), [{"shopId": 9001, "count": 1}])
         self.assertIn("商品一×1", result.detail)
-        self.assertIn("商品二已达到账号限购", result.detail)
+        self.assertIn("商品二已经买满", result.detail)
 
     def test_missing_stock_blocks_that_item_without_guessing(self):
         def server(route, body):
@@ -141,7 +141,6 @@ class LimitedShopTests(unittest.TestCase):
                 raise TimeoutError("lost response")
             return {"shopId": body["shopId"], "remain": 0}
 
-        from tests.support import Fake
         conn = Fake(server)
         with self.assertRaisesRegex(UncertainOutcome, "法宝洗炼石"):
             run("limited_time_shop", conn, {"spirit": 50000}, now=self.NOW)

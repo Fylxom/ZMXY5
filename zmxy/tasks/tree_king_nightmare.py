@@ -14,7 +14,8 @@ from __future__ import annotations
 
 from .. import data, dungeon, protocol as p, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
-from ..taskdef import RECHECK
+from ..logtext import fought
+from ..taskdef import WITNESS
 
 ID = "tree_king_nightmare"
 R_ID = "scene.copyHandler.getDungeonWingId"
@@ -23,7 +24,6 @@ R_END = "scene.copyHandler.endDungeonWing"
 R_REWARD = "scene.copyHandler.getDungeonWingReward"
 END_BODY = {"win": 0, "maxCombo": 0, "killMonsterCnt": 0, "useMagicWeaponCnt": 0, "useBossCardCnt": 0}
 MAX_RUNS = 2  # 次数输入框的上限
-WITNESS = "n" + RECHECK  # 断点里的见证：开这一场前服务器的剩余次数
 
 
 def bosses() -> dict[int, str]:
@@ -33,7 +33,7 @@ def bosses() -> dict[int, str]:
 def current(ctx: TaskContext) -> tuple[int, int]:
     """(当前妖王编号, 剩余次数)；读不到或不是已知妖王就抛 AllianceError。"""
     response = ctx.request(R_ID, {})
-    mid, left = dungeon._find(response, ("dungeonId", "dungeon_id")), dungeon._find(response, ("cnt",))
+    mid, left = dungeon.find_num(response, ("dungeonId", "dungeon_id")), dungeon.find_num(response, ("cnt",))
     if mid not in bosses():
         raise p.AllianceError(f"{R_ID} 没有返回已知的噩梦天树王关卡（{mid!r}）")
     if left is None or left < 0:
@@ -42,7 +42,7 @@ def current(ctx: TaskContext) -> tuple[int, int]:
 
 
 def run_once(ctx: TaskContext, gains: dungeon.Gains) -> None:
-    """打一次。失败抛 dungeon.Stop；成功返回即已结算。"""
+    """打一次。失败抛 dungeon.Stop；成功返回即已结算。宝箱几个一起领，都领到了才结算（背包满时不结算，不丢宝箱）。"""
     try:
         response = ctx.request(R_BEGIN, {})
     except p.AllianceError as exc:  # 开打被拒：转成停止，前面已结算的场次和奖励照常写进结果
@@ -50,7 +50,8 @@ def run_once(ctx: TaskContext, gains: dungeon.Gains) -> None:
     gains.add(response, ctx.session.drain_pushes())
     drops = response.get("drop")
     if not isinstance(drops, list) or not any(d is not None for d in drops):
-        raise dungeon.Stop("beginDungeonWing 没有返回宝箱掉落数组，未猜测领取序号，未结算")
+        raise dungeon.Stop("宝箱掉落读不懂，没有领也没有结算（beginDungeonWing）")
+    chests = []
     for position, drop in enumerate(drops):
         if drop is None:
             continue
@@ -58,12 +59,12 @@ def run_once(ctx: TaskContext, gains: dungeon.Gains) -> None:
             raise dungeon.Stop(f"drop[{position}] 不是掉落对象，未结算")
         index = state.num(drop["dropIndex"]) if "dropIndex" in drop else position
         if index is None or index < 0:
-            raise dungeon.Stop(f"drop[{position}] 的 dropIndex 无效，未结算")
-        try:
-            claimed = ctx.request(R_REWARD, {"index": index})
-        except p.AllianceError as exc:
-            raise dungeon.Stop(f"宝箱 {position} 领取失败：{exc}；未结算，请先在游戏内核对") from exc
-        gains.add(claimed, ctx.session.drain_pushes())
+            raise dungeon.Stop(f"第 {position} 个宝箱的序号无效，没有结算（dropIndex）")
+        chests.append(index)
+    claimed = ctx.session.request_many(R_REWARD, [{"index": index} for index in chests])
+    gains.add([r for r in claimed if not isinstance(r, Exception)], ctx.session.drain_pushes())
+    if refused := [f"{index}（{r}）" for index, r in zip(chests, claimed) if isinstance(r, Exception)]:
+        raise dungeon.Stop(f"宝箱 {'、'.join(refused)} 没领到；未结算，请先在游戏内核对")
     try:
         gains.add(ctx.request(R_END, END_BODY), ctx.session.drain_pushes())
     except p.AllianceError as exc:
@@ -90,7 +91,7 @@ def run(ctx: TaskContext) -> TaskResult:
     if isinstance(times, TaskResult):
         return times
     if times == 0:
-        return TaskResult(ID, SKIPPED, "次数留空，不执行")
+        return TaskResult(ID, SKIPPED, "次数是 0，不执行")
     try:
         mid, left = current(ctx)
     except p.AllianceError as exc:
@@ -138,7 +139,7 @@ def run(ctx: TaskContext) -> TaskResult:
         done += 1
         ctx.progress["n"] = prior + done
         ctx.log(f"{name} {done}/{left}")
-    note = f"{name} 已结算 ×{done}" + dungeon.gain_note(gains)
+    note = fought(f"{name}×{done}") + dungeon.gain_note(gains)
     if why:
         return TaskResult(ID, BLOCKED, f"{note}；{why}" if done else f"{name}：{why}")
     return TaskResult(ID, SUBMITTED if done else SKIPPED, note if done else "没有可用次数")

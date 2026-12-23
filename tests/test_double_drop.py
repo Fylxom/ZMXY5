@@ -1,13 +1,13 @@
 """双倍掉宝首档与节日 buff；在线福利后续档在所有任务之后领取。全部离线。"""
 
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
 from tests.support import FakeConn, run_daily as run
-from zmxy import core
+from zmxy import core, servertime
 
 COMMIT, HOLIDAY = "scene.questHandler.commitQuest", "scene.activityHandler.getResetActivityReward"
-CN = timezone(timedelta(hours=8))
+CN = servertime.CN
 
 
 def at(month, day):
@@ -93,7 +93,7 @@ class DoubleDropTests(unittest.TestCase):
         self.assertEqual(r.status, "blocked")
         self.assertEqual(conn.routes(), [COMMIT, HOLIDAY])
         self.assertIn("在线福利", r.detail)
-        self.assertIn("已领取 十一手动领取buff", r.detail)
+        self.assertIn("领了 十一手动领取buff", r.detail)
 
     def test_already_claimed_rejection_is_skipped_not_blocked(self):
         conn = FakeConn({HOLIDAY: {"code": 500, "error": "奖励已领取"}})

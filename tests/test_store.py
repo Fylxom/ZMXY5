@@ -1,4 +1,7 @@
+"""设置文件（zmxy/store.py）：读写、加密、账号级任务、定时和按登录名记的表、写错的设置怎么挡。全部离线，用临时文件夹。"""
+
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -6,8 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from tests.support import fake_dpapi
-from zmxy import globalcfg, store, timeplan
+from tests.support import fake_dpapi, with_rows
+from zmxy import data, globalcfg, servertime, store, timeplan
 
 
 class StoreTests(unittest.TestCase):
@@ -144,22 +147,6 @@ class StoreTests(unittest.TestCase):
         s.save_cfg(a, 1)["tasks"].append("cloud_ladder")  # 不锁定：之后手动打开照样保存、执行
         self.assertEqual(s.to_account(a, None, 1).tasks, ("pet_elf", "cloud_ladder"))
 
-    def test_switch_on_reopened_only_reopens_what_ending_closed(self):
-        s = store.Store(self.path)
-        a = {"username": "u", "name": "n"}
-        s.accounts.append(a)
-        s.save_cfg(a, 1).update(tasks=["cloud_ladder", "pet_elf"])
-        s.save_cfg(a, 2).update(tasks=["pet_elf"])  # 用户自己关的云梯
-        self.assertFalse(s.reopen_on(a, 1))  # 默认关
-        s.switch_off(["cloud_ladder"])
-        self.assertEqual(s.switch_on_reopened(["cloud_ladder"]), [])  # 没开“重新开放自动打开”的存档不动
-        s.set_reopen(a, 1, True)
-        s.set_reopen(a, 2, True)
-        self.assertEqual(s.switch_on_reopened(["cloud_ladder", "mid_autumn_bobing"]), ["cloud_ladder"])
-        self.assertEqual([s.save_view(a, 1)["tasks"], s.save_view(a, 2)["tasks"]], [["pet_elf", "cloud_ladder"], ["pet_elf"]])
-        self.assertNotIn(s.ENDED_OFF, s.save_view(a, 1))
-        self.assertEqual(s.switch_on_reopened(["cloud_ladder"]), [])  # 只打开一次
-
     def test_game_tls_matches_old_client(self):
         c = store.Store(self.path).to_account({"username": "u"}).config
         self.assertFalse(c.tls_verify)
@@ -185,6 +172,26 @@ class StoreTests(unittest.TestCase):
         s.save()
         self.assertFalse(self.path.with_suffix(".tmp").exists())
         self.assertEqual(store.Store(self.path).accounts, [{"username": "u"}])
+
+    def test_save_waits_for_another_program_reading_the_file(self):
+        """保存时别的程序正读着设置文件（杀毒、备份、每分钟唤起的定时进程），Windows 不让换文件：等它读完再换，不能报错丢掉这次改动。"""
+        s = store.Store(self.path)
+        s.save()
+        s.accounts.append({"username": "u"})
+        reader = open(self.path, "rb")  # 真的占着：Windows 上直接换会报 PermissionError
+        naps = []
+
+        def nap(seconds):
+            naps.append(seconds)
+            reader.close()
+        with mock.patch.object(store.time, "sleep", nap):
+            s.save()
+        reader.close()
+        self.assertEqual(len(naps), 1 if os.name == "nt" else 0)
+        self.assertEqual(store.Store(self.path).accounts, [{"username": "u"}])
+        with mock.patch.object(store.os, "replace", side_effect=PermissionError(5, "一直占着")), mock.patch.object(store.time, "sleep"), \
+                self.assertRaises(PermissionError):
+            s.save()  # 一直换不上：报错，不能当成存好了
 
     def test_load_and_save_keep_data_as_is(self):
         """读写原样：不在读写时顺手清理旧设置（调试阶段不留迁移代码）。"""
@@ -226,8 +233,23 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(store.Store(self.path).accounts, [{"username": "u"}])  # 短暂占用：再读一次就好
         self.assertEqual(store.Store(self.path.with_name("none.json")).accounts, [])
 
+    def test_unreadable_settings_file_is_kept_aside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_bytes(b'{"accounts": [{"username": "u"')  # 写了一半
+            saved = store.Store(path)
+            self.assertEqual(saved.accounts, [])
+            self.assertEqual(path.with_suffix(".bad").read_bytes(), b'{"accounts": [{"username": "u"')
+            saved.save()  # 之后的保存不影响那份备份
+            self.assertTrue(path.with_suffix(".bad").exists())
 
-@unittest.skipUnless(sys.platform == "win32", "仅 Windows 有 DPAPI")
+    def test_missing_settings_file_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            store.Store(path)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
 class WideTaskTests(unittest.TestCase):
     """账号级任务：按登录账号保存（同账号各存档共用，用户明确要求），存档独立选择，与界面选中的存档无关。"""
 
@@ -308,9 +330,13 @@ class WideTaskTests(unittest.TestCase):
 
 class TimerTests(unittest.TestCase):
     """按开放时段的定时项（globalcfg 存设置、timeplan 管到点）：每个时段只做一次，到点时选中的存档一起排队，账号级任务只选账号。
-    测试用的数据表是 20260928 版：国庆前后通天河每天开放。"""
+    通天河按国庆那几周的表来：每天都开放（平时只有周末）。"""
 
     def setUp(self):
+        first = data.row("Common", 1)["openTimeTongtian"]
+        every_day = with_rows(OpenTime={first + day: {"isOpen": 1, "time": "12:00:00-15:00:00;19:00:00-22:00:00"} for day in range(7)})
+        every_day.start()
+        self.addCleanup(every_day.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.s = store.Store(Path(self.tmp.name) / "settings.json")
@@ -376,8 +402,7 @@ class TimerTests(unittest.TestCase):
         self.assertEqual([t for _s, t in self.at(14, 59, day=9)], [])  # 最后 1 分钟不再开始
 
     def test_open_until_is_end_of_current_window(self):
-        from datetime import datetime, timedelta, timezone
-        cn = timezone(timedelta(hours=8))
+        cn = servertime.CN
         at = lambda h, m: datetime(2026, 10, 1, h, m, tzinfo=cn).timestamp()
         self.assertEqual(timeplan.open_until("tongtian_escort", at(14, 53)), at(15, 0))
         self.assertIsNone(timeplan.open_until("tongtian_escort", at(15, 0)))
@@ -452,6 +477,7 @@ class TimerTests(unittest.TestCase):
 
 
 class RealDpapiTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "仅 Windows 有 DPAPI")
     def test_roundtrip(self):
         sealed = store.seal("真实密码")
         self.assertNotIn("真实密码", sealed)
@@ -499,8 +525,10 @@ def every_table(s):
             "daily_run": {"on": True, "accounts": {"olduser": {"slots": [1]}, "bob": {"slots": [2]}},
                           "retry": {"olduser#1": {"n": 1}, "olduser#": {"n": 1}, "bob#2": {"n": 1}}},
             "pvp_match": {"done": {"day": "d", "full": ["olduser#3", "bob#1"]}},
+            "union_boss": {"seen": {"olduser#1": "t", "bob#1": "t"}, "done": {"olduser#1": "t", "bob#1": "t"}, "fire": ["olduser#1", "bob#1"]},
             "rows": [["olduser", 4], ["bob", 2]]},
         "timer_pending": [{"user": "olduser", "slot": 1, "tid": "x"}, {"user": "bob", "slot": 2, "tid": "y"}],
+        "timer_held": [{"user": "olduser", "slot": 1, "tid": "x"}, {"user": "bob", "slot": 2, "tid": "y"}],
         "dog_pool": {"members": [{"user": "olduser", "slot": 2, "hub": True}, {"user": "bob", "slot": 1, "hub": False}]},
         "ui": {"account": "olduser", "slots": {"olduser": 3, "bob": 1}},
         "phone_export": {"accounts": ["olduser", "bob"]},
@@ -527,7 +555,7 @@ class LoginTablesTests(unittest.TestCase):
     def test_rename_leaves_no_old_name_anywhere(self):
         self.store.rename_login("olduser", "newuser")
         self.assertEqual(mentions(self.store.data, "olduser"), [])
-        self.assertEqual(len(mentions(self.store.data, "newuser")), 15)  # 原来 olduser 的每一处都换成了 newuser，一处不少
+        self.assertEqual(len(mentions(self.store.data, "newuser")), 19)  # 原来 olduser 的每一处都换成了 newuser，一处不少
         self.assertEqual(self.store.data["ui"]["slots"], {"newuser": 3, "bob": 1})
         self.assertEqual(self.store.data["global"]["daily_run"]["retry"], {"newuser#1": {"n": 1}, "newuser#": {"n": 1}, "bob#2": {"n": 1}})
         self.assertEqual(self.store.data["wide"]["bob"]["teacher_teach"]["options"]["teacher_teach"]["student"], "newuser|5")
@@ -540,6 +568,16 @@ class LoginTablesTests(unittest.TestCase):
         self.assertEqual(self.store.data["dog_pool"]["members"], [{"user": "bob", "slot": 1, "hub": False}])
         self.assertNotIn("account", self.store.data["ui"])
         self.assertEqual(self.store.accounts[0]["saves"]["1"]["options"]["teacher_trial_master"], {})  # 选它当徒弟的清掉
+
+    def test_keep_only_drops_everyone_else(self):
+        """手机包用：只留选中的账号，别处按登录名记的都只剩它的——账号列表里早就没有的（ghost）也去掉。"""
+        data = self.store.data
+        data["wide"]["ghost"] = data["account_profiles"]["ghost"] = {"a": 1}
+        mine = mentions({**data, "accounts": data["accounts"][:1]}, "olduser")
+        data["accounts"] = data["accounts"][:1]
+        store.keep_only(data, {"olduser"})
+        self.assertEqual((mentions(data, "bob"), mentions(data, "ghost")), ([], []))
+        self.assertEqual(len(mentions(data, "olduser")), len(mine) - 1)  # 只少了 bob 的设置里选它当徒弟的那处
 
     def test_readding_same_login_starts_clean(self):
         self.store.delete_account(self.store.accounts[0])
@@ -604,8 +642,8 @@ class ValidateTests(unittest.TestCase):
     def test_messages_match_dialog(self):
         v = self.ch.validate
         self.assertIsNone(v({"levels": [1, 2], "times": 9, "pct": 2.5, "n": 3, "fast": True}, {}))
-        self.assertEqual(v({"times": 10}, {}), "每关次数请填 0–9 的整数（0 或留空不执行）")
-        self.assertEqual(v({"times": "abc"}, {}), "每关次数请填 0–9 的整数（0 或留空不执行）")
+        self.assertEqual(v({"times": 10}, {}), "每关次数请填 0–9 的整数（0 = 不执行）")
+        self.assertEqual(v({"times": "abc"}, {}), "每关次数请填 0–9 的整数（0 = 不执行）")
         self.assertEqual(v({"pct": 60}, {}), "目标请填 1–50 的数字，或留空")
         self.assertEqual(v({"n": 2.5}, {}), "层数请填 0–5 的整数，或留空")
         self.assertEqual(v({"n": "x"}, {}), "层数请填 0–5 的整数，或留空")
@@ -629,7 +667,7 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(boats.validate({"a": 4}, {}), "三条船合计最多 5 次")
         spec = core.TaskSpec("t", "测试", lambda ctx: None, modes=(("13", "13"), ("15", "15")), times_max=4)
         self.assertIn("只能是 13 / 15", spec.validate({"mode": "20"}))
-        self.assertEqual(spec.validate({"times": 5}), "次数请填 0–4 的整数（0 或留空不执行）")
+        self.assertEqual(spec.validate({"times": 5}), "次数请填 0–4 的整数（0 = 不执行）")
         self.assertIsNone(spec.validate({"mode": "15", "times": 4}))
 
 

@@ -1,3 +1,5 @@
+"""在线福利：按在线时长逐档领取。全部离线。"""
+
 # 在线福利领取顺序、刷新交接和停止边界的离线回归。
 import threading
 import unittest
@@ -17,6 +19,11 @@ class OnlineWelfareTests(unittest.TestCase):
         self.chain = welfare.reward_chain()
         self.assertIsNotNone(self.first)
         self.assertGreaterEqual(len(self.chain), 2)
+
+    def test_waits_for_other_saves_only_on_open_days(self):
+        """周五、六、日开放：等别的存档做完再登录一次；没开放的日子不为它另外登录。"""
+        wait = core.load_tasks()[welfare.ID].after_saves
+        self.assertEqual([wait(ts(2026, 10, day, 12)) for day in range(1, 8)], [False, True, True, True, False, False, False])  # 10/1 是周四
 
     @staticmethod
     def info(statuses):
@@ -60,6 +67,28 @@ class OnlineWelfareTests(unittest.TestCase):
         self.assertEqual(result.status, core.SUBMITTED)
         self.assertEqual([body["qId"] for body in conn.bodies(quest.R_COMMIT)], order)
         self.assertEqual(reads, list(range(len(order))))
+
+    def test_next_tier_in_the_reply_is_claimed_without_relogin(self):
+        """领奖回复里带着这一档的新状态和新开放的下一档（客户端 commitBack 用的就是它）：只有开头读一次；哪一档回复里没带，才为它重读。"""
+        order = [self.first, *self.chain]
+        for missing, reads in ((None, 1), (order[1], 2)):
+            with self.subTest(missing=missing):
+                status, seen = {self.first: quest.READY}, []
+
+                def commit(body, status=status, missing=missing):
+                    qid = body["qId"]
+                    status[qid] = quest.DONE
+                    new = order[order.index(qid) + 1:][:1]
+                    status.update(dict.fromkeys(new, quest.READY))
+                    if qid == missing:
+                        return {}
+                    return {"quest": {"id": qid, "status": quest.DONE}, "newQuest": [{"id": q, "status": quest.READY} for q in new]}
+
+                ctx, conn = self.context(lambda status=status, seen=seen: seen.append(1) or self.info(status), commit)
+                result = welfare.run(ctx)
+                self.assertEqual(result.status, core.SUBMITTED, result.detail)
+                self.assertEqual([body["qId"] for body in conn.bodies(quest.R_COMMIT)], order)
+                self.assertEqual(len(seen), reads)
 
     def test_session_confirmed_first_is_not_claimed_again(self):
         statuses = {self.first: quest.DOING, self.chain[0]: quest.DOING}
@@ -117,7 +146,7 @@ class OnlineWelfareTests(unittest.TestCase):
         result = welfare.run(ctx)
         self.assertEqual(result.status, core.BLOCKED, result.detail)
         self.assertEqual(conn.bodies(quest.R_COMMIT), [{"qId": self.first}])
-        self.assertIn("已领取 在线福利双倍掉宝率", result.detail)
+        self.assertIn("领了 在线福利双倍掉宝率", result.detail)
         self.assertIn(welfare.reward_name(self.chain[-1]), result.detail)
 
     def test_later_run_claims_remaining_tiers_without_reclaiming_received_tiers(self):

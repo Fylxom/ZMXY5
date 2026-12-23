@@ -1,6 +1,6 @@
 """上古丹方：按表里的配方炼没炼成过的丹方，材料不够开一个灵药材料包，炼完一级升丹炉，领丹方奖励。全部离线。
 
-测试快照里没有这几张表，照 2026-12-14 版真表（cg1_20261214_1）抄。
+用到的表自己带着（活动不开时表里可能没有），照 2026-12-14 版真表（cg1_20261214_1）抄。
 """
 
 import unittest
@@ -129,7 +129,10 @@ class World:
         return None
 
     def go(self, stop=None):
+        self.reads = 0
+
         def read(session):
+            self.reads += 1
             session.info = self.info()
             return session.info
 
@@ -175,7 +178,7 @@ class DanFangTests(unittest.TestCase):
         self.assertEqual(sold, {101048106: 3, 101048111: 2, 101048110: 1})  # 本次炼成的安神丹也卖
         self.assertTrue(all(b["type"] == "item" for b in w.conn.bodies("sellObject")))
         self.assertEqual((w.items[DREG], w.items[101048121]), (4, 5))  # 药渣、别的活动道具不动
-        self.assertIn("已出售", result.detail)
+        self.assertIn("卖了", result.detail)
 
     def test_sells_even_when_nothing_to_brew(self):
         w = World({101048111: 1}, made=tuple(i for i, *_r in STOVES), level=4)
@@ -197,8 +200,19 @@ class DanFangTests(unittest.TestCase):
         w.go()
         self.assertEqual(w.conn.bodies("stoveRefine"), [{"items": recipe(9001005, 0)}])
 
+    def test_does_not_relogin_when_there_is_nothing_to_brew(self):
+        """能炼的都炼成了、或丹炉在升级：不重登，没领的奖励照领、剩的丹照卖；有要炼的才重读背包。"""
+        every = tuple(r["id"] for r in TABLES["Stove"])
+        for extra, reads in (({"made": every, "level": max(lv for _i, _n, lv, _sp, _pn in STOVES)}, 0), ({"until": NOW + 600}, 0), ({}, 1)):
+            with self.subTest(extra=extra):
+                w = World({101048106: 1}, quests={q: 2 for q in TASK_OF.values()}, **extra)
+                result = w.go()
+                self.assertEqual(w.reads, reads, result.detail)
+                self.assertEqual(len(w.conn.bodies("commitQuest")), len(TASK_OF))
+                self.assertEqual([b["id"] for b in w.conn.bodies("sellObject")], ["101048106"])
+
     def test_rereads_fire_before_each_refine(self):
-        w = World(ENOUGH, made=(9001001, 9001002, 9001003), fires=[1, 4, 4])
+        w = World(ENOUGH, made=(9001001, 9001002, 9001003), fires=[0, 1, 4, 4])  # 第一次只是看有没有要炼的
         w.go()
         self.assertEqual(w.conn.bodies("stoveRefine"), [{"items": recipe(9001004, 1)}, {"items": recipe(9001005, 4)}])
 

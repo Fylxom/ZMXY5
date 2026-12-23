@@ -47,7 +47,7 @@ def level_of(types: tuple[int, ...], boss_room: bool, mid: int) -> dungeon.Level
     if (data.row("DungeonHelper", mid) or {}).get("type") == NINE_TOWER_NORMAL:
         route = dungeon.tower_route(mid)
         return dungeon.plain_level(mid, dungeon.SPECIAL, route) if route else None
-    boss = dungeon._boss_room(mid) if boss_room else None
+    boss = dungeon.portal_boss_room(mid) if boss_room else None
     return dungeon.plain_level(mid, dungeon.SPECIAL, (mid, boss) if boss else None)
 
 
@@ -103,7 +103,7 @@ def merged(ctx: TaskContext, mid: int) -> tuple[int, str]:
     lv = level_of(GROUPS[0][2], False, elite)
     if lv is None:
         return normal, "精英关卡读不到"
-    why = dungeon._lock_reason(ctx, lv) or weapon_short(ctx.info, elite)
+    why = dungeon.lock_reason(ctx, lv) or weapon_short(ctx.info, elite)
     return (normal, why) if why else (elite, "")
 
 

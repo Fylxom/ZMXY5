@@ -103,7 +103,7 @@ def run(ctx):
     if goal is None or not 0 <= goal <= MAX_HARVEST:
         return TaskResult(rules.ID, BLOCKED, '刷取次数必须是0–1000000的整数')
     if goal == 0:
-        return TaskResult(rules.ID, SKIPPED, '刷取次数留空，不执行')
+        return TaskResult(rules.ID, SKIPPED, '刷取次数是 0，不执行')
     capture_mid = state.num(ctx.options.get('capture_pet', rules.CAPTURE_PET))
     if capture_mid not in release_guard.CULTIVATION_FAMILIES:
         return TaskResult(rules.ID, BLOCKED, '培养捕捉种类无效，未执行')

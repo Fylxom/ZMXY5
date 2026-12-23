@@ -10,8 +10,9 @@ from collections import namedtuple
 from collections.abc import Mapping
 from datetime import datetime
 
-from ... import data, protocol as p, state
+from ... import data, protocol as p, servertime, state
 from ...core import BLOCKED, SKIPPED, SUBMITTED, TaskResult, UncertainOutcome, task
+from ...logtext import gained
 
 ID = "double11_dog"
 R_DATA = "scene.activityHandler.getDouble11Data"
@@ -78,7 +79,7 @@ def snapshot(ctx):
     counts = {k: state.num(cards.get(k, 0)) for k in cfg.keys}
     if any(n is None or n < 0 for n in counts.values()):
         raise ValueError("服务器狗卡数量异常")
-    return Snapshot(cfg, used, extra, counts, datetime.fromtimestamp(ctx.now, state._CN).date())
+    return Snapshot(cfg, used, extra, counts, datetime.fromtimestamp(ctx.now, servertime.CN).date())
 
 
 def drawn_card(reply, keys):
@@ -120,7 +121,7 @@ def run(ctx):
         labels = {r["consume_subType"]: str(r.get("name") or r["consume_subType"]) for r in state.table_rows("Double11Dog")}
         for _ in range(budget):
             if (ctx.stopped or ctx.winding or not opened(ctx.now)
-                    or datetime.fromtimestamp(ctx.now, state._CN).date() != before.day):
+                    or datetime.fromtimestamp(ctx.now, servertime.CN).date() != before.day):
                 break
             reply = ctx.request(R_DRAW, {})
             try:
@@ -138,6 +139,6 @@ def run(ctx):
         detail = "、".join(f"{name}×{n}" for name, n in got.items())
         status = SUBMITTED if done == budget else BLOCKED if done else SKIPPED
         rest = f"；已停止，还剩{budget - done}次没抽" if done < budget else ""
-        return TaskResult(ID, status, f"已确认免费抽狗卡{done}次" + (f"：{detail}" if detail else "") + rest)
+        return TaskResult(ID, status, f"免费抽了 {done} 次狗卡" + (f"；{gained(detail)}" if detail else "") + rest)
     except (ValueError, data.DataError, p.AllianceError) as exc:
         return TaskResult(ID, BLOCKED, f"抽取狗卡停止：{exc}；已确认{done}次")

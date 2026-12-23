@@ -5,26 +5,24 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import math
 import re
 from typing import Any, Mapping
 
-from . import data
+from . import data, servertime
 
-_CN = timezone(timedelta(hours=8))
 _INT_TEXT = re.compile(r"[+-]?[0-9]+")
 
 
-def _cn_time(timestamp: int | float) -> datetime:
+def cn_time(timestamp: int | float) -> datetime:
     """服务器时间戳 → 不带时区的北京时间（表里的时间都是这样比的）。"""
-    return datetime.fromtimestamp(timestamp, _CN).replace(tzinfo=None)
+    return datetime.fromtimestamp(timestamp, servertime.CN).replace(tzinfo=None)
 
 
 def week_index(now: int | None) -> int:
     """星期序号，周日 = 0（客户端 / 配置表的星期都按这个）；没给服务器时间就用换算出的服务器时钟。"""
-    from . import servertime
-    here = datetime.fromtimestamp(now, _CN) if now is not None else servertime.clock()
+    here = datetime.fromtimestamp(now, servertime.CN) if now is not None else servertime.clock()
     return (here.weekday() + 1) % 7
 
 
@@ -177,12 +175,12 @@ def table_rows(name: str) -> list[Mapping[str, Any]]:
     return [r for r in table(name).values() if isinstance(r, Mapping)]
 
 
-def _activity_end(r: Mapping[str, Any], end_time: Any) -> datetime | None:
+def activity_end(r: Mapping[str, Any], end_time: Any) -> datetime | None:
     """表里的下架时间；传了 end_time（角色自己的结束时间）就用它。"""
     if end_time is None:
-        return _activity_time(r.get("showUnderTime") or r.get("underTime"))
+        return activity_time(r.get("showUnderTime") or r.get("underTime"))
     timestamp = seconds(end_time)
-    return _cn_time(timestamp) if timestamp is not None and timestamp > 0 else None
+    return cn_time(timestamp) if timestamp is not None and timestamp > 0 else None
 
 
 def activity_open(activity_id: Any, now: int | None, *, end_time: Any = None) -> bool:
@@ -194,10 +192,19 @@ def activity_open(activity_id: Any, now: int | None, *, end_time: Any = None) ->
     r = row("Activity", activity_id)
     if not r or now is None:
         return False
-    start = _activity_time(r.get("showShelfTime") or r.get("shelfTime"))
-    end = _activity_end(r, end_time)
-    here = _cn_time(now)
+    start = activity_time(r.get("showShelfTime") or r.get("shelfTime"))
+    end = activity_end(r, end_time)
+    here = cn_time(now)
     return bool(start and end and start <= here <= end)
+
+
+def config_open(config: Mapping[str, Any], now: int | None) -> bool:
+    """活动自己的配置行（里面有 activityId）→ 现在开着没有。表里没有这个活动、读不到表 → False：活动页按未开放处理。"""
+    aid = num(config.get("activityId"))
+    try:
+        return aid is not None and activity_open(aid, now)
+    except data.DataError:
+        return False
 
 
 def activity_ended(activity_id: Any, now: int | None, *, end_time: Any = None) -> bool | None:
@@ -205,8 +212,8 @@ def activity_ended(activity_id: Any, now: int | None, *, end_time: Any = None) -
     r = row("Activity", activity_id)
     if not r or now is None:
         return None
-    end = _activity_end(r, end_time)
-    return None if end is None else _cn_time(now) > end
+    end = activity_end(r, end_time)
+    return None if end is None else cn_time(now) > end
 
 
 # 养成周：四周一轮——装备宝石 → 幻兽法宝 → 灵宠宝石 → 翅膀光环，随每周的游戏更新切换（一般周二早上，有时周三，
@@ -217,7 +224,7 @@ def activity_ended(activity_id: Any, now: int | None, *, end_time: Any = None) -
 GROWTH_WEEKS = ("装备宝石", "幻兽法宝", "灵宠宝石", "翅膀光环")
 
 
-def _activity_time(text: Any) -> datetime | None:
+def activity_time(text: Any) -> datetime | None:
     for fmt in ("%Y/%m/%d-%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(str(text), fmt)
@@ -226,15 +233,31 @@ def _activity_time(text: Any) -> datetime | None:
     return None
 
 
-def _growth_ends(rows: Any = None) -> dict[int, datetime] | None:
-    """四个养成活动各自在表里的下架时间 {第几周: 时间}；凑不齐四个、或最晚的不唯一（说不清是哪一周）→ None。"""
+_local_ends: tuple[list[Any], dict[int, datetime] | None] = ([], None)  # (本地 Activity 表的行, 算出来的结果)
+
+
+def growth_ends(rows: Any = None) -> dict[int, datetime] | None:
+    """四个养成活动各自在表里的下架时间 {第几周: 时间}；凑不齐四个、或最晚的不唯一（说不清是哪一周）→ None。
+    rows 不给 = 本地表：每次刷新界面、每个留次数的任务都要问，行没变就只算一次；换了表就重算。"""
+    global _local_ends
+    if rows is not None:
+        return _ends_in(rows)
+    here = table_rows("Activity")
+    known, ends = _local_ends
+    if known != here:  # 同一张表的行是同一批对象，比起来很快
+        ends = _ends_in(here)
+        _local_ends = (here, ends)
+    return None if ends is None else dict(ends)
+
+
+def _ends_in(rows: Any) -> dict[int, datetime] | None:
     ends: dict[int, datetime] = {}
-    for r in (table_rows("Activity") if rows is None else rows):
+    for r in rows:
         if not isinstance(r, Mapping):
             continue
         name = str(r.get("name") or "")
         if name.endswith("养成") and name[:-2] in GROWTH_WEEKS:
-            end = _activity_time(r.get("underTime"))
+            end = activity_time(r.get("underTime"))
             week = GROWTH_WEEKS.index(name[:-2]) + 1
             if end and (week not in ends or end > ends[week]):
                 ends[week] = end
@@ -247,7 +270,7 @@ def _growth_ends(rows: Any = None) -> dict[int, datetime] | None:
 def growth_table_week(rows: Any = None) -> tuple[int, datetime] | None:
     """一份 Activity 表对应的养成周：（第几周 1–4，这一周在表里的结束时间，北京时间）。认不出来 → None。
     rows 不给就用本地数据表；给的是线上版本解出来的 Activity 行。"""
-    ends = _growth_ends(rows)
+    ends = growth_ends(rows)
     if ends is None:
         return None
     week = max(ends, key=ends.get)
@@ -262,7 +285,7 @@ def growth_now(now: int | float | None, rows: Any = None, live: int | None = Non
     found = growth_table_week(rows)
     if found is None or now is None:
         return None
-    return found[0] if _cn_time(now) <= found[1] else None
+    return found[0] if cn_time(now) <= found[1] else None
 
 
 def growth_second_week(now: int | float | None, rows: Any = None, live: int | None = None) -> int | None:
@@ -271,13 +294,13 @@ def growth_second_week(now: int | float | None, rows: Any = None, live: int | No
     **周一到活动结束**这几天是新的，要趁养成周还开着用掉。这一周的开始 = 表里上一周结束的第二天，
     “第二周” = 开始之后的第一个周一起。过了表里的结束时间：线上确认还是这一周（更新顺延）才算。
     live = 线上现在的养成周（online.growth_week，不知道就不给）：已经不是表里这一周 = 游戏更新过了，不算。"""
-    ends = _growth_ends(rows)
+    ends = growth_ends(rows)
     if ends is None or now is None:
         return None
     week = max(ends, key=ends.get)
     if live is not None and live != week:
         return None
-    here = _cn_time(now)
+    here = cn_time(now)
     if here > ends[week] and live is None:
         return None
     start = (sorted(ends.values())[-2] + timedelta(seconds=1)).date()
@@ -305,7 +328,7 @@ def growth_reserve(now: int | float | None, rows: Any = None, live: int | None =
     week, end = found
     if live is not None and live != week:
         return None
-    days = ((end + timedelta(seconds=1)).date() - _cn_time(now).date()).days
+    days = ((end + timedelta(seconds=1)).date() - cn_time(now).date()).days
     if days >= RESERVE_CAP:
         return None
     return week % len(GROWTH_WEEKS) + 1, RESERVE_CAP - max(days, 0)
@@ -336,7 +359,7 @@ def in_windows(text: Any, now: int | None) -> bool | None:
     """“12:00:00-14:00:00;20:00:00-22:00:00” 这种每日开放时段（北京时间）是否包含服务器时间 now。读不懂或没有时间 → None。"""
     if now is None:
         return None
-    here = datetime.fromtimestamp(now, _CN)
+    here = datetime.fromtimestamp(now, servertime.CN)
     minute = here.hour * 3600 + here.minute * 60 + here.second
     spans = []
     for part in str(text or "").split(";"):

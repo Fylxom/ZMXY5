@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
-from .. import data, protocol as p, state
+from .. import data, protocol as p, servertime, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, UncertainOutcome, task
 
 ID = "limited_time_shop"
@@ -24,7 +24,7 @@ R_BUY = "scene.shopHandler.buyGlobalLimitShop"
 def _date(value: Any) -> datetime | None:
     for fmt in ("%Y/%m/%d-%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
-            return datetime.strptime(str(value), fmt).replace(tzinfo=state._CN)
+            return datetime.strptime(str(value), fmt).replace(tzinfo=servertime.CN)
         except ValueError:
             pass
     return None
@@ -34,7 +34,7 @@ def _active(row: Mapping[str, Any], now: int) -> bool | None:
     preview, shelf, under = (_date(row.get(k)) for k in ("previewTime", "shelfTime", "underTime"))
     if preview is None or shelf is None or under is None:
         return None
-    current = datetime.fromtimestamp(now, state._CN)
+    current = datetime.fromtimestamp(now, servertime.CN)
     return preview <= current and shelf <= current <= under
 
 
@@ -135,7 +135,7 @@ def _purchase_count(row: Mapping[str, Any], live: Mapping[str, Any], info: Mappi
         notes.append(f"{name}的限购状态无法确认，跳过")
         return 0, True
     if maximum <= used:
-        notes.append(f"{name}已达到账号限购")
+        notes.append(f"{name}已经买满")
         return 0, False
     count = min(maximum - used, stock, int(balance // cost))
     if count <= 0:
@@ -186,7 +186,7 @@ def run(ctx: TaskContext) -> TaskResult:
             response = ctx.request(R_BUY, {"shopId": shop_id, "count": count})
         except UncertainOutcome as exc:
             confirmed = "、".join(bought) or "无"
-            raise UncertainOutcome(f"限时抢购：此前已确认完成 {confirmed}；{exc}") from exc
+            raise UncertainOutcome(f"买了 {confirmed}；{exc}") from exc
         except p.AllianceError as exc:
             notes.append(f"{name}购买失败：{exc}；停止后续购买")
             rest = offers[index + 1:]
@@ -198,5 +198,5 @@ def run(ctx: TaskContext) -> TaskResult:
         balance = balance if after is None else min(balance, after)
         bought.append(f"{name}×{count}（{cost * count} 灵魂）")
 
-    detail = "；".join((f"已购买 {len(bought)} 种：" + ("、".join(bought) or "无"), *notes)) + tail
+    detail = "；".join((f"买了 {len(bought)} 种：{'、'.join(bought)}" if bought else "没有买", *notes)) + tail
     return TaskResult(ID, BLOCKED if unsure or partial else SUBMITTED if bought else SKIPPED, detail)

@@ -33,7 +33,7 @@ GROWTH_BOSSES = {
 
 def _level(pair: tuple[int, int], helper_type: int, difficulty: str) -> dungeon.Level | str:
     mid = pair[LEVELS.index(difficulty)]
-    helper, group, lv = state.row("DungeonHelper", mid), quota._helper_group(mid), dungeon.quick_level(mid)
+    helper, group, lv = state.row("DungeonHelper", mid), quota.helper_group(mid), dungeon.quick_level(mid)
     if not helper or state.num(helper.get("type")) != state.num(helper_type) or group is None or set(group[1]) != set(pair) or lv is None:
         return "轮换 Boss 的共享免费次数规则无法确认"
     return lv

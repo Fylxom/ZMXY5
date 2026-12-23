@@ -49,7 +49,8 @@ class Server:
 class ThreeHitTaskTests(unittest.TestCase):
     def setUp(self):
         for target, name, value in ((th, "STEP_DELAY", (0.0, 0.0)), (sv, "WIDE", 3), (sv, "SHORTLIST", 2), (sv, "LOOKAHEAD", 2),
-                                    (sv, "PATHS", 3), (sv, "NEXT_PATHS", 2), (sv, "CHAIN_NODES", 50)):
+                                    (sv, "PATHS", 3), (sv, "NEXT_PATHS", 2), (sv, "CHAIN_NODES", 5), (sv, "NEXT_NODES", 2),
+                                    (sv, "TAIL_SAMPLES", 1)):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -79,7 +80,7 @@ class ThreeHitTaskTests(unittest.TestCase):
         conn = FakeConn({START: {"ballPool": pool}, MOVE: server.move})
         self.run_task(conn, info(count=0))
         first = conn.bodies(MOVE)[0]
-        cells = sv.flatten(pool)
+        cells = flat(pool)
         a = first["oldPos"]["y"] * 9 + first["oldPos"]["x"]
         b = first["newPos"]["y"] * 9 + first["newPos"]["x"]
         cells[a], cells[b] = cells[b], cells[a]
@@ -121,7 +122,7 @@ class ThreeHitTaskTests(unittest.TestCase):
 
     def test_server_log_updates_board_and_reports_first_merges(self):
         known = {r["id"]: 0 for r in ENERGY}
-        cells = sv.flatten(POOL)
+        cells = flat(POOL)
         first = th.apply_log(cells, [{"merge": [{"x": 0, "y": 0, "v": 12}], "new": [{"x": 1, "y": 0, "v": 33}, {"x": 2, "y": 0, "v": 23}]},
                                      {"merge": [{"x": 4, "y": 1, "v": 22}], "new": []}], known)
         self.assertEqual(first, [0])
@@ -259,9 +260,14 @@ class ThreeHitTaskTests(unittest.TestCase):
         self.assertEqual(conn.sent, [(START, {})])
 
 
+def flat(board):
+    """服务器给的三行棋盘 → 求解器用的一整串。"""
+    return [v for row in board for v in row]
+
+
 def cells_of(top, mid, bottom):
     """按屏幕上看的顺序写（上 / 中 / 下），转成服务器坐标（y=0 最下）。"""
-    return sv.flatten([bottom, mid, top])
+    return flat([bottom, mid, top])
 
 
 # 上、中两行交错排，任何一列都不会竖着三连

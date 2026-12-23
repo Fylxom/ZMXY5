@@ -67,7 +67,7 @@ def profile_line(request: Request, uid: int, role: int | None) -> tuple[str, int
 def arena_line(request: Request, rid: str, pet: bool) -> str:
     a = arena.PET_ARENA if pet else arena.ARENA
     try:
-        row = arena._flat(request(a.details, {"targetId": rid}))
+        row = arena.flat_reply(request(a.details, {"targetId": rid}))
     except p.AllianceError as exc:
         return f"{a.title}：查不到（{exc}），可能没报名；执行时会改打榜首"
     if pet:
@@ -92,8 +92,8 @@ def cave_line(request: Request, rid: str) -> str:
     def star(r) -> int:
         return int(state.num(state.find(r, "defensiveLevel", depth=3)) or 0)
     best = max(rows, key=star)  # 和 treasure_cave.target_cave 同一个挑法
-    caves = "，".join(f"{star(r)} 星（挑战码 {r['entityId']}）" + ("← 会打这个" if r is best and len(rows) > 1 else "") for r in rows)
-    return f"藏宝洞：发布了 {len(rows)} 个洞府：{caves}"
+    caves = [f"{star(r)} 星，挑战码 {r['entityId']}" + (" ← 会打这个" if r is best and len(rows) > 1 else "") for r in rows]
+    return "\n".join([f"藏宝洞：发布了 {len(rows)} 个洞府", *caves])
 
 
 def preview(request: Request, task_id: str, uid: int, role: int | None) -> tuple[str, int | None]:

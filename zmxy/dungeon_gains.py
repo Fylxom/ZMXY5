@@ -6,6 +6,7 @@ from collections import Counter
 from typing import Any, Mapping
 
 from . import data, state
+from .logtext import gained
 
 _AMOUNTS = ("spirit", "exp", "petEXP")
 # 资源字段名 → 汇报用中文名：先看这里的人工指定，再查 ObjectType 表（subType → describe），最后查 Prop。键与服务器字段拼写完全一致
@@ -24,7 +25,7 @@ _ID_KEYS = ("itemId", "propId", "goodsId", "subType", "entityId")
 _COUNT_KEYS = ("count", "num", "number")
 
 
-def _find(value: Any, keys: tuple[str, ...]) -> int | None:
+def find_num(value: Any, keys: tuple[str, ...]) -> int | None:
     if isinstance(value, Mapping):
         for key in keys:
             if key in value and (n := state.num(value[key])) is not None:
@@ -35,7 +36,7 @@ def _find(value: Any, keys: tuple[str, ...]) -> int | None:
     else:
         return None
     for child in children:
-        if (n := _find(child, keys)) is not None:
+        if (n := find_num(child, keys)) is not None:
             return n
     return None
 
@@ -83,22 +84,31 @@ def _kind_names() -> dict[str, str]:
     return out
 
 
+def _named(table: str, ident: Any) -> str | None:
+    """这张表里这个编号的名字；没有 = None。名字只用来汇报：表读不了也只是显示编号，不能让已经做完的任务跟着报错。"""
+    try:
+        row = data.row(table, ident)
+    except data.DataError:
+        return None
+    return str(row["name"]) if isinstance(row, Mapping) and row.get("name") else None
+
+
 def _report_name(ident: str) -> tuple[str, bool]:
     """（汇报名, 是不是 buff）：buff 没有数量的说法，不写 ×N。"""
     if ident in RESOURCE_NAMES:
         return RESOURCE_NAMES[ident], ident in BUFF_IDS
     if ident in _kind_names():
         return _kind_names()[ident], False
-    for table in ("Prop", "Rune", "BuffScene"):  # 在线福利、节日手动领取给的是 buff 编号，名字随活动换，所以查表不写死
-        row = data.row(table, ident) if ident.isdigit() else None
-        if isinstance(row, Mapping) and row.get("name"):
-            return str(row["name"]), table == "BuffScene"
-    return ident, False
+    for table in ("Prop", "Rune", "Equipment", "BuffScene"):  # 在线福利、节日手动领取给的是 buff 编号，名字随活动换，所以查表不写死
+        if ident.isdigit() and (name := _named(table, ident)):
+            return name, table == "BuffScene"
+    return f"没名字的道具{ident}" if ident.isdigit() else ident, False
 
 
 class Gains:
     def __init__(self) -> None:
         self.items: Counter = Counter()
+        self.short = 0  # 有几场打到一半背包满了、没捡全（归库腾出地方后接着打的，见 dungeon.run_level）
         self.left = 0  # 按"不拾取" / "只捡强化石"设置留在地上的掉落数
         self.elite_sweep: int | None = None  # 服务器最近一次给出的 everyDaySetting.eliteSweep（今日已得万能强化石）
 
@@ -108,32 +118,28 @@ class Gains:
         if not got:  # 响应没有 give 时才看推送，避免同一奖励算两遍
             _gives(pushes, got)
         self.items.update(got)
-        count = _find(response, ("eliteSweep",))
+        count = find_num(response, ("eliteSweep",))
         if count is None:
-            count = _find(pushes, ("eliteSweep",))
+            count = find_num(pushes, ("eliteSweep",))
         if count is not None and count >= 0:
             self.elite_sweep = count
 
-    def text(self, limit: int = 8) -> str:
+    def text(self) -> str:
+        """全部列出来，多的在前；日志外面只显示前几样，点开看全部（见 logtext）。"""
         shown = []
-        for k, v in self.items.most_common(limit):
+        for k, v in self.items.most_common():
             label, buff = _report_name(k)
             shown.append(label if buff else f"{label}×{v}")
-        more = len(self.items) - limit
-        return "、".join(shown) + (f" 等{len(self.items)}项" if more > 0 else "")
+        return "、".join(shown)
 
 
 def item_name(ident: Any) -> str | None:
-    """物品 / 符文编号 → 名字；表里都没有 → None。"""
+    """物品 / 符文 / 装备（兽魂、锋魂这些在装备表里）编号 → 名字；表里都没有 → None。"""
     if not str(ident).isdigit():
         return None
-    for table in ("Prop", "Rune"):
-        row = data.row(table, ident)
-        if isinstance(row, Mapping) and row.get("name"):
-            return str(row["name"])
-    return None
+    return next((name for table in ("Prop", "Rune", "Equipment") if (name := _named(table, ident))), None)
 
 
 def gain_note(gains: Gains) -> str:
-    """汇报用：有奖励时返回 "；获得 …"，否则空串。"""
-    return f"；获得 {gains.text()}" if gains.items else ""
+    """汇报用：有奖励时返回 "；获得 …"，否则空串；有几场背包满没捡全也说一声。"""
+    return (f"；{gained(gains.text())}" if gains.items else "") + (f"；{gains.short} 场背包满了没捡全，归库后接着打的" if gains.short else "")

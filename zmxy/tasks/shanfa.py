@@ -39,7 +39,7 @@ def top_uid(rows) -> str | None:
 def run(ctx: TaskContext) -> TaskResult:
     left = free_remaining(ctx.info)
     if left is None:
-        return TaskResult(ID, BLOCKED, "无法确认今日免费点赞次数，未发送请求")
+        return TaskResult(ID, BLOCKED, "无法确认今日免费点赞次数，没有执行")
     if left <= 0:
         return TaskResult(ID, SKIPPED, "今日免费点赞次数已用完")
     uid = top_uid(ctx.request(ROUTE_RANK, {"type": RANK_TYPE, "page": 1, "index": 0}).get("rows"))
@@ -50,7 +50,7 @@ def run(ctx: TaskContext) -> TaskResult:
     try:
         resp = ctx.request(ROUTE_LIKE, {"uid": uid, "type": LIKE_TYPE})
     except p.AllianceError as exc:
-        return TaskResult(ID, BLOCKED, f"点赞榜首 UID={uid} 失败：{exc}")
+        return TaskResult(ID, BLOCKED, f"点赞榜首失败：{exc}（UID {uid}）")
     gains = dungeon.Gains()
     gains.add(resp, ctx.session.drain_pushes())
-    return TaskResult(ID, SUBMITTED, f"已点赞榜首 UID={uid}{dungeon.gain_note(gains)}")
+    return TaskResult(ID, SUBMITTED, f"已点赞榜首（UID {uid}）{dungeon.gain_note(gains)}")

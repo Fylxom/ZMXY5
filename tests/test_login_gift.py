@@ -1,16 +1,16 @@
 """登录有礼（15 天签到）。全部离线。"""
 
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from unittest import mock
 
-from zmxy import state
+from zmxy import servertime, state
 from zmxy.core import UncertainOutcome
 from zmxy.tasks import login_gift
 from tests.support import FakeConn, run_daily as run
 
 CLAIM = "scene.activityHandler.getSummerLoginRewards"
-NOW = int(datetime(2026, 10, 5, 12, tzinfo=timezone(timedelta(hours=8))).timestamp())
+NOW = int(datetime(2026, 10, 5, 12, tzinfo=servertime.CN).timestamp())
 AID = "2042"
 
 
@@ -56,12 +56,12 @@ class LoginGiftTests(unittest.TestCase):
         r = go(conn, info(3))
         self.assertEqual((r.status, conn.sent), ("submitted", [(CLAIM, {})]))
         self.assertEqual(r.profile, {login_gift.END: False})
-        self.assertIn("免费奖励 ×3", r.detail)
+        self.assertIn("领了 3 个免费奖励", r.detail)
 
     def test_premium_account_counts_both_levels(self):
         conn = FakeConn({CLAIM: {}})
         r = go(conn, info(3, zhizun=1))
-        self.assertIn("高级+免费奖励 ×6", r.detail)
+        self.assertIn("领了 6 个高级+免费奖励", r.detail)
 
     def test_already_claimed_is_skipped_without_request(self):
         conn = FakeConn()

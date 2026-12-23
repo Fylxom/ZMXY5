@@ -1,9 +1,11 @@
-"""本机控制接口：python -m zmxy.cli ↔ 主程序 mainwin/control.py。全部离线（只连 127.0.0.1）。"""
+"""本机控制接口：python -m zmxy.cli ↔ 主程序 mainwin/control/。全部离线（只连 127.0.0.1）。"""
 
 import copy
+import io
 import json
 import os
 import queue
+import re
 import socket
 import tempfile
 import threading
@@ -17,9 +19,10 @@ from zmxy import core, cli, store, timerlog
 
 try:
     from PySide6.QtWidgets import QApplication
-    from zmxy import gui
 except ImportError:  # pragma: no cover
     QApplication = None
+else:
+    from zmxy import gui
 
 
 class ParseTests(unittest.TestCase):
@@ -72,9 +75,18 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(req.call_args.args, (cmd, args), argv)
 
 
+    def test_every_command_is_documented(self):
+        """新加的命令要写进 cli.py 开头的说明（就是 --help）和 skills/zmxy-cli/SKILL.md 的命令表；说明里也不能留着没有的命令。"""
+        text = cli.__doc__.split("命令：", 1)[1]
+        listed = {name for line in re.findall(r"^  (\w[\w|]*)", text, re.M) for name in line.split("|")}
+        self.assertEqual(listed, {*cli.COMMANDS, "list"})
+        skill = (Path(__file__).parents[1] / "skills/zmxy-cli/SKILL.md").read_text(encoding="utf-8")
+        table = "\n".join(line for line in skill.splitlines() if line.startswith("| "))
+        self.assertEqual([name for name in cli.COMMANDS if not re.search(rf"`{name}\b", table)], [])
+
     def test_bad_counts_and_unreadable_reply(self):
         """条数写错直接报错；主程序回的不是 JSON：回一条中文错误，不抛 Python 异常。"""
-        for argv in (["timer", "log", "abc"], ["timer", "log", "0"], ["log", "0"], ["log", "--history", "--full"]):
+        for argv in (["timer", "log", "abc"], ["timer", "log", "0"], ["log", "0"]):
             with self.subTest(argv=argv), mock.patch.object(cli, "request") as req, mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 cli.main(argv)
             req.assert_not_called()
@@ -91,6 +103,16 @@ class ParseTests(unittest.TestCase):
                 mock.patch.object(cli, "launch", return_value="已打开主程序窗口"), mock.patch("builtins.print") as said:
             self.assertEqual(cli.main(["--raw", "open"]), 0)
         self.assertEqual(json.loads(said.call_args.args[0]), {"result": "已打开主程序窗口", "end": True})
+
+
+    def test_raw_output_has_no_control_characters(self):
+        """昵称里藏的终端指令，--raw 也不能原样打出去；JSON 读回来还是原来的字。"""
+        got = {"result": "昵\x9b31m称\x1b]0;x\x07\x7f", "end": True}
+        with mock.patch.object(cli, "request", return_value=iter([got])), mock.patch("builtins.print") as said:
+            self.assertEqual(cli.main(["--raw", "status"]), 0)
+        line = said.call_args.args[0]
+        self.assertNotRegex(line, r"[\x00-\x1f\x7f-\x9f]")
+        self.assertEqual(json.loads(line), got)
 
 
 class StartTests(unittest.TestCase):
@@ -112,6 +134,41 @@ class StartTests(unittest.TestCase):
         self.assertEqual(cli.running(), os.name == "nt")
         self.lock.write_text("999999999\npython\n", encoding="utf-8")
         self.assertFalse(cli.running())
+
+    def test_names_cannot_send_commands_to_the_terminal(self):
+        """昵称里藏的终端指令（这里是改剪贴板、改标题）打印前去掉；换行和制表符留着。"""
+        name = "甲\x1b]52;c;ZXZpbA==\x07乙\x9b31m\r"
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            cli.human("uid", {"result": f"{name}\n\t第二行"})
+            cli.human("accounts", {"accounts": [{"name": name, "saves": [1], "busy": False}]})
+            cli.human("log", {"rows": [["10:00", name, name, "submitted", name]], "trails": [[["10:00", name]]]})
+        self.assertEqual(set(re.findall(r"[\x00-\x1f\x7f-\x9f]", out.getvalue())), {"\n", "\t"})
+        self.assertIn("甲]52;c;ZXZpbA==乙31m\n\t第二行", out.getvalue())
+
+    def test_token_is_not_sent_to_whoever_took_over_the_port(self):
+        """主程序崩溃后留下的端口可能已经是别的程序的：记的进程不在了就不连；正常退出时把文件删掉。"""
+        with socket.create_server(("127.0.0.1", 0)) as other:
+            port = other.getsockname()[1]
+            cli.publish(port, "secret", 4294967292)  # 没有这个进程
+            if os.name == "nt":
+                with self.assertRaises(cli.NotReachable):
+                    cli._connect()
+            cli.publish(port, "secret", os.getpid())
+            sock, token = cli._connect()
+            sock.close()
+            self.assertEqual(token, "secret")
+            if os.name == "nt":
+                info = json.loads(cli.controller_path().read_text(encoding="utf-8"))
+                for changed in ({"born": info["born"] - 1}, {"pid": 4}):  # 进程号被后来的程序重用了 / 成了系统的
+                    cli.controller_path().write_text(json.dumps({**info, **changed}), encoding="utf-8")
+                    with self.assertRaises(cli.NotReachable):
+                        cli._connect()
+                cli.publish(port, "secret", os.getpid())
+        cli.unpublish(os.getpid() + 1)  # 别的进程（重启后的新主程序）写的不删
+        self.assertTrue(cli.controller_path().exists())
+        cli.unpublish(os.getpid())
+        self.assertFalse(cli.controller_path().exists())
+        cli.unpublish(os.getpid())  # 已经没有了也不报错
 
     def test_launches_only_when_not_running(self):
         with mock.patch.object(cli, "running", return_value=False), mock.patch.object(cli, "launch", return_value="已自动打开") as launch, \
@@ -163,11 +220,12 @@ class StartTests(unittest.TestCase):
         import zipfile
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
         import build
+        from zmxy import phonepack
         with zipfile.ZipFile(build.ship_skill(Path(self.tmp.name))) as z:
             text = "".join(z.read(n).decode("utf-8") for n in z.namelist())
         self.assertIn("ZMXY5.exe cli run", text)
         self.assertNotIn("python -m zmxy", text)
-        self.assertIsNone(build.LEAKS.search(text))
+        self.assertIsNone(phonepack.LEAKS.search(text))
 
     def test_control_run_skips_the_timer_gate(self):
         from zmxy import entry
@@ -189,9 +247,9 @@ class ControlTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
-        from zmxy import run
+        from zmxy import phonepack
         for obj, name, value in ((cli, "controller_path", root / "controller.json"), (timerlog, "path", root / "timer_log.txt"),
-                                 (timerlog, "run_path", root / "run_log.txt"), (run, "downloads_dir", root)):  # 手机包默认位置也不碰真的“下载”
+                                 (phonepack, "downloads_dir", root)):  # 手机包默认位置也不碰真的“下载”
             patch = mock.patch.object(obj, name, return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -211,7 +269,7 @@ class ControlTests(unittest.TestCase):
             try:
                 kind, data = self.win.events.get_nowait()
             except queue.Empty:
-                time.sleep(0.005)
+                time.sleep(0.001)
             else:
                 getattr(self.win, f"_on_{kind}")(data)
 
@@ -227,7 +285,7 @@ class ControlTests(unittest.TestCase):
     def test_run_sets_options_runs_only_that_task_and_streams(self):
         ran = []
 
-        def batch(accounts, *, emit, stop):
+        def batch(accounts, *, emit, stop, **_):
             ran.extend(accounts)
             emit(accounts[0], core.TaskResult("union_boss", core.PROGRESS, "等待开战"))
             emit(accounts[0], core.TaskResult("union_boss", core.SUBMITTED, "已到目标 8%"))
@@ -246,7 +304,7 @@ class ControlTests(unittest.TestCase):
         self.store.save_cfg(self.store.accounts[0], 3)["tasks"] = []
         ran = []
 
-        def batch(accounts, *, emit, stop):
+        def batch(accounts, *, emit, stop, **_):
             ran.extend(accounts)
             return {}
 
@@ -303,6 +361,22 @@ class ControlTests(unittest.TestCase):
     def test_wrong_token_is_refused(self):
         sock = self.raw(b'{"token": "x", "cmd": "status"}\n')
         self.assertEqual(self.read_line(sock)["error"], "口令不对")
+        sock = self.raw('{"token": "口令", "cmd": "status"}\n'.encode())  # 有中文的口令也要正常回，不能抛错后一直挂着
+        self.assertEqual(self.read_line(sock)["error"], "口令不对")
+
+    def test_silent_connection_is_dropped_but_a_known_one_stays(self):
+        """连上来不说话的断开，不然后台打开的主程序一直退不出；发过口令、在等结果的不断。"""
+        token = json.loads(cli.controller_path().read_text(encoding="utf-8"))["token"]
+        with mock.patch("zmxy.mainwin.control.base.TOKEN_WAIT", 0.05):
+            watching = self.raw(json.dumps({"token": token, "cmd": "watch"}).encode() + b"\n")
+            self.assertIn("开始推送", self.read_line(watching)["result"])
+            self.raw(b"")
+            self.pump(lambda: len(self.win._ctl_socks) < 2)
+            self.pump(lambda: len(self.win._ctl_socks) > 1)
+        self.pump(lambda: True, 0.1)
+        self.assertEqual(len(self.win._ctl_socks), 1)
+        self.win._add_log("账号1 · 存档 2", "联盟Boss", "info", "还连着")
+        self.assertEqual(self.read_line(watching)["row"][4], "还连着")
 
     def test_watch_pushes_new_log_rows_and_log_reads_back(self):
         token = json.loads(cli.controller_path().read_text(encoding="utf-8"))["token"]
@@ -314,25 +388,47 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(rows[-1][4], "测试一行")
 
     def test_log_filters_by_task_and_returns_full_trail(self):
-        self.win._add_log("账号1 · 存档 2", "灵宠乱斗", "progress", "第 1 局")
-        self.win._add_log("账号1 · 存档 2", "灵宠乱斗", "submitted", "打了 1 场")
+        self.win.table.put("账号1 · 存档 2", "灵宠乱斗", "progress", "第 1 局")
+        self.win.table.put("账号1 · 存档 2", "灵宠乱斗", "submitted", "打了 1 场")
         self.win._add_log("账号1 · 存档 2", "联盟Boss", "info", "别的")
         got = self.call("log", {"n": 5, "task": "灵宠乱斗", "full": True})[-1]
         self.assertTrue(all(r[2] == "灵宠乱斗" for r in got["rows"]))
         self.assertEqual(len(got["trails"]), len(got["rows"]))
-        self.assertIn("打了 1 场", got["trails"][-1])
+        self.assertEqual([text for _stamp, text in got["trails"][-1]], ["第 1 局"])
         self.assertNotIn("trails", self.call("log", {"n": 5})[-1])
 
     def test_log_rows_saved_to_disk_and_history_reads_back(self):
-        self.win._add_log("账号1 · 存档 2", "联盟Boss", "progress", "第 1 轮\n打了 3 下")
+        self.win._add_log("账号1 · 存档 2", "联盟Boss", "blocked", "第 1 轮\n打了 3 下")
+        self.win._add_log("账号10 · 存档 1", "签到", "submitted", "签到成功")
         page = self.win.log_page_path()
         self.assertEqual(page.parent, self.store.path.parent)  # 跟着设置文件走：测试不碰真的记录
-        self.assertIn("第 1 轮 打了 3 下", page.read_text(encoding="utf-8"))
+        self.assertIn("第 1 轮；打了 3 下", page.read_text(encoding="utf-8"))
         self.win.table.clear()  # “清空”只清界面
-        self.assertIn("第 1 轮", self.call("log", {"n": 5, "history": True})[-1]["result"])
-        self.win.open_log_history()
-        self.assertIn("联盟Boss", self.win.log_history_win.text.toPlainText())
-        self.win.log_history_win.close()
+        history = lambda **args: [r[2:] for r in self.call("log", {"n": 5, "history": True, **args})[-1].get("rows", ())]
+        boss, sign = ["联盟Boss", "blocked", "第 1 轮；打了 3 下"], ["签到", "submitted", "签到成功"]
+        self.assertEqual(history(), [boss, sign])
+        self.assertEqual(history(account="账号1"), [boss])
+        self.assertEqual(history(task="签到"), [sign])
+        self.assertEqual(history(bad=True), [boss])
+        self.assertEqual(self.call("log", {"n": 5, "history": True, "task": "没有这个"})[-1]["result"], "还没有日志记录")
+        from zmxy.logtable import LogTable
+        with mock.patch("zmxy.widgets.Dialog.run", autospec=True) as run:
+            self.win.open_log_history()
+        table = run.call_args.args[0].findChild(LogTable)
+        self.assertEqual([table.rows[i][2] for i in table.view], ["", "联盟Boss", "签到"])  # 第一行是日期
+
+    def test_task_results_reach_history_and_watch(self):
+        """以前只有“执行开始”“结束”这些说明进历史和 watch，任务结果一条都没有。进度不落盘。"""
+        token = json.loads(cli.controller_path().read_text(encoding="utf-8"))["token"]
+        sock = self.raw(json.dumps({"token": token, "cmd": "watch"}).encode() + b"\n")
+        self.read_line(sock)
+        who = self.store.to_account(self.store.accounts[0], None, 2)
+        self.win._on_result((who, core.TaskResult("dungeon_main", core.PROGRESS, "第 1 关")))
+        for text, new in (("打了 花果山×1", "打了 花果山×1"), ("打了 花果山×1；领了宝箱", "领了宝箱")):
+            self.win._on_result((who, core.TaskResult("dungeon_main", core.SUBMITTED, text)))
+            self.assertEqual(self.read_line(sock)["row"][3:], ["submitted", new])
+        rows = self.call("log", {"n": 9, "history": True})[-1]["rows"]
+        self.assertEqual([r[4] for r in rows], ["打了 花果山×1", "领了宝箱"])  # 收尾的补充只记新增的一段
 
     def test_log_account_filter_is_exact(self):
         self.win._add_log("账号10 · 存档 1", "联盟Boss", "info", "别的号")
@@ -348,11 +444,18 @@ class ControlTests(unittest.TestCase):
             quit_.assert_not_called()
             self.call("status")
             self.win._ctl_until = 0.0  # 闲置够久了
+            for line in (b"", b'{"token": "x", "cmd": "status"}\n'):  # 没发对口令的：连着、断开都不算在用
+                sock = self.raw(line)
+                self.pump(lambda: not self.win._ctl_socks)
+                self.assertFalse(self.win._ctl_holding())
+                sock.close()
+                self.pump(lambda: bool(self.win._ctl_socks))
+                self.assertFalse(self.win._ctl_holding())
             self.win._pump()
         quit_.assert_called_once_with()
 
     def test_open_shows_window_of_background_instance(self):
-        with mock.patch("zmxy.mainwin.control.bring_front") as front, mock.patch.object(self.win, "_sync_schedule"):
+        with mock.patch("zmxy.mainwin.control.base.bring_front") as front, mock.patch.object(self.win, "_sync_schedule"):
             self.assertIn("显示", self.call("open")[-1]["result"])
         front.assert_called_once_with(self.win)
         self.assertFalse(self.win.background)
@@ -398,7 +501,7 @@ class ControlTests(unittest.TestCase):
         read = {"ten_jue": 2, "star_maze": 0, last_rewards.ID: ("都已领取", False, {}, 1)}
         ran = []
 
-        def batch(accounts, *, emit, stop):
+        def batch(accounts, *, emit, stop, **_):
             ran.extend(accounts)
             return {}
 
@@ -441,6 +544,7 @@ class ControlTests(unittest.TestCase):
         cfg = self.store.data["global"]["weekly_run"]
         self.assertEqual((cfg["on"], cfg["at"], cfg["weekdays"], cfg["growth"]), (True, "07:30", [1, 3], True))
         self.assertTrue(out["timer"]["on"])
+        self.assertEqual(out["timer"]["when"], "周二、周四 07:30，按养成周留次数")  # 和定时页外面写的一样
         self.assertIn("不选星期", self.call("timer", {"action": "set", "item": "日常和活动", "set": {"weekdays": [1]}})[-1]["error"])
         self.call("timer", {"action": "tick", "item": "周常", "account": "账号1", "slot": 2, "on": True})
         from zmxy import globalcfg
@@ -454,6 +558,9 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(self.store.data["ui"]["reserve"])
         self.assertTrue(self.store.data["update"]["preview"])
         self.assertIn("table_restart = 开", out[-1]["result"])  # 没存过 = 开
+        self.assertIn("jump = 开", out[-1]["result"])
+        self.call("pref", {"set": {"jump": False}})
+        self.assertIs(self.store.data["ui"]["jump"], False)
         self.call("pref", {"set": {"table_restart": False}})
         self.assertFalse(self.store.data["update"]["table_restart"])
         self.assertIn("能改的", self.call("pref", {"set": {"x": True}})[-1]["error"])
@@ -461,9 +568,9 @@ class ControlTests(unittest.TestCase):
         sv = self.store.save_view(self.store.accounts[0], 2)
         self.assertEqual((sv["no_pickup"], sv["tidy"]), (["spirit", "exp"], {"on": True, "every": 3}))
         self.assertIn("每 3 个任务", out[-1]["result"])
-        out = self.call("slotcfg", {"account": "账号1", "slot": 2, "set": {"reopen": True}})  # 重新开放自动打开：按存档
+        out = self.call("slotcfg", {"account": "账号1", "slot": 2, "set": {"reopen": True}})  # 自动打开活动：按存档
         self.assertEqual((self.store.reopen_on(self.store.accounts[0], 2), self.store.reopen_on(self.store.accounts[0], 3)), (True, False))
-        self.assertIn("重新开放自动打开（活动页）：开", out[-1]["result"])
+        self.assertIn("自动打开活动（活动页）：开", out[-1]["result"])
         self.assertIn("能改的", self.call("pref", {"set": {"reopen": True}})[-1]["error"])  # 不再是全局开关
 
     def test_account_add_edit_reset_delete(self):
@@ -481,10 +588,10 @@ class ControlTests(unittest.TestCase):
         self.assertEqual([a["username"] for a in self.store.accounts], ["u1"])
 
     def test_phone_export_writes_pack(self):
-        from zmxy import run
+        from zmxy import phonepack
         target = Path(self.tmp.name) / "phone.zip"
-        with mock.patch.object(run, "pack_target", return_value=target), \
-                mock.patch.object(run, "write_pack", side_effect=lambda t, s: (t.write_bytes(b"z"), 1048576)[1]) as write:
+        with mock.patch.object(phonepack, "pack_target", return_value=target), \
+                mock.patch.object(phonepack, "write_pack", side_effect=lambda t, s: (t.write_bytes(b"z"), 1048576)[1]) as write:
             out = self.call("phone", {"accounts": ["账号1"]})
         self.assertIn("已导出 1 个账号", out[-1]["result"])
         self.assertEqual([a["name"] for a in write.call_args.args[1]["accounts"]], ["账号1"])
@@ -529,7 +636,7 @@ class ControlTests(unittest.TestCase):
                                                   Page("法宝", [Group("全部", [Item("葫芦")])])], query="查询 123")
         settings = Path(self.tmp.name) / "settings.json"
 
-        def batch(accounts, *, emit, stop):
+        def batch(accounts, *, emit, stop, **_):
             emit(accounts[0], core.TaskResult("uid_lookup", core.SUBMITTED, "查到了", popup={"title": "UID资料查询 · 123", "sheet": sheet}))
             return {}
 
@@ -554,7 +661,7 @@ class ControlTests(unittest.TestCase):
         while th.is_alive() and time.monotonic() < end:
             self.app.processEvents()
             self.win._pump()
-            time.sleep(0.005)
+            time.sleep(0.001)
         th.join(1)
         self.assertTrue(out and out[-1].get("end"), out)
         return out
@@ -581,7 +688,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(wcfg["record"], 1)
 
     def test_wide_task_with_multi_slots_shows_and_reads_real_slot(self):
-        """账号级任务开着“多存档”（按星期换）：显示 / 读取都用今天真正执行的存档；命令行指定存档 = 关掉多存档、固定这个（和定时表打勾一样）。"""
+        """账号级任务开着“多存档”（按星期换）：显示 / 读取都用今天真正执行的存档；命令行指定存档 = 关掉多存档、固定这个（和定时页点存档号一样）。"""
         acc = self.store.accounts[0]
         wcfg = self.store.wide_cfg("u1", "tongtian_consult")
         wcfg.update(on=True, record=1, multi=True, week=[3] * 7)
@@ -646,7 +753,7 @@ class ControlTests(unittest.TestCase):
         acc = self.store.accounts[0]
         for label in ("改过的名字", "甲 · 账号级"):
             with self.subTest(label=label):
-                def batch(accounts, *, emit, stop):
+                def batch(accounts, *, emit, stop, **_):
                     self.store.write_account(acc, {"name": label})  # 执行中改备注名
                     emit(accounts[0], core.TaskResult("uid_lookup", core.SUBMITTED, "查到了", profile={"seen": label}))
                     return {}
@@ -675,7 +782,7 @@ class ControlTests(unittest.TestCase):
         self.store.save_cfg(self.store.accounts[0], 2)["tasks"] = ["fulushou"]
         ran = []
 
-        def batch(accounts, *, emit, stop):
+        def batch(accounts, *, emit, stop, **_):
             ran.extend(accounts)
             return {}
 
@@ -697,9 +804,9 @@ class ControlTests(unittest.TestCase):
 
     def test_phone_packs_moved_are_still_deleted(self):
         """换过导出位置：旧包认得出、删得掉；删要 --yes。"""
-        from zmxy import run
+        from zmxy import phonepack
         root = Path(self.tmp.name)
-        with mock.patch.object(run, "write_pack", side_effect=lambda t, s: (t.write_bytes(b"z"), 1)[1]):
+        with mock.patch.object(phonepack, "write_pack", side_effect=lambda t, s: (t.write_bytes(b"z"), 1)[1]):
             self.call("phone", {"accounts": ["账号1"]})  # 默认（测试里“下载”= 临时文件夹）
             for th in self.win._phone_threads:
                 th.join(2)
@@ -708,7 +815,7 @@ class ControlTests(unittest.TestCase):
             self.call("phone", {"accounts": ["账号1"], "dir": str(other)})
         for th in self.win._phone_threads:
             th.join(2)
-        old, new = root / run.PACK_NAME, other / run.PACK_NAME
+        old, new = root / phonepack.PACK_NAME, other / phonepack.PACK_NAME
         self.assertTrue(old.exists() and new.exists())
         other_tmp = new.with_name(new.name + ".tmp")
         other_tmp.write_bytes(b"half")
@@ -721,14 +828,14 @@ class ControlTests(unittest.TestCase):
         self.assertIn("没有", self.call("phone", {"action": "delete", "yes": True})[-1]["result"])
 
     def test_phone_failure_leaves_no_temp(self):
-        from zmxy import run
-        target = Path(self.tmp.name) / run.PACK_NAME
+        from zmxy import phonepack
+        target = Path(self.tmp.name) / phonepack.PACK_NAME
 
         def broken(t, s):
             t.with_name(t.name + ".tmp").write_bytes(b"half")  # 当成 write_pack 自己没来得及删
             raise OSError("磁盘满了")
 
-        with mock.patch.object(run, "write_pack", side_effect=broken):
+        with mock.patch.object(phonepack, "write_pack", side_effect=broken):
             self.assertIn("磁盘满了", self.call("phone", {"accounts": ["账号1"]})[-1]["error"])
         self.assertFalse(target.with_name(target.name + ".tmp").exists())
 

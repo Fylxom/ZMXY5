@@ -1,3 +1,5 @@
+"""Boss 战的出招：判定框合并、一下多少伤害、冷却和蓝量、大招后的安排（用数据表里的技能）。全部离线。"""
+
 import unittest
 
 from zmxy import combo

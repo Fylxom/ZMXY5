@@ -22,8 +22,8 @@ from .events import danfang  # noqa: F401
 from .events import pet_cup_guess  # noqa: F401
 from . import (  # noqa: F401
     chapter_role, login_gift, limited_quest, dragon_treasure, relic_treasure, ancient, demon_tower, last_rewards,
-    tree_king_nightmare, star_maze, time_boat, limited_shop, speed_develop, tongtian, tongtian_escort, ten_jue,
-    teacher_trial, pet_brawl, pet_brawl_pve, pvp_match, pet_catch,
+    tree_king_nightmare, star_maze, time_boat, time_boat_auto, limited_shop, speed_develop, tongtian, tongtian_escort, ten_jue,
+    teacher_trial, pet_brawl, pet_brawl_pve, pvp_match, star_seal, pet_catch,
 )
 from .pet_cultivation import task  # noqa: F401
 from . import (  # noqa: F401

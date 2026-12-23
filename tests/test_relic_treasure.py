@@ -149,8 +149,7 @@ class RelicTreasureTests(unittest.TestCase):
         self.assertEqual(beaten, [*range(101, 113), 221, 222, 241, 242, 271, 272])
         done = {i: {"win": 1, "rewardCnt": 1} for i in rows}
         self.assertIsNone(rt.next_point(rows, done))
-        self.assertTrue(rt.all_cleared(rows, done))
-        self.assertFalse(rt.all_cleared(rows, {**done, 222: {"win": 0, "rewardCnt": 0}}))  # 精英输了不算通关
+        self.assertEqual(rt.next_point(rows, {**done, 222: {"win": 0, "rewardCnt": 0}}), 222)  # 精英输了不算通关
 
     def test_claims_tasks_then_walks_points_until_pages_run_out(self):
         w = World(pages=21, quests={FOREST: 2, FUXING: 1})

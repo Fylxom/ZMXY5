@@ -63,7 +63,7 @@ class GameHighJumpTests(unittest.TestCase):
             "登高采菊 2/3",
             "登高采菊 3/3",
         ])
-        self.assertEqual(result.detail, "已结算 登高采菊×3")
+        self.assertEqual(result.detail, "打了 登高采菊×3")
 
     def test_does_not_declare_or_use_paid_retry_route(self):
         spec = load_tasks()["game_high_jump"]
@@ -107,7 +107,7 @@ class GameHighJumpTests(unittest.TestCase):
             result = run("game_high_jump", conn, info, now=NOW, stop=stop)
 
         self.assertEqual(result.status, "blocked", result.detail)
-        self.assertIn("已结算 登高采菊×1", result.detail)
+        self.assertIn("打了 登高采菊×1", result.detail)
         self.assertIn("用户停止", result.detail)
         self.assertEqual(result.account_profile, {game_high_jump.SCORE_KEY: 110})
 
@@ -123,7 +123,7 @@ class GameHighJumpTests(unittest.TestCase):
             result = self.run_task(conn)
 
         self.assertEqual(result.status, "blocked", result.detail)
-        self.assertIn("已结算 登高采菊×1", result.detail)
+        self.assertIn("打了 登高采菊×1", result.detail)
         self.assertEqual(len(conn.bodies(END)), 2)
 
     def test_transport_failure_is_uncertain_and_not_resent(self):

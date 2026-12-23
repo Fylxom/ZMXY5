@@ -1,7 +1,8 @@
+"""世界Boss：进房、看对手定目标、按节拍打、见好就收、断点和未知结果。全部离线。"""
+
 import json
 import shutil
 import threading
-import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -25,7 +26,6 @@ MOST = 2 * STEP
 
 def golds(uid):
     """测试用：读世界Boss出金记录文件（bosslog.gold 写的），{uid: [祖巫 id]}。"""
-    import json
     path = BOSS_LOG.with_name("world_boss_gold.json")
     return {int(v) for v in json.loads(path.read_text(encoding="utf-8")).get(str(uid), [])} if path.exists() else set()
 
@@ -123,8 +123,17 @@ class BossRaidTests(unittest.TestCase):
         conn.board = ranks
         conn.queue.extend(stale)  # 进房前就攒着的推送（上一个房间留下的）
         conn.finish = finish or conn.finish
-        res = run("world_boss", conn, self.INFO if info is None else info, {"levels": [960101]} if options is None else {"levels": [960101], **options})
+        res = run("world_boss", conn, self.INFO if info is None else info, {"levels": [960101], **(options or {})})
         return conn, res
+
+    def test_count_zero_never_filled_and_saved_above_the_cap(self):
+        """清空变成 0 = 不打；没填过次数的照旧打；以前存的 9 按现在的上限 5 打（用户 2026-12-23）。"""
+        conn, res = self.world(options={"times": 0})
+        self.assertEqual((res.status, res.detail, conn.bodies(boss_rules.R_WORLD_JOIN)), ("skipped", "次数是 0，不打", []))
+        info = {**self.INFO, "worldBoss": {"count": 12}}
+        for options in ({}, {"times": 9}, {"times": 5}):
+            with self.subTest(options), mock.patch.object(b.WorldRun, "run", lambda run: b.TaskResult(b.WORLD_ID, "submitted", str(run.chances))):
+                self.assertEqual(self.world(info=info, options=options)[1].detail, "5")
 
     def test_forecast_follows_the_same_numbers_the_fight_uses(self):
         """估伤：低档 = 正常输出的中间速度 × 在打时间占比，高档 = 追赶的中间速度；装备、深渊、各祖巫的系数都算进去；不给祖巫 = 全部。"""
@@ -182,7 +191,6 @@ class BossRaidTests(unittest.TestCase):
 
     def test_growth_plan_keeps_for_wing_week(self):
         """定时开着“按养成周”（plan=growth）：不看次数框，按现有次数留给翅膀光环养成周；开始那天游戏没更新就一场不打。"""
-        from unittest import mock
         info = {**self.INFO, "worldBoss": {"count": 4}}
         with mock.patch.object(b.state, "growth_keep", return_value=3), mock.patch.object(b.online, "growth_week", return_value=None):
             conn, res = self.world(info=info, options={"times": 0, "plan": "growth"})

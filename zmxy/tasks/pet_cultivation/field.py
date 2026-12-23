@@ -58,7 +58,7 @@ class FieldRun(Admission):
         field = self.d['field']
         if route == dungeon.R_CREATE:
             field['availablePetDrops'] = field.get('availablePetDrops', 0) + sum(
-                pickup.kind(drop) == 'pet_exp' for _, drop in dungeon._ground_drops(reply))
+                pickup.kind(drop) == 'pet_exp' for _, drop in dungeon.ground_drops(reply))
         if route == dungeon.R_FINISH:
             field['settled'] = True
         self.commit()
@@ -248,7 +248,7 @@ class FieldRun(Admission):
         started = self.field_started = time.monotonic()
         self.ctx.engage(True)
         try:
-            dungeon._attempt(replace(self.ctx, session=_FieldSession(self)), lv, dungeon.Gains(), win=False,
+            dungeon.play(replace(self.ctx, session=_FieldSession(self)), lv, dungeon.Gains(), win=False,
                              keep_drop=lambda drop: pickup.kind(drop) == 'pet_exp', pickup_control=self)
         finally:
             self.d['field']['seconds'] = time.monotonic() - started

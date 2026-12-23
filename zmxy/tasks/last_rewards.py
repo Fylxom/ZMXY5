@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import NamedTuple
 
 from .. import dungeon, api, protocol as p, state
@@ -41,14 +41,13 @@ GOT, NONE, CLAIMED = "got", "none", "claimed"  # 领到 / 无奖励 / 服务器�
 OUTCOME_TEXT = {GOT: "已领取", NONE: "无奖励", CLAIMED: "已领取"}
 
 
-_CN = timezone(timedelta(hours=8))
 
 
 def week_key(now: int | None = None) -> str:
     """本周的周序号（北京时间，周一开始），如 ``2026-45``。now = 服务器时间（秒）；
     界面没连着服务器时传 None，用上次进角学到的服务器时钟（servertime）。"""
     from .. import servertime
-    return datetime.fromtimestamp(servertime.now() if now is None else now, _CN).strftime("%G-%V")
+    return datetime.fromtimestamp(servertime.now() if now is None else now, servertime.CN).strftime("%G-%V")
 
 
 def claimed(ctx: TaskContext, entry: _Entry) -> bool | None:
@@ -131,7 +130,7 @@ def run(ctx: TaskContext) -> TaskResult:
             if rank is not None:
                 outcome[f"{short}_rank"] = rank
             has_reward = bool(gains.items) or rank is not None
-            rank_note = f"（上周排名第 {rank} 名）" if rank is not None else ""
+            rank_note = f"（上周第 {rank} 名）" if rank is not None else ""
             if has_reward:
                 got.append(f"{name}{rank_note}{dungeon.gain_note(gains)}")
                 outcome[short] = GOT
@@ -141,7 +140,7 @@ def run(ctx: TaskContext) -> TaskResult:
     except UncertainOutcome as exc:
         raise UncertainOutcome(f"上届奖励：已领 {'、'.join(got) or '无'}；{exc}") from exc
     text = "；".join(x for x in (
-        f"已领取 {'；'.join(got)}" if got else "",
+        f"领了 {'；'.join(got)}" if got else "",
         f"{'、'.join(none)}上届没有奖励" if none else "",
         f"{'、'.join(already)}之前已领取" if already else "",
         f"领取被拒绝：{'、'.join(failed)}" if failed else "",

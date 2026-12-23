@@ -94,6 +94,10 @@ class SheetTests(unittest.TestCase):
         self.assertIsNone(sh.resolve_returned_target({"user": {"entityId": "9_r3"}}))
         self.assertIsNone(sh.resolve_returned_target({}))
 
+    def test_head_without_role_does_not_start_with_a_dot(self):
+        """读不到角色时标题下面直接从等级写起，不留一个孤零零的“· ”。"""
+        self.assertEqual(sh.build(7, {"user": {"name": "对手", "level": 168}}).head, ["168 级"])
+
     def test_head_and_query(self):
         s = sh.build(7, {"user": {"name": "对手", "level": 168, "fightPower": 2870697.6}}, "2026-11-14T12:00:00+08:00", query="角色编号 3 · 1P")
         self.assertEqual(s.name, "对手")
@@ -141,8 +145,9 @@ class SheetTests(unittest.TestCase):
         self.assertFalse(any("到期" in line for line in item.lines))  # 永久不写
 
     def test_display_switches_are_not_shown(self):
-        s = self.build({"showTitle": 1, "showFashion": 0, "showWing": 1})
+        s = self.build({"showTitle": 1, "showFashion": 0, "showWing": 1, "showNewEquip": 0})
         self.assertNotIn("showTitle", s.text())
+        self.assertNotIn("showNewEquip", s.text())
         self.assertNotIn("其他", [x.title for x in s.pages])
 
     @staticmethod

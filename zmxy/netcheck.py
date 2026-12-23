@@ -22,7 +22,7 @@ from .config import DEFAULT_GATE_HOST, DEFAULT_GATE_PORT, DEFAULT_UID_URL
 LOGIN_HOST = urllib.parse.urlsplit(DEFAULT_UID_URL).hostname or "cz.4399.com"
 
 
-def _context() -> ssl.SSLContext:
+def ssl_context() -> ssl.SSLContext:
     if os.name == "nt":  # 和登录用同一套证书校验
         from .auth4399 import platform_ssl_context
         return platform_ssl_context()
@@ -38,9 +38,9 @@ def _handshake(timeout: float) -> bool:
     for via in routes:
         try:
             if via is None:
-                conn = http.client.HTTPSConnection(LOGIN_HOST, 443, timeout=timeout, context=_context())
+                conn = http.client.HTTPSConnection(LOGIN_HOST, 443, timeout=timeout, context=ssl_context())
             else:
-                conn = http.client.HTTPSConnection(via.hostname, via.port or 80, timeout=timeout, context=_context())
+                conn = http.client.HTTPSConnection(via.hostname, via.port or 80, timeout=timeout, context=ssl_context())
                 conn.set_tunnel(LOGIN_HOST, 443)
             try:
                 conn.connect()  # TCP + TLS 握手，不发 HTTP 请求

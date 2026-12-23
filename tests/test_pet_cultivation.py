@@ -1154,7 +1154,6 @@ class HarvestFlowTests(unittest.TestCase):
         w.fail_refresh_after = cultivation.R_REMOVE
         r = self.execute(w)
         path = next(Path(self.temp.name).rglob('gpt_*.json'))
-        import json
         saved = json.loads(path.read_text(encoding='utf-8'))
         saved['pets']['old'] = {'entityId': 'old', 'petId': 170111101, 'nickname': '旧宠', 'phase': 'recovered'}
         path.write_text(json.dumps(saved, ensure_ascii=False), encoding='utf-8')

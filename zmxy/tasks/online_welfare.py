@@ -1,6 +1,6 @@
 """在线福利（活动页常驻）：其他任务都结束后，领双倍掉宝率之后解锁的在线奖励。
 
-OnlineReward 按 nextTaskId 顺序解锁：领一档刷新一次，遇到未就绪的不越级提交。
+OnlineReward 按 nextTaskId 顺序解锁：领一档，回复里带着这一档的新状态和新开放的下一档，照客户端直接用；回复里没有才重新读。遇到未就绪的不越级提交。
 领了一部分但后续未就绪或被停止时返回 blocked，保留已确认收益。
 被顶号打断（recheck）：重跑开头先刷新，按服务器的任务状态跳过已领的档，服务器回“已领取”也按领过算；领取不花东西。
 """
@@ -81,34 +81,39 @@ def _closed(now: int | None) -> TaskResult | None:
         return TaskResult(ID, SKIPPED, "在线福利活动当前未开放")
     days = weekdays(state.row("Activity", ONLINE_ACTIVITY))
     if not days:
-        return TaskResult(ID, BLOCKED, "Activity 230 没有有效的 weekDay 配置，无法确认开放日，未领取")
+        return TaskResult(ID, BLOCKED, "读不到在线福利哪天开放（Activity.weekDay），没有领")
     return None if state.week_index(now) in days else TaskResult(ID, SKIPPED, "今天不是在线福利开放日")
 
 
 class _Run:
-    """一次领取：先补首档，再沿奖励链一档档领，每领一档重读状态。"""
+    """一次领取：先补首档，再沿奖励链一档档领，每领一档看下一档开没开放。"""
 
     def __init__(self, ctx: TaskContext, first: int, chain: list[int], info, statuses: Mapping[int, int]) -> None:
         self.ctx, self.first, self.chain, self.info, self.statuses = ctx, first, chain, info, statuses
         self.gains, self.got, self.done = dungeon.Gains(), [], []
         self.counted: set[int] = set()  # 本地倒计时已到的档（照客户端 OnlineTaskCmd：不等服务器进度更新，到点就提交）
 
-    def reload(self, claimed: str) -> None:
-        """领完一档后服务器才开放下一档：重读 info 和状态。"""
+    def reload(self, claimed: str, qid: int, following: int) -> None:
+        """领完 qid 后服务器才开放下一档 following。客户端（OnlineRewardMediator.commitBack）用回复里的 quest、newQuest 更新本地，会话已并进
+        ctx.info：两档都看得到就不重登（重进角色还会打断服务器的在线计时，见 wait_for）；看不全才重读。"""
+        local = quest.status(self.ctx.info) or {}
+        if local.get(qid) == quest.DONE and local.get(following) in (quest.DOING, quest.READY, quest.DONE):
+            self.info, self.statuses = self.ctx.info, local
+            return
         try:
             self.info = self.ctx.refresh()
         except p.AllianceError as exc:
-            raise _Halt(f"已领取 {claimed}；刷新后续奖励状态失败：{exc}") from exc
+            raise _Halt(f"领了 {claimed}；刷新后续奖励状态失败：{exc}") from exc
         self.statuses = quest.status(self.info)
         if self.statuses is None:
-            raise _Halt(f"已领取 {claimed}；服务器未返回后续在线福利状态")
+            raise _Halt(f"领了 {claimed}；服务器未返回后续在线福利状态")
 
     def claim(self, qid: int, name: str, rest: list[str]) -> str | None:
         """领一档，返回服务器拒绝的原因；"已领取"按此前领过算。"""
         try:
             self.gains.add(quest.commit(self.ctx.request, qid), self.ctx.session.drain_pushes())
         except UncertainOutcome as exc:
-            parts = [f"已确认领取 {'、'.join(self.got) or '无'}", f"此前已领取：{'、'.join(self.done)}" if self.done else "",
+            parts = [f"领了 {'、'.join(self.got) or '0 个'}", f"此前已领取：{'、'.join(self.done)}" if self.done else "",
                      f"{name}结果未知，未重发", f"尚未处理：{'、'.join(rest)}" if rest else ""]
             raise UncertainOutcome(f"在线福利：{'；'.join(filter(None, parts))}；{exc}") from exc
         except p.AllianceError as exc:
@@ -131,7 +136,7 @@ class _Run:
             return TaskResult(ID, SKIPPED, "首档双倍掉宝率尚未达到领取状态，后续在线福利暂不可领取")
         if refused := self.claim(self.first, ONLINE_NAME, [reward_name(qid) for qid in self.chain]):
             return TaskResult(ID, BLOCKED, f"首档双倍掉宝率领取被拒绝：{refused}；后续奖励未提交")
-        self.reload("、".join(self.got) or "首档已领过")
+        self.reload("、".join(self.got) or "首档已领过", self.first, self.chain[0])
         return None
 
     def wait_for(self, qid: int, name: str) -> bool:
@@ -186,7 +191,7 @@ class _Run:
             if not ready:
                 row = state.row("OnlineReward", qid) or {}
                 amount = server_progress(self.info, qid, row.get("targetId"))
-                unready = f"未就绪记录：qId={qid}，status={status}，progress={amount}，target={state.num(row.get('targetNum'))}"
+                unready = f"剩下的还没到时间（qId={qid}，status={status}，progress={amount}，target={state.num(row.get('targetNum'))}）"
                 waiting = rest
                 break
             if refused := self.claim(qid, rest[0], rest[1:]):
@@ -203,10 +208,10 @@ class _Run:
                 failed = f"{rest[0]}({refused})"
                 break
             if index + 1 < len(chain):
-                self.reload("、".join(self.got) or "无")
+                self.reload("、".join(self.got) or "无", qid, chain[index + 1])
             index += 1
         parts = [x for x in (
-            f"已领取 {'、'.join(self.got)}{dungeon.gain_note(self.gains)}" if self.got else "",
+            f"领了 {'、'.join(self.got)}{dungeon.gain_note(self.gains)}" if self.got else "",
             f"此前已领取：{'、'.join(self.done)}" if self.done and not waiting else "",
             (f"用户停止，尚未领取：{'、'.join(waiting)}" if stopped else
              f"尚未确认可领取（状态、进度或前置奖励不足）：{'、'.join(waiting)}") if waiting else "",
@@ -218,7 +223,8 @@ class _Run:
         return TaskResult(ID, SUBMITTED if self.got else SKIPPED, "；".join(parts) or "在线福利后续奖励已领取")
 
 
-@task(ID, "在线福利", writes={quest.R_COMMIT}, group="活动", terminal=True, after_saves=True, recheck=True)
+@task(ID, "在线福利", writes={quest.R_COMMIT}, group="活动", terminal=True, recheck=True,
+      after_saves=lambda now: _closed(now) is None)  # 没开放的日子不为它另外登录一次，在本存档那次登录里跳过
 def run(ctx: TaskContext) -> TaskResult:
     if closed := _closed(ctx.now):
         return closed
@@ -231,7 +237,7 @@ def run(ctx: TaskContext) -> TaskResult:
         return TaskResult(ID, BLOCKED, f"刷新在线福利状态失败，未领取：{exc}")
     statuses = quest.status(info)
     if statuses is None:
-        return TaskResult(ID, BLOCKED, "服务器未返回 info.quest，无法确认在线福利状态，未领取")
+        return TaskResult(ID, BLOCKED, "读不到在线福利的状态（info.quest），没有领")
     if ctx.stopped:
         return TaskResult(ID, SKIPPED, "已被用户停止，未领取在线福利")
     job = _Run(ctx, first, chain, info, statuses)

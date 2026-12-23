@@ -64,7 +64,7 @@ def send(ctx: TaskContext, route: str, body: dict) -> dict:
                 raise
             ctx.log(f"  服务器拒绝：{exc}（没有执行），{BUSY_WAIT:g} 秒后重发")
             if not ctx.sleep(BUSY_WAIT, background=False) and not ctx.stopped:
-                raise UncertainOutcome(f"等待重发时连接中断，{route} 没有发出，请登录游戏核对") from exc
+                raise UncertainOutcome(f"等着再发一次的时候断线了，这一步没有做成，请登录游戏看一眼（{route} 没有发出）") from exc
     raise AssertionError("unreachable")
 
 
@@ -131,10 +131,6 @@ def next_point(rows: Mapping[int, Mapping[str, Any]], progress: Mapping[int, Any
     todo = [i for i in unlocked(rows, progress) if not _done(rows[i], progress.get(i))]
     main = boss_path(rows)
     return min(todo, key=lambda i: (i not in main, i), default=None)
-
-
-def all_cleared(rows: Mapping[int, Mapping[str, Any]], progress: Mapping[int, Any]) -> bool:
-    return all(_done(r, progress.get(i)) for i, r in rows.items())
 
 
 def _event(row: Mapping[str, Any]) -> int | None:
@@ -319,7 +315,7 @@ class _Run:
         first = self.cleared[: len(self.cleared) - self.extra]  # 继续寻宝都在全部通关以后，排在最后
         return "；".join(x for x in (
             self.resumed,
-            f"已领取寻宝任务：{'、'.join(self.claimed)}" if self.claimed else "",
+            f"领了寻宝任务 {'、'.join(self.claimed)}" if self.claimed else "",
             f"寻宝 {'、'.join(first)}" if first else "",
             f"通关后继续寻宝 ×{self.extra}" if self.extra else "",
         ) if x) + dungeon.gain_note(self.gains)

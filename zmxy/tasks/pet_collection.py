@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from .. import dungeon, protocol as p, state
+from .. import dungeon, state
 from ..core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ..logtext import fold, gained
 
 ID = "pet_collection"
 ROUTE_COLLECT = "scene.petHandler.collect"
@@ -50,7 +51,7 @@ def _photo_name(photo_id: Any) -> str:
 
 
 class _Round:
-    """一次灵宠采集：逐个采集位领取、重派，攒着备注和收获。"""
+    """一次灵宠采集：到时间的采集位一起领，再一起原样重派，攒着备注和收获。"""
 
     def __init__(self, ctx: TaskContext, data: Mapping[str, Any], now: int) -> None:
         self.ctx, self.data, self.now = ctx, data, now
@@ -72,11 +73,11 @@ class _Round:
         return out
 
     def summary(self) -> list[str]:
-        """领取结果：采集获得材料×数量；获得 N 张相片 / 未获得相片。一次都没领取就不写。"""
+        """领取结果：领了几个采集位、获得 材料×数量、相片×N。一次都没领取就不写。"""
         if not self.claimed:
             return []
-        out = [f"采集获得{self.gains.text()}"] if self.gains.items else []
-        out.append(f"获得 {self.photos} 张相片" if self.photos else "未获得相片")
+        out = [f"领了 {self.claimed} 个采集位", *([gained(self.gains.text())] if self.gains.items else [])]
+        out.append(gained(f"相片×{self.photos}") if self.photos else fold("这次没得到相片"))
         return out
 
     def finish(self, extra: str = "") -> TaskResult:
@@ -89,90 +90,100 @@ class _Round:
             status = SUBMITTED if self.done else (BLOCKED if extra else SKIPPED)
         return TaskResult(ID, status, text or "当前没有可领取的采集位", todo="；".join(full))
 
-    def slot(self, pos: int) -> str | None:
-        """处理一个采集位：到时间的先领取，再原样重派。返回必须停止的原因；None = 继续下一个。"""
-        rec = _slot(self.data, pos)
-        if not rec:
-            return None
-        reward, cid, gear = state.num(rec.get("reward")), state.num(rec.get("collectId")), state.num(rec.get("gear"))
-        pet, finish_at = str(rec.get("petEntityId") or ""), state.seconds(rec.get("finishTime"))
-        if not cid or cid <= 0 or gear not in (0, 1, 2) or not pet or reward is None:
-            return f"采集位 {pos + 1} 数据不完整，已停止"
-        if reward == 0:
-            if finish_at is None:
-                return f"采集位 {pos + 1} 缺少结束时间，已停止"
-            if finish_at > self.now:
+    def due(self) -> tuple[list[tuple[int, int, str, int]], list[tuple[int, int, str, int]], str]:
+        """看一遍各采集位。返回 (要先领取的, 领过了只要重派的, 必须停止的原因)；每一项是 (位置, 材料, 宠物, 档位)。"""
+        ripe, idle = [], []
+        for pos in range(SLOTS):
+            rec = _slot(self.data, pos)
+            if not rec:
+                continue
+            reward, cid, gear = state.num(rec.get("reward")), state.num(rec.get("collectId")), state.num(rec.get("gear"))
+            pet, finish_at = str(rec.get("petEntityId") or ""), state.seconds(rec.get("finishTime"))
+            if not cid or cid <= 0 or gear not in (0, 1, 2) or not pet or reward is None:
+                return ripe, idle, f"采集位 {pos + 1} 数据不完整，已停止"
+            if reward != 0:
+                idle.append((pos, cid, pet, gear))
+            elif finish_at is None:
+                return ripe, idle, f"采集位 {pos + 1} 缺少结束时间，已停止"
+            elif finish_at > self.now:
                 self.notes.append(f"采集位 {pos + 1} 仍在进行")
-                return None
-            stop = self.claim(pos, cid)
-            if stop:
-                return stop
-            if self.ctx.stopped:
-                return "已领取，但用户停止，未重派"
-        if self.ctx.stopped:
-            return "用户停止，未重派"
-        return self.dispatch(pos, cid, pet, gear)
+            else:
+                ripe.append((pos, cid, pet, gear))
+        return ripe, idle, ""
 
-    def claim(self, pos: int, cid: int) -> str | None:
-        """领取一个采集位；返回必须停止的原因。"""
-        ctx = self.ctx
-        try:
-            resp = ctx.request(ROUTE_REWARD, {"pos": pos, "double": 0, "must": 0})
-        except p.AllianceError as exc:
-            return f"采集位 {pos + 1} 领取失败：{exc}"
+    def claim(self, ripe: list[tuple[int, int, str, int]]) -> tuple[list[tuple[int, int, str, int]], str]:
+        """领取；返回 (确认领到、可以重派的, 出的问题)。一个没领到不影响别的。"""
+        ctx, good, why = self.ctx, [], ""
+        replies = ctx.session.request_many(ROUTE_REWARD, [{"pos": pos, "double": 0, "must": 0} for pos, *_ in ripe])
         pushes = ctx.session.drain_pushes()
-        self.claimed += 1
-        self.gains.add(resp, pushes)
-        self.album.update(_album(resp))
-        photo = state.num(resp.get("photoId")) if isinstance(resp, Mapping) else None
-        if photo and photo > 0:
-            self.album.setdefault(str(photo), True)
-            ids = _photo_ids(cid)
-            self.photos += 1
-            ctx.log(f"采集位 {pos + 1} 获得相片「{_photo_name(photo)}」（本材料 {sum(i in self.album for i in ids)}/{len(ids) or 6}）")
-        updated = _slots(resp) or _slots(pushes)
-        after = _slot(updated, pos)
-        if not after or state.num(after.get("reward")) == 0:
-            return f"采集位 {pos + 1} 领取响应未确认已领取，不重复领取或派遣"
-        self.data = updated
-        return None
+        self.gains.add([r for r in replies if not isinstance(r, Exception)], pushes)
+        for item, resp in zip(ripe, replies):
+            pos, cid = item[:2]
+            if isinstance(resp, Exception):
+                why = why or f"采集位 {pos + 1} 领取失败：{resp}"
+                continue
+            self.claimed += 1
+            self.album.update(_album(resp))
+            photo = state.num(resp.get("photoId")) if isinstance(resp, Mapping) else None
+            if photo and photo > 0:
+                self.album.setdefault(str(photo), True)
+                ids = _photo_ids(cid)
+                self.photos += 1
+                ctx.log(f"采集位 {pos + 1} 获得相片「{_photo_name(photo)}」（本材料 {sum(i in self.album for i in ids)}/{len(ids) or 6}）")
+            updated = _slots(resp) or _slots(pushes)
+            after = _slot(updated, pos)
+            if not after or state.num(after.get("reward")) == 0:
+                why = why or f"采集位 {pos + 1} 领取响应未确认已领取，不重复领取或派遣"
+                continue
+            self.keep(pos, after)
+            good.append(item)
+        return good, why
 
-    def dispatch(self, pos: int, cid: int, pet: str, gear: int) -> str | None:
-        """同一只宠物、同一档位重新派出去；返回必须停止的原因。"""
-        data = self.data
-        busy = any(
-            q != pos and (o := _slot(data, q)) and state.num(o.get("reward")) == 0 and str(o.get("petEntityId") or "") == pet
-            for q in range(SLOTS)
-        )
-        if busy:
+    def keep(self, pos: int, rec: Mapping[str, Any]) -> None:
+        self.data = {**{k: v for k, v in self.data.items() if str(k) != str(pos)}, str(pos): rec}
+
+    def dispatch(self, items: list[tuple[int, int, str, int]]) -> str:
+        """同一只宠物、同一档位重新派出去；返回出的问题。"""
+        out = {str(o.get("petEntityId") or "") for q in range(SLOTS) if (o := _slot(self.data, q)) and state.num(o.get("reward")) == 0}
+        going, why = [], ""
+        for item in sorted(items):
+            pos, _cid, pet, _gear = item
+            if pet in out:
+                self.done += 1
+                self.notes.append(f"采集位 {pos + 1} 宠物被其他采集位占用，未重派")
+                continue
+            out.add(pet)
+            going.append(item)
+        replies = self.ctx.session.request_many(ROUTE_COLLECT, [{"collectId": cid, "entityId": pet, "gear": gear, "pos": pos}
+                                                                for pos, cid, pet, gear in going])
+        for (pos, _cid, pet, _gear), resp in zip(going, replies):
+            if isinstance(resp, Exception):
+                why = why or f"采集位 {pos + 1} 重派失败：{resp}"
+                continue
+            after = _slot(_slots(resp), pos)
+            if not after or state.num(after.get("reward")) != 0 or str(after.get("petEntityId") or "") != pet:
+                why = why or f"采集位 {pos + 1} 派遣响应未确认开始采集，已停止"
+                continue
+            self.keep(pos, after)
             self.done += 1
-            self.notes.append(f"采集位 {pos + 1} 宠物被其他采集位占用，未重派")
-            return None
-        try:
-            resp = self.ctx.request(ROUTE_COLLECT, {"collectId": cid, "entityId": pet, "gear": gear, "pos": pos})
-        except p.AllianceError as exc:
-            return f"采集位 {pos + 1} 重派失败：{exc}"
-        updated = _slots(resp)
-        after = _slot(updated, pos)
-        if not after or state.num(after.get("reward")) != 0 or str(after.get("petEntityId") or "") != pet:
-            return f"采集位 {pos + 1} 派遣响应未确认开始采集，已停止"
-        self.data = updated
-        self.done += 1
-        return None
+        return why
+
+    def go(self) -> TaskResult:
+        ripe, idle, broken = self.due()
+        if self.ctx.stopped:
+            return self.finish("已被用户停止")
+        good, unclaimed = self.claim(ripe)
+        if self.ctx.stopped:
+            return self.finish("用户停止，未重派")
+        undone = self.dispatch(good + idle)
+        return self.finish("；".join(filter(None, (unclaimed, undone, broken))))
 
 
 @task(ID, "灵宠采集", writes={ROUTE_COLLECT, ROUTE_REWARD}, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     data, now = _slots(ctx.info), ctx.now
     if data is None:
-        return TaskResult(ID, BLOCKED, "服务器没有返回 collectData，未领取或派遣")
+        return TaskResult(ID, BLOCKED, "读不到采集位（collectData），没有领取也没有派遣")
     if now is None:
         return TaskResult(ID, BLOCKED, "没有取得服务器时间，无法判断采集是否完成")
-    r = _Round(ctx, data, now)
-    for pos in range(SLOTS):
-        if ctx.stopped:
-            return r.finish("已被用户停止")
-        stop = r.slot(pos)
-        if stop:
-            return r.finish(stop)
-    return r.finish()
+    return _Round(ctx, data, now).go()

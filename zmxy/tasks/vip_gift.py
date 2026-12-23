@@ -125,11 +125,11 @@ def run(ctx: TaskContext) -> TaskResult:
     except p.AllianceError as exc:
         msg = str(exc)
         if any(w in msg for w in _DONE_WORDS):
-            return TaskResult(ID, SKIPPED, f"今日已领取（giftId={gift_id}）")
+            return TaskResult(ID, SKIPPED, f"今天已经领过（giftId={gift_id}）")
         status = SKIPPED if any(w in msg for w in _LIMIT_WORDS) else BLOCKED
         return TaskResult(ID, status, f"未领取：{msg}")
     if claim_state(resp) is True:
-        return TaskResult(ID, SKIPPED, f"今日已领取（giftId={gift_id}）")
+        return TaskResult(ID, SKIPPED, f"今天已经领过（giftId={gift_id}）")
     gains = dungeon.Gains()
     gains.add(resp, ctx.session.drain_pushes())
-    return TaskResult(ID, SUBMITTED, f"领取成功（giftId={gift_id}）{dungeon.gain_note(gains)}")
+    return TaskResult(ID, SUBMITTED, f"领了今天的礼包（giftId={gift_id}）{dungeon.gain_note(gains)}")

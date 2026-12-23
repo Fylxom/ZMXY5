@@ -37,7 +37,7 @@ class TeacherDayTests(unittest.TestCase):
         self.assertEqual(conn.routes(), [START, END, START, END])
         self.assertEqual(conn.bodies(END), [{"score": 100}, {"score": 100}])
         self.assertEqual(logs[0], "玄女的考验 0/2")
-        self.assertIn("已答题 2 次", result.detail)
+        self.assertIn("答题 2 次", result.detail)
 
     def test_only_remaining_free_attempts(self):
         conn = FakeConn()
@@ -88,7 +88,7 @@ class TeacherDayTests(unittest.TestCase):
         conn = FakeConn({END: lambda body: stop.set() or {}})
         result = self.run_task(conn, stop=stop)
         self.assertEqual(result.status, "blocked", result.detail)
-        self.assertIn("已答题 1 次", result.detail)
+        self.assertIn("答题 1 次", result.detail)
         self.assertEqual(conn.routes(), [START, END])
 
     def test_stop_while_answering_still_hands_in(self):
@@ -101,7 +101,7 @@ class TeacherDayTests(unittest.TestCase):
         self.assertEqual(conn.bodies(END), [{"score": 100}])
         self.assertTrue(slept.called)  # 停止后仍等到交卷时间
         self.assertEqual(result.status, "blocked", result.detail)
-        self.assertIn("已答题 1 次", result.detail)
+        self.assertIn("答题 1 次", result.detail)
         self.assertIn("用户停止", result.detail)
 
     def test_disconnect_while_answering_hands_in_as_uncertain(self):

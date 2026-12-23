@@ -248,8 +248,3 @@ def replacement_cost(model):
 def extra_shape(pet, target):
     """3 槽、只有一个 1 级潜能：基础规则不收，模型算得过才破格。"""
     return target == 3 and pet.get('capacity') == 3 and sorted(perks(pet).values()) == [1]
-
-
-def extra_candidate(pet, model):
-    return (extra_shape(pet, model['target'])
-            and forecast(pet, model)[0] > 1.05*replacement_cost(model))

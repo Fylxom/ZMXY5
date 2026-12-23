@@ -2,28 +2,65 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
 from typing import Any
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from .. import appupdate, core, results, scriptsync, servertime, timerlog
+from ..logtext import fold
 from ..tasks import last_rewards, uid_lookup
-from ..widgets import STATUS_LABEL, notice
+from ..taskdef import STATUS_LABEL
+from ..widgets import dialog_open, notice
 from .rules import TITLE, Job, shown_name
 
 CODE_AT_START = appupdate.source_state()  # 载入界面时的代码：之后变了 = 程序跑的是旧代码
 CODE_EVERY = 60  # 秒：隔多久看一次代码改过没有
 CODE_QUIET = 600  # 秒：这么久没再变才算改完
+WAKE_GAP = 0.03  # 秒：刚取完事件，隔这么久再叫醒主线程，这段时间放进来的一起取
+
+
+class EventQueue(QObject, queue.Queue):
+    """工作线程放事件、主线程取（_pump）的队列。放进来就叫醒主线程马上取，不用等 100 毫秒的定时器下一次响。
+
+    叫醒要合并：日志页开着时每取一次就重画一次（约 5 毫秒），几个账号同时刷日志、每条都单独醒，主线程就一直在画。
+    所以叫了还没取的不再叫，刚取完的隔 WAKE_GAP 再取。"""
+
+    _rang = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.win: Any = None  # 叫醒哪个窗口；换数据表重建窗口后指到新的（take_over）
+        self._ringing = False  # 叫了还没取
+        self._rest_until = 0.0  # 刚取完：到这个时刻（time.monotonic）再取
+        self._rang.connect(self._answer, Qt.ConnectionType.QueuedConnection)  # 自己转给窗口，不直接连窗口：叫了还没取时换了窗口，也由新窗口取
+
+    def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+        super().put(item, block, timeout)
+        if not self._ringing:
+            self._ringing = True
+            self._rang.emit()
+
+    def _answer(self) -> None:
+        rest = self._rest_until - time.monotonic()
+        if rest > 0:
+            QTimer.singleShot(math.ceil(rest * 1000), self._answer)
+            return
+        self._ringing = False  # 先清再取：取的时候又放进来的会重新叫
+        if self.win is not None and isValid(self.win) and self.win._timer.isActive():  # 定时器停了 = 这个窗口不收事件了
+            self.win._pump()
+            self._rest_until = time.monotonic() + WAKE_GAP
 
 
 class EventsMixin:
     def _pump(self) -> None:  # 主线程轮询：界面只能在主线程里动
         """事件处理里可能弹模态框（UID 资料、暂停提示、更新提示、确认开始……），弹着时 exec() 里的嵌套循环还会再调到这里
-        （定时器用 QueuedConnection 连的，见 gui.py），所以别的事件（执行结束、日志、命令行在等的结果）照常处理。
+        （定时器和 EventQueue 都用 QueuedConnection 连的），所以别的事件（执行结束、日志、命令行在等的结果）照常处理。
         外层停在某一步的弹窗里时，里层跳过同一步（_pump_steps），免得同一个定时项被开两次；退出程序只在最外层做。"""
         self._pump_depth = getattr(self, "_pump_depth", 0) + 1
         try:
@@ -51,6 +88,11 @@ class EventsMixin:
                     self._event_failed(kind, data, exc)
         except queue.Empty:
             pass
+        if self._checking:  # 窗口先出来了，游戏更新还没检查完：定时、线上版本这些都等它
+            if self._busy_sig != self._busy_now():
+                self._refresh_busy()
+            self._pump_step("opening", self._check_step)
+            return
         if time.monotonic() - self._timer_checked >= 5:  # 定时：几秒看一眼有没有到点的
             self._timer_checked = time.monotonic()
             self._pump_step("timers", lambda: (self._sync_schedule(), self._tick_timers()))
@@ -71,7 +113,7 @@ class EventsMixin:
         return (not self.jobs and not self.timer_queue and not self.timed_names and not self.timed_inserted
                 and not self._schedule_busy and not self._global_checking and not self._ctl_holding()
                 and not self._update_busy and not self._phone_busy() and not self._version_reading and not scriptsync.exporting()
-                and QApplication.activeModalWidget() is None and getattr(self, "settings_dlg", None) is None)
+                and not dialog_open() and getattr(self, "settings_dlg", None) is None)
 
     def _table_restart_check(self) -> None:
         """游戏已更新、程序还在用旧表（version_changed 记在 _outdated）：开着“游戏更新后自动重启”就等空闲时重开一次。
@@ -85,7 +127,7 @@ class EventsMixin:
             return
         cfg["table_restarted"] = ahead
         self.store.save()
-        self._restart_now("数据更新", "游戏已更新，程序空闲，自动重启换上新的数据表")
+        self._restart_now("数据更新", "游戏更新了，自动重启换上新数据")
 
     def _restart_now(self, title: str, text: str) -> None:
         self._add_log("—", title, "info", text)
@@ -112,7 +154,7 @@ class EventsMixin:
             self._code_testing = True
             threading.Thread(target=lambda: self.events.put(("code_tested", (state, appupdate.source_loads()))), name="code-test", daemon=True).start()
         elif self._code_ok and self._idle_for_restart():
-            self._restart_now("程序更新", "程序代码已更新，程序空闲，自动重启用上新代码")
+            self._restart_now("程序更新", "程序更新了，自动重启用上新版")
 
     def _on_code_tested(self, data: tuple[dict, bool]) -> None:
         state, ok = data
@@ -121,13 +163,13 @@ class EventsMixin:
             return
         self._code_ok = ok
         self._code_checked = 0.0  # 空闲就马上重开，不用再等一轮
-        self._add_log("—", "程序更新", "info" if ok else core.TODO, "程序代码已更新，没有任务在执行时会自动重启" if ok else
-                      "程序代码改过，但现在载入会出错（可能还没改完），先不重启，继续用打开时的代码；再改过后会重新试")
+        self._add_log("—", "程序更新", "info" if ok else core.TODO, "程序更新了，空闲时会自动重启" if ok else
+                      "程序代码改过，但现在打不开，先不重启；" + fold("可能还没改完，继续用打开时的代码，再改过后会重新试"))
 
     def _event_failed(self, kind: str, data: Any, exc: Exception) -> None:
         """处理一个事件出错：记进日志；命令行在等这个结果就回错误给它。"""
         try:
-            self._add_log("—", "系统", "error", f"处理“{kind}”时出错：{type(exc).__name__}: {exc}")
+            self._add_log("—", "系统", "error", f"程序有一步出错了，别的照常（{kind}：{type(exc).__name__}: {exc}）")
         except Exception:
             pass
         self._ctl_event_failed(kind, data, exc)
@@ -160,8 +202,7 @@ class EventsMixin:
         if ahead and ahead != self._outdated:
             self._outdated = ahead
             auto = self._update_cfg().get("table_restart", True) is not False
-            self._add_log("—", "数据更新", core.TODO, f"游戏已更新到 {tablesync.day_of(ahead)} 的版本，程序还在用旧的数据表："
-                          + ("没有任务在执行时会自动重启" if auto else "重启程序后更新"))
+            self._add_log("—", "数据更新", core.TODO, f"游戏更新了（{tablesync.day_of(ahead)}），" + ("程序空闲时会自动重启换上新数据" if auto else "请重启程序换上新数据"))
             self.setWindowTitle(f"{TITLE} —— 游戏已更新，请重启程序")
             if not auto and not self.background and self.isVisible():
                 notice(self, "游戏已更新", f"游戏已更新到 {tablesync.day_of(ahead)} 的版本，程序还在用旧的数据表。\n"
@@ -178,13 +219,13 @@ class EventsMixin:
         title, name = self._title(r.task), shown_name(who)
         target = self.store.target(who.key)
         timed = self._record_timed(who, r, title)
-        if (r.task == uid_lookup.ID and r.status == core.SUBMITTED and r.popup
-                and not timed and not self.background and self.isVisible()):
-            self._show_uid_popup(r.popup)
         if r.log:
-            self.table.put(name, title, r.status, r.detail or "")
-            if not timed and r.status != core.PROGRESS and not self.background:  # 手动执行的最终结果也落盘（定时的已记在定时记录里）
-                timerlog.write(name, title, STATUS_LABEL.get(r.status, r.status), r.detail or "", file=timerlog.run_path())
+            said = self.table.put(name, title, r.status, r.detail or "", paper=r.popup)
+            if r.status != core.PROGRESS:  # 进度只在界面上显示：灵宠乱斗等每一步都带完整调试字段，落盘几天就上 MB
+                self._keep_log(name, title, r.status, said)
+                for job in self.jobs:
+                    if job.stop is not None and who.key[0] in job.users:
+                        job.ended[(who.key, r.task)] = (name, title, r.status)
         if r.todo and r.status != core.PROGRESS:  # 要用户自己处理的事：攒着，这次执行“结束”前再提醒（同一任务后来的结果盖掉先前的）
             self.todos[(who.key, r.task)] = (name, title, r.todo)
         if target is not None and results.save_result(self.store, target, r, self.specs):
@@ -193,17 +234,20 @@ class EventsMixin:
                 self._after_profile(r.profile)
         if r.task == last_rewards.ID and r.status != core.PROGRESS and target is not None:
             self.refresh_reward()
+        if (r.task == uid_lookup.ID and r.status == core.SUBMITTED and r.popup
+                and not timed and not self.background and self.isVisible()):
+            self._show_uid_popup(r.popup)  # 放最后：弹窗开着时会停在这里，日志那一行要先写好
 
     def _record_timed(self, who: core.Account, r: core.TaskResult, title: str) -> bool:
         """定时开始（或插进别的执行）的结果另外记进定时记录。返回这条是不是定时的结果。"""
         key = who.key
         timed = key in self.timed_names or (key, r.task) in self.timed_inserted
         if key in self.timed_names and r.status != core.PROGRESS:
+            self._joined_result(who, r)
             self._timed_failed(who, r)
         if timed and r.status != core.PROGRESS:
             self._timed_full(who, r)
-        # 定时记录只写最终结果：“进行中”（灵宠乱斗等每一步带完整调试字段）只在界面上显示，不落盘，免得记录几天就上 MB；
-        # 仅补充资料的结果（r.log 为假）也不重复写入
+        # 定时记录只写最终结果，进度不落盘；仅补充资料的结果（r.log 为假）也不重复写入
         if timed and r.log and r.status != core.PROGRESS:
             timerlog.write(shown_name(who), title, STATUS_LABEL.get(r.status, r.status), r.detail or "")
             self.timed_inserted.discard((key, r.task))
@@ -230,9 +274,11 @@ class EventsMixin:
         """断点按存档各记各的（键是 Account.key，见 core.pending）；后面的存档也没跑，记全部任务。
         被顶号时没等到结果的那一项标成结果未知（core.kicked_unsure）：点“继续”前先问用户。"""
         left_of, unsure = data
+        alone = {pair for _acc, pairs in self.timed_left.values() for pair in pairs}  # 合并执行里没轮到的定时项会单独排队再做（_settle_joined），不进断点
         for key, left in left_of.items():
             target = self.store.target(key)
-            if target is not None:
+            left = [t for t in left if (key, t) not in alone]
+            if target is not None and left:
                 self.store.add_resume(*target, left)
         for key, tid in unsure:
             if (target := self.store.target(key)) is not None:
@@ -242,9 +288,10 @@ class EventsMixin:
             notice(self, "任务已暂停", "有账号已停止（背包已满，或被顶号 / 会话断开）。\n处理好后（清理背包 / 确认账号能正常登录），点右上角「继续」从断点接着执行。")
 
     def _on_fatal(self, data: str) -> None:
-        self._add_log("—", "系统", "error", f"运行异常：{data}")
+        text = f"程序出错，这次执行中断了（{data}）"
+        self._add_log("—", "系统", "error", text)
         if self.timed_names:  # 分不清是哪次执行出的：有定时执行在跑就也记一条
-            timerlog.write("—", "系统", STATUS_LABEL["error"], f"运行异常：{data}")
+            timerlog.write("—", "系统", STATUS_LABEL["error"], text)
 
     def _on_jobdone(self, job: Job) -> None:
         if job in self.jobs:
@@ -253,16 +300,19 @@ class EventsMixin:
         if job.stop is not None:
             self._flush_todos(job)
             if core.stopping(job.stop):  # 中途停止：“停止”行在全部账号页也显示，写明是哪个账号
-                self._add_log(self._owner(job.users), "停止", "info", "已中途停止，执行结束")
+                self._add_log(self._owner(job.users), "停止", "info", job.summary())
             else:
                 last = not any(j.stop is not None for j in self.jobs)  # 最后一个在执行的也结束了：“全部账号”页也显示
-                self._add_log(self._owner(job.users), "系统", "info", "结束", everywhere=last)
+                self._add_log(self._owner(job.users), "系统", "info", job.summary(), everywhere=last)
         if job.timed:
             self.timed_names -= job.timed
             for key in job.timed:
                 self.timed_items.pop(key, None)
-            timerlog.write("、".join(sorted(set(self.store.key_name(k) for k in job.timed))), "定时", STATUS_LABEL["info"], "执行结束")
+            timerlog.write("、".join(sorted(set(self.store.key_name(k) for k in job.timed))), "定时", STATUS_LABEL["info"], job.summary())
+            self._settle_joined(job)
         self._refresh_busy()
+        if self.timer_queue:  # 排着队的下一个定时马上接着做（_pump_once 处理完这批事件就看），不等 5 秒一次的检查：中午一个账号连着七项，每项之间空等两三秒
+            self._timer_checked = 0.0
 
     def _flush_todos(self, job: Job) -> None:
         """这次执行占着的账号攒下的待处理（键里的执行项 key 第一项就是登录名）。"""

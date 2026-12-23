@@ -65,6 +65,6 @@ class DungeonStarTests(unittest.TestCase):
         self.assertEqual(conn.bodies("finishSingleCopy")[0]["starInfo"], 7)
 
     def test_direct_failure_callers_submit_integer_zero(self):
-        body = dungeon._finish_body(1, 2, win=False)
+        body = dungeon.finish_body(1, 2, win=False)
         self.assertIs(type(body["starInfo"]), int)
         self.assertEqual(body["starInfo"], 0)

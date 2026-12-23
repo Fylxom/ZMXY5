@@ -24,7 +24,7 @@ from typing import Any, Mapping
 
 from .. import data, dungeon, api, protocol as p, state, timeplan
 from ..core import BLOCKED, SKIPPED, SUBMITTED, Choices, Pick, TaskContext, TaskResult, UncertainOutcome, task
-from ..taskdef import RECHECK
+from ..taskdef import WITNESS
 
 ID = "tongtian_consult"
 R_LIST = api.R_ESCORT_LIST
@@ -41,7 +41,6 @@ POLL_SECONDS = 0.1
 MAX_POLL_SECONDS = 20.0  # 每 0.1 秒试一次 beginAttack 最多试这么久（提前 2 秒开始试，正常几秒内就进请教区）
 MAX_WAIT_SECONDS = 1800.0
 MAX_TIMES = 4  # 次数输入框的上限（每日请教次数）
-WITNESS = "n" + RECHECK  # 断点里的见证：请教这一个目标前今日还剩几次
 BUSY = ("正在被其他人请教", "正在被请教", "已被其他人", "目标不存在", "目标已变化", "请稍后再试", "重复请求", "被其他人挑战", "正在被挑战", "对方正在战斗中")
 NOT_READY = ("未到请教区域", "不可请教", "不能请教", "尚未进入请教", "当前区域", "安全区域", "安全区", "请教时间未到")
 
@@ -145,9 +144,9 @@ def rob_count(ctx: TaskContext, row: Mapping[str, Any]) -> int:
         try:
             raw = json.loads(raw)
         except ValueError as exc:
-            raise p.AllianceError("getRobEvent 返回无法解析的 event") from exc
+            raise p.AllianceError("目标列表读不懂（getRobEvent.event）") from exc
     if not isinstance(raw, list):
-        raise p.AllianceError("getRobEvent 没有返回 event 数组")
+        raise p.AllianceError("读不到目标列表（getRobEvent.event）")
     return len(raw)
 
 
@@ -155,7 +154,7 @@ def classify(ctx: TaskContext, listing: Mapping[str, Any], ships: set[str], want
     """(请教区目标列表, 安全区目标 [(行, 等待秒数)])；请教区按已运镖时间从短到长。why 累计各条件筛掉的数量，供日志诊断。"""
     now = state.num(listing.get("serverTime"))
     if now is None:
-        raise p.AllianceError("目标列表缺少 serverTime，无法判断区域")
+        raise p.AllianceError("不知道目标走到哪了（缺少 serverTime）")
     ready, safe, limit = [], [], state.num(common().get("robMax")) or 0
 
     def drop(reason: str) -> None:
@@ -223,7 +222,7 @@ def consult(ctx: TaskContext, row: Mapping[str, Any], gains: dungeon.Gains, dead
     escort = began.get("escortData")
     target = escort.get("uid") if isinstance(escort, Mapping) else None
     if target in (None, ""):
-        raise dungeon.Stop("beginAttack 响应缺少 escortData.uid，无法确认目标；未结算")
+        raise dungeon.Stop("不确定打的是谁，没有结算（beginAttack 缺少 escortData.uid）")
     try:
         ctx.request(R_COPY, {"mid": BATTLE_MID, "rnd": random.randint(1, 10000)})
     except p.AllianceError as exc:
@@ -337,15 +336,14 @@ def _hunt(ctx: TaskContext, chosen: set[str], wanted: set[int], ship: str, prior
         why = f"读取目标失败：{exc}"
         failed = True
     except UncertainOutcome as exc:
-        raise UncertainOutcome(f"已请教 {done} 次；{exc}") from exc
+        raise UncertainOutcome(f"请教了 {done} 次；{exc}") from exc
     return done, why, failed
 
 
 @task(ID, "请教", reads={R_LIST, R_EVENTS, R_POWER}, writes={R_BEGIN, R_COPY, R_END}, group="周常", account_wide=True, needs=(("materials",), ("ships",)),
-      times_max=MAX_TIMES, choices=Choices(lambda: [(m, material_name(m)) for m in materials()], "材料", option="materials", cols=6, caption="灵气", toggles_left=True,
+      times_max=MAX_TIMES, choices=Choices(lambda: [(m, material_name(m)) for m in materials()], "材料", option="materials", cols=6, caption="灵气",
                       toggles=(("upper_only", "只请教等级不低于自己的"),),
-                      note="只做所选船只下的所选材料。等级差、战力比按游戏门槛；开着“只请教等级不低于自己的”只找等级 ≥ 自己的。\n"
-                           "目标还在安全区就等它进请教区；没有目标每 10 秒刷新，最多等 30 分钟。",
+                      note="只请教选中的船上、带着选中灵气的人。没有合适的就每 10 秒刷新一次，最多等 30 分钟。",
                       picks=(Pick("ships", "船只", lambda acc: ships(), single=False, top=True),)))
 def run(ctx: TaskContext) -> TaskResult:
     if why := timeplan.closed(ID, ctx.now):
@@ -354,7 +352,7 @@ def run(ctx: TaskContext) -> TaskResult:
     if isinstance(times, TaskResult):
         return times
     if times == 0:
-        return TaskResult(ID, SKIPPED, "次数留空，不执行")
+        return TaskResult(ID, SKIPPED, "次数是 0，不执行")
     plan = _plan(ctx, times)
     if isinstance(plan, TaskResult):
         return plan

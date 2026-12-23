@@ -44,6 +44,24 @@ class NewTablesTest(unittest.TestCase):
         with mock.patch.object(state, "row", lambda table, key: shop.get(str(key)) if table == "Shop" else None):
             self.assertEqual([i for i, _ in fairy_flag_shop.catalog()], list(fairy_flag_shop.ITEM_IDS), self.latest.name)
 
+    def test_star_maze_unclear_events_can_still_be_looked_up(self):
+        """星斗幻境一段路一起发，靠这张表认“不明事件”是哪一类：每一行都还是程序认识的类型。"""
+        from zmxy.tasks import star_maze
+        types = {state.num(r.get("type")) for r in load(self.new["mazeeventtype"]).values()}
+        self.assertLessEqual({101, 201, 301}, types)
+        self.assertLessEqual(types, {*star_maze.LEAPS, *star_maze.CHESTS})
+
+    def test_every_dungeon_drop_has_a_name(self):
+        """掉落表里的每个编号都查得到名字（汇报“获得 …”用）。2026-12-23 万象古树掉的“耳鼠锋魂”显示成 111193001：它只在装备表里。"""
+        from unittest import mock
+        from zmxy import dungeon_gains
+        tables = {t: load(self.new[t.lower()]) for t in ("Prop", "Rune", "Equipment", "BuffScene", "ObjectType")}
+        ids = {i for row in load(self.new["dropsvr"]).values() for k, v in row.items() if k == "itemId" or k.startswith("equip_")
+               for i in str(v).split(";") if i.isdigit() and i != "0"}
+        self.assertGreater(len(ids), 100)
+        with mock.patch.object(data, "row", lambda table, key: tables[table].get(str(key))):
+            self.assertEqual([i for i in sorted(ids) if dungeon_gains._report_name(i)[0] == i or dungeon_gains.item_name(i) is None], [], self.latest.name)
+
     def test_tables_the_code_reads_keep_their_structure(self):
         """快照里有的表（= 测试读到的表）在新版里都还在，原来每一行都有的字段一个没少。"""
         problems = []

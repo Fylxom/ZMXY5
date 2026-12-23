@@ -13,6 +13,7 @@ import random
 
 from ... import data, dungeon, protocol as p, state
 from ...core import BLOCKED, SKIPPED, SUBMITTED, TaskContext, TaskResult, task
+from ...logtext import fought
 from ..limited import attempt, free_attempts
 
 ID = "game_high_jump"
@@ -42,26 +43,22 @@ def _config():
 
 
 def _open(now: int) -> bool:
-    activity_id = state.num(_config().get("activityId"))
-    try:
-        return activity_id is not None and state.activity_open(activity_id, now)
-    except data.DataError:
-        return False
+    return state.config_open(_config(), now)
 
 
 @task(ID, "登高采菊", writes={R_START, R_END}, group="活动", window=_open, recheck=True)
 def run(ctx: TaskContext) -> TaskResult:
     if ctx.now is None:
-        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "缺少服务器时间，无法确认活动是否开放，没有执行")
     config = _config()
     activity_id = state.num(config.get("activityId"))
     if activity_id is None:
-        return TaskResult(ID, BLOCKED, "ClimbHigh 配置没有给出活动 id，未发送请求")
+        return TaskResult(ID, BLOCKED, "ClimbHigh 配置没有给出活动 id，没有执行")
     try:
         if not state.activity_open(activity_id, ctx.now):
             return TaskResult(ID, SKIPPED, "活动未开放")
     except data.DataError:
-        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，未发送请求")
+        return TaskResult(ID, BLOCKED, "Activity 数据表不可读，无法确认活动是否开放，没有执行")
     limit, refused = free_attempts(ctx, ID, "登高采菊", state.num(config.get("freeNum")), "climbFreeNum")
     if refused:
         return refused
@@ -84,7 +81,7 @@ def run(ctx: TaskContext) -> TaskResult:
         ctx.log(f"登高采菊 {done}/{limit}")
 
     profile = {SCORE_KEY: score} if new_score else None
-    detail = f"已结算 登高采菊×{done}"
+    detail = fought(f"登高采菊×{done}")
     if why == "用户停止" and not done:
         return TaskResult(ID, SKIPPED, "用户停止，未开始挑战")
     if why:
